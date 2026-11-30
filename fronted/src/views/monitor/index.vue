@@ -112,29 +112,33 @@
 
             <template #batch-actions>
               <a-space :size="8" wrap>
-                <a-tooltip title="为选中主机批量纳管并安装 Exporter" placement="top">
+                <a-tooltip
+                  :title="!overviewSelectedRows.length ? '请先勾选主机'
+                    : exporterBatchInstallOptions.length ? '为符合条件的主机批量纳管并安装 Exporter'
+                      : '所选主机没有可安装的 Exporter（已纳管、Agent 离线或无启用的软件包）'"
+                  placement="top"
+                >
                   <a-button
-                    type="primary"
-                    size="small"
-                    :disabled="!overviewSelectedHostIds.length"
-                    @click="openExporterCreateModal"
+                    size="large"
+                    :disabled="!exporterBatchInstallOptions.length"
+                    @click="openExporterCreateModal()"
                     v-if="canCreateTarget"
                   >
                     <FontAwesomeIcon :icon="['fas', 'plus-circle']" />
-                    &nbsp;装（{{ overviewSelectedHostIds.length }}）
+                    &nbsp;批量安装（{{ overviewSelectedHostIds.length }}）
                   </a-button>
                 </a-tooltip>
                 <a-tooltip
-                  :title="exporterFilterType ? '批量启动所选主机的 ' + exporterFilterType : '请先在上方选定具体 Exporter 类型'"
+                  title="批量启动"
                   placement="top"
                 >
                   <a-button
                     type="primary"
                     ghost
                     size="small"
-                    :disabled="!exporterSelectedManagedIds.length"
+                    :disabled="!canSelectExporterBatch('start') || !!exporterBatchLoading"
                     :loading="exporterBatchLoading === 'start'"
-                    @click="handleExporterBatch('start')"
+                    @click="openExporterBatch('start')"
                     v-if="checkPermission('monitor:execute')"
                   >
                     <FontAwesomeIcon :icon="['fas', 'play']" />
@@ -142,24 +146,31 @@
                   </a-button>
                 </a-tooltip>
                 <a-tooltip
-                  :title="exporterFilterType ? '批量停止所选主机的 ' + exporterFilterType : '请先在上方选定具体 Exporter 类型'"
+                  title="批量停止"
                   placement="top"
                 >
                   <a-button
                     danger
                     ghost
                     size="small"
-                    :disabled="!exporterSelectedManagedIds.length"
+                    :disabled="!canSelectExporterBatch('stop') || !!exporterBatchLoading"
                     :loading="exporterBatchLoading === 'stop'"
-                    @click="handleExporterBatch('stop')"
+                    @click="openExporterBatch('stop')"
                     v-if="checkPermission('monitor:execute')"
                   >
                     <FontAwesomeIcon :icon="['fas', 'stop']" />
                     &nbsp;停止
                   </a-button>
                 </a-tooltip>
+                <a-tooltip title="批量卸载（保留记录）" placement="top">
+                  <a-button v-if="canUninstallTarget" danger ghost size="small"
+                    :disabled="!canSelectExporterBatch('uninstall') || !!exporterBatchLoading"
+                    :loading="exporterBatchLoading === 'uninstall'" @click="openExporterBatch('uninstall')">
+                    &nbsp;卸载
+                  </a-button>
+                </a-tooltip>
                 <a-tooltip
-                  :title="exporterFilterType ? '批量删除所选主机的 ' + exporterFilterType : '请先在上方选定具体 Exporter 类型'"
+                  title="批量删除"
                   placement="top"
                 >
                   <a-button
@@ -167,9 +178,9 @@
                     danger
                     type="primary"
                     size="small"
-                    :disabled="!exporterSelectedManagedIds.length"
+                    :disabled="!canSelectExporterBatch('delete') || !!exporterBatchLoading"
                     :loading="exporterBatchLoading === 'delete'"
-                    @click="openExporterBatchDeleteConfirm"
+                    @click="openExporterBatch('delete')"
                     v-if="canDeleteTarget"
                   >
                     <FontAwesomeIcon :icon="['fas', 'trash-can']" />
@@ -212,15 +223,13 @@
                         placement="top"
                       >
                         <a-button
-                          type="primary"
-                          ghost
-                          size="small"
-                          :disabled="!record.host_agent_online"
-                          @click="openExporterCreateModal(record)"
+                          size="large"
+                          :disabled="!!exporterInstallBlockReason(record)"
+                          @click="openExporterCreateModal([record])"
                           v-if="canCreateTarget"
                         >
                           <FontAwesomeIcon :icon="['fas', 'plus-circle']" />
-                          &nbsp;Exporter
+                          &nbsp;安装 Exporter
                         </a-button>
                       </a-tooltip>
                       <a-dropdown v-else trigger="click" :getPopupContainer="getPopupContainer">
@@ -801,6 +810,7 @@
       title="纳管并安装 Exporter"
       :open="exporterCreateModalVisible"
       :confirm-loading="exporterCreateSubmitting"
+      :ok-button-props="{ disabled: !exporterCreateHostIds.length }"
       ok-text="纳管并安装"
       cancel-text="取消"
       width="520px"
@@ -809,12 +819,12 @@
     >
       <a-form layout="vertical">
         <a-form-item label="目标主机">
-          <a-input :value="`已选 ${exporterCreateHostIds.length} 台`" readonly />
+          <a-input :value="`可安装 ${exporterCreateHostIds.length} 台，跳过 ${exporterCreateSelection.length - exporterCreateHostIds.length} 台`" readonly />
         </a-form-item>
         <a-form-item label="Exporter" required>
           <a-select
             v-model:value="exporterCreateForm.exporter_type"
-            :options="exporterOptionList"
+            :options="exporterCreateOptions"
             :field-names="{ label: 'name', value: 'name' }"
             :virtual="false"
             placeholder="请选择 Exporter"
@@ -829,9 +839,31 @@
         <a-alert
           type="info"
           show-icon
-          message="同一主机的同一 Exporter 只能纳管一次，已存在的会自动跳过"
+          message="仅向 Agent 在线且尚未纳管所选类型的主机下发安装"
         />
       </a-form>
+    </a-modal>
+
+    <a-modal
+      :open="!!exporterBatchAction"
+      :title="EXPORTER_BATCH_ACTIONS[exporterBatchAction]?.label"
+      :ok-text="exporterBatchAction === 'delete' ? '下一步' : '确认执行'"
+      cancel-text="取消"
+      :ok-button-props="{ disabled: !exporterBatchTargets.length }"
+      centered
+      @ok="confirmExporterBatch"
+      @cancel="exporterBatchAction = ''"
+    >
+      <a-form layout="vertical">
+        <a-form-item label="Exporter 类型" required>
+          <a-select v-model:value="exporterBatchType" :options="exporterBatchTypeOptions"
+            :getPopupContainer="getPopupContainer" placeholder="请选择一种 Exporter" />
+        </a-form-item>
+      </a-form>
+      <p v-if="exporterBatchAction === 'uninstall'">卸载会停用纳管并下发卸载任务，保留纳管记录与历史。</p>
+      <p v-if="!exporterBatchType">请选择一种 Exporter，再核对本次要操作的主机。</p>
+      <p v-else>本次仅操作以下主机（{{ exporterBatchTargets.length }} 台，跳过 {{ overviewSelectedRows.length - exporterBatchTargets.length }} 台）：</p>
+      <ul><li v-for="target in exporterBatchTargets" :key="target.id">{{ target.hostLabel }}</li></ul>
     </a-modal>
 
     <a-modal
@@ -867,6 +899,7 @@ import {
   batchDeleteMonitorTargets,
   batchStartMonitorTargets,
   batchStopMonitorTargets,
+  batchUninstallMonitorTargets,
   checkManagedTargetServiceStatus,
   batchDeleteSoftwarePackages,
   createSoftwarePackage,
@@ -898,9 +931,10 @@ import { copyTextWithFallback } from '@/util/clipboard'
 import { getMediaUrl } from '@/util/request'
 import store from '@/store'
 import { checkPermission } from '@/directives/permission/permission'
-// 纳管会安装、删除会卸载：资源权限和执行权限必须同时具备，数组权限是 ANY，不能用于这里。
+// 纳管安装与卸载都要求资源权限和执行权限，数组权限是 ANY，不能用于这里。
 const canCreateTarget = computed(() => checkPermission('monitor:create') && checkPermission('monitor:execute'))
 const canDeleteTarget = computed(() => checkPermission('monitor:delete') && checkPermission('monitor:execute'))
+const canUninstallTarget = computed(() => checkPermission('monitor:update') && checkPermission('monitor:execute'))
 import { CONFIG_KEYS, getConfigByKey, updateConfigByKey } from '@/api/sys/sysconfig'
 
 defineOptions({
@@ -988,8 +1022,14 @@ const exporterFilterType = ref(undefined)
 const exporterOptionList = ref([])
 const exporterCreateModalVisible = ref(false)
 const exporterCreateSubmitting = ref(false)
-const exporterCreateHostIds = ref([])
+const exporterCreateSelection = ref([])
 const exporterCreateForm = reactive({ exporter_type: undefined, scrape_port: 9100 })
+const exporterCreateRows = computed(() => overviewHosts.value.filter((row) => exporterCreateSelection.value.includes(row.host_id)))
+const exporterBatchInstallOptions = computed(() => exporterInstallOptions(overviewSelectedRows.value))
+const exporterCreateOptions = computed(() => exporterInstallOptions(exporterCreateRows.value))
+const exporterCreateHostIds = computed(() => exporterCreateRows.value
+  .filter((row) => canInstallExporter(row, exporterCreateForm.exporter_type))
+  .map((row) => row.host_id))
 const promTargetPagination = reactive(createPagination(0, 10))
 const promFlagsPagination = reactive(createPagination(0, 20))
 const managedRetryLoading = reactive({})
@@ -1755,10 +1795,24 @@ async function copyPromConfig() {
 
 
 
-function exporterActionTooltip(record) {
+function canInstallExporter(record, type) {
+  return !!type && record.host_agent_online && !record.exporters.some((target) => target.exporter_type === type)
+}
+
+function exporterInstallOptions(rows) {
+  return exporterOptionList.value.filter(({ name }) => (!exporterFilterType.value || name === exporterFilterType.value)
+    && rows.some((row) => canInstallExporter(row, name)))
+}
+
+function exporterInstallBlockReason(record) {
   if (!record.host_agent_online) return 'dj-agent 离线，操作不可用'
-  if (!exporterFilterType.value) return '纳管并安装 Exporter（先在上方选定具体 Exporter 才能重装/启停）'
-  return `纳管并安装 ${exporterFilterType.value}`
+  if (!exporterOptionList.value.length) return '软件仓库没有启用的 Exporter'
+  if (!exporterInstallOptions([record]).length) return '已纳管当前可安装的 Exporter，无需重复安装'
+  return ''
+}
+
+function exporterActionTooltip(record) {
+  return exporterInstallBlockReason(record) || `纳管并安装 ${exporterFilterType.value || 'Exporter'}`
 }
 
 
@@ -1826,19 +1880,13 @@ function exporterStatusInfo(item) {
   return { text: '未知', color: 'default' }
 }
 
-function openExporterCreateModal(record) {
+function openExporterCreateModal(rows = overviewSelectedRows.value) {
   if (!canCreateTarget.value) return
-  // 行内按钮传 record，工具栏按钮不传参（事件对象不是行数据，用 host_id 判断）。
-  const hostIds = record?.host_id ? [record.host_id] : [...overviewSelectedHostIds.value]
-  if (!hostIds.length) {
-    return
-  }
-  exporterCreateHostIds.value = hostIds
-  // 已在上方筛选具体 exporter 时直接预选它，避免用户再选一次。
-  const preferred = exporterOptionList.value.find((item) => item.name === exporterFilterType.value)
-  const target = preferred || exporterOptionList.value[0]
-  exporterCreateForm.exporter_type = target?.name
-  exporterCreateForm.scrape_port = Number(target?.default_port || 9100)
+  const [target] = exporterInstallOptions(rows)
+  if (!target) return
+  exporterCreateSelection.value = rows.map((row) => row.host_id)
+  exporterCreateForm.exporter_type = target.name
+  handleExporterTypeChange(target.name)
   exporterCreateModalVisible.value = true
 }
 
@@ -1853,6 +1901,10 @@ async function submitExporterCreate() {
   if (!canCreateTarget.value) return
   if (!exporterCreateForm.exporter_type) {
     message.error('请选择 Exporter')
+    return
+  }
+  if (!exporterCreateOptions.value.some(({ name }) => name === exporterCreateForm.exporter_type)) {
+    message.error('所选主机没有可安装此 Exporter 的目标，请刷新后重试')
     return
   }
   const port = Number(exporterCreateForm.scrape_port)
@@ -1878,29 +1930,67 @@ async function submitExporterCreate() {
   }
 }
 
-// 选中项按 host_id 存；Filebeat 批量动作要按「已纳管/未纳管」拆成两条链路，前者用 target id。
-
-// 未选定具体 Exporter 类型时 record.exporters 可能混装多种 exporter，批量操作语义不明确，
-// 所以批量按钮只在 exporterFilterType 选中后才可用（与单行下拉菜单的可用条件保持一致）。
-const exporterSelectedManagedIds = computed(() => {
-  if (!exporterFilterType.value) return []
-  return overviewSelectedRows.value.flatMap((item) => item.exporters.map((exporter) => exporter.id))
-})
-
+const exporterBatchAction = ref('')
+const exporterBatchType = ref(undefined)
 const EXPORTER_BATCH_ACTIONS = {
   start: { label: '批量启动 Exporter', request: batchStartMonitorTargets },
   stop: { label: '批量停止 Exporter', request: batchStopMonitorTargets },
+  uninstall: { label: '批量下发卸载任务', request: batchUninstallMonitorTargets },
   delete: { label: '批量删除 Exporter', request: batchDeleteMonitorTargets },
 }
 
-async function handleExporterBatch(action) {
-  if (!checkPermission('monitor:execute')) return
-  if (action === 'delete' && !canDeleteTarget.value) return
-  const config = EXPORTER_BATCH_ACTIONS[action]
-  const ids = [...exporterSelectedManagedIds.value]
-  if (!config || !ids.length) {
+function selectedExporterTargets(action) {
+  return overviewSelectedRows.value.flatMap((host) => host.exporters
+    .filter((target) => {
+      if (exporterFilterType.value && target.exporter_type !== exporterFilterType.value) return false
+      if (action === 'delete') return !target.managed_enabled && target.install_status !== 'pending'
+      if (!host.host_agent_online || !target.managed_enabled) return false
+      return action === 'uninstall' ? target.install_status !== 'pending' : target.install_status === 'success'
+    })
+    .map((target) => ({ ...target, hostLabel: host.host_name || host.host_ip || `Host-${host.host_id}` })))
+}
+
+const exporterBatchCandidates = computed(() => selectedExporterTargets(exporterBatchAction.value))
+const exporterBatchTypeOptions = computed(() => [...new Set(exporterBatchCandidates.value.map((target) => target.exporter_type))]
+  .sort().map((type) => ({ label: type, value: type })))
+const exporterBatchTargets = computed(() => exporterBatchCandidates.value
+  .filter((target) => target.exporter_type === exporterBatchType.value))
+
+function canSelectExporterBatch(action) {
+  return selectedExporterTargets(action).length > 0
+}
+
+function openExporterBatch(action) {
+  if (exporterBatchLoading.value || !canSelectExporterBatch(action)) return
+  exporterBatchAction.value = action
+  exporterBatchType.value = exporterFilterType.value || undefined
+}
+
+function confirmExporterBatch() {
+  const action = exporterBatchAction.value
+  const type = exporterBatchType.value
+  const selected = [...exporterBatchTargets.value]
+  if (!selected.length) return
+  exporterBatchAction.value = ''
+  const ids = selected.map(({ id }) => id)
+  if (action === 'delete') {
+    openDeleteConfirm({
+      title: `确认批量删除 ${type}`,
+      summary: '只删除停用的纳管记录，不会下发卸载任务。',
+      items: selected.map(({ hostLabel }) => `${hostLabel} - ${type}`),
+      onConfirm: () => handleExporterBatch(action, ids),
+    })
     return
   }
+  return handleExporterBatch(action, ids)
+}
+
+async function handleExporterBatch(action, ids) {
+  if (!checkPermission('monitor:execute') || exporterBatchLoading.value) return
+  if (action === 'delete' && !canDeleteTarget.value) return
+  if (action === 'uninstall' && !canUninstallTarget.value) return
+  const config = EXPORTER_BATCH_ACTIONS[action]
+  if (!config || !ids.length) return
   exporterBatchLoading.value = action
   try {
     await reportTargetBatch(config.label, config.request(ids))
@@ -1916,23 +2006,6 @@ async function handleExporterBatch(action) {
   } finally {
     exporterBatchLoading.value = ''
   }
-}
-
-function openExporterBatchDeleteConfirm() {
-  if (!canDeleteTarget.value) return
-  if (!exporterFilterType.value) {
-    return
-  }
-  const selected = overviewSelectedRows.value.filter((item) => item.exporters.length)
-  if (!selected.length) {
-    return
-  }
-  openDeleteConfirm({
-    title: `确认批量删除 ${exporterFilterType.value}`,
-    summary: '仅能删除已停用（禁用纳管）且没有安装任务在执行中的 Exporter，其余会在结果里报告失败原因。',
-    items: selected.map((item) => `${item.host_name || item.host_ip || `Host-${item.host_id}`} - ${exporterFilterType.value}`),
-    onConfirm: () => handleExporterBatch('delete'),
-  })
 }
 
 

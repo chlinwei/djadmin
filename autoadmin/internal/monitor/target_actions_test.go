@@ -17,6 +17,45 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestBatchUninstallRejectsOfflineAndMissingTargets(t *testing.T) {
+	pool, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	mock.ExpectQuery("GetTargetHostAddress").WithArgs(18).
+		WillReturnRows(sqlmock.NewRows([]string{"name", "ip"}).AddRow("offline-host", ""))
+	mock.ExpectQuery("GetTargetInstallContext").WithArgs(18).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "host_id", "managed_enabled", "exporter_type",
+			"instance_name", "ip", "os_id", "os_id_like", "os_version_id", "architecture"}).
+			AddRow(18, 8, true, "node_exporter", "offline-host", "", "", "", "", ""))
+	mock.ExpectQuery("GetTargetHostAddress").WithArgs(19).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("GetTargetInstallContext").WithArgs(19).WillReturnError(sql.ErrNoRows)
+	ctx, rec := monitorBatchRequest(`{"ids":[18,19]}`)
+	(&Handler{db: pool}).BatchUninstallTargets(ctx)
+	var body struct {
+		Data struct {
+			Results []struct {
+				ID      int64
+				OK      bool
+				Code    int
+				Message string
+			}
+		}
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	items := body.Data.Results
+	if len(items) != 2 || items[0].ID != 18 || items[0].OK || items[0].Code != 400 ||
+		!strings.Contains(items[0].Message, "离线") || items[1].ID != 19 || items[1].OK || items[1].Code != 404 {
+		t.Fatalf("expected per-target failures without dispatching or changing state, got %s", rec.Body.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBatchCreateTargetKeepsCommittedIDOnOfflineGuard(t *testing.T) {
 	pool, mock, err := sqlmock.New()
 	if err != nil {

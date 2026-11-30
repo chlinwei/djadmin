@@ -149,6 +149,7 @@ func TestActionPermissionsReachHandlersWithoutAdmin(t *testing.T) {
 		{http.MethodPost, "/monitor/packages/batch-delete/", []string{"monitor:view", "monitor:delete"}},
 		{http.MethodPost, "/monitor/targets/batch-create/", []string{"monitor:view", "monitor:create", "monitor:execute"}},
 		{http.MethodPost, "/monitor/targets/batch-delete/", []string{"monitor:view", "monitor:delete", "monitor:execute"}},
+		{http.MethodPost, "/monitor/targets/batch-uninstall/", []string{"monitor:view", "monitor:update", "monitor:execute"}},
 		{http.MethodPost, "/monitor/log-targets/batch-create/", []string{"monitor:view", "monitor:log_collect:view", "monitor:log_collect:create", "monitor:log_collect:execute"}},
 		{http.MethodPost, "/monitor/log-targets/batch-delete/", []string{"monitor:view", "monitor:log_collect:view", "monitor:log_collect:delete", "monitor:log_collect:execute"}},
 		{http.MethodPost, "/monitor/log-targets/batch-jobs/", []string{"monitor:view", "monitor:log_collect:view", "monitor:log_collect:execute"}},

@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import Antd from 'ant-design-vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { checkPermission } from '@/directives/permission/permission'
 import request from '@/util/request'
 import Monitor from './index.vue'
 
@@ -10,7 +11,7 @@ vi.mock('@/util/request', () => ({
   default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), del: vi.fn(), fileUpload: vi.fn() },
   getMediaUrl: vi.fn(),
 }))
-vi.mock('@/directives/permission/permission', () => ({ checkPermission: () => false }))
+vi.mock('@/directives/permission/permission', () => ({ checkPermission: vi.fn() }))
 
 const response = (data) => ({ data: { code: 200, data } })
 const result = (exitCode) => response({ status: exitCode === 0 ? 'success' : 'failed', exit_code: exitCode })
@@ -21,22 +22,28 @@ let wrapper
 let installStatus
 let serviceStatus
 let promTargets
+let additionalExporters
+let additionalHosts
 function exporter() {
   return { id: 8, exporter_type: 'node_exporter', scrape_port: 9100, managed_enabled: true, install_status: installStatus }
 }
 
 beforeEach(() => {
+  checkPermission.mockReturnValue(false)
   installStatus = 'success'
   serviceStatus = () => Promise.resolve(result(4))
   promTargets = []
+  additionalExporters = []
+  additionalHosts = []
   request.get.mockImplementation((url, params) => {
+    if (url === 'monitor/targets/exporter-options/') return Promise.resolve(response([{ name: 'node_exporter', default_port: 9100 }]))
     if (url === 'monitor/targets/prometheus/targets/') return Promise.resolve(response({ results: promTargets }))
     if (url === 'monitor/targets/host-overview/') {
-      return Promise.resolve(response({ count: 1, results: [{
+      return Promise.resolve(response({ count: 1 + additionalHosts.length, results: [{
         host_id: 7, host_name: 'host-129', host_ip: '10.25.66.129', host_agent_online: true,
-        exporters: [exporter()],
+        exporters: [exporter(), ...additionalExporters],
         ...(params?.exporter_type ? { ...exporter(), managed: true } : {}),
-      }] }))
+      }, ...additionalHosts] }))
     }
     if (url === 'monitor/targets/8/check-service-status/') return serviceStatus()
     if (url === 'monitor/targets/host-group-tree/') return Promise.resolve(response({ groups: [] }))
@@ -66,6 +73,73 @@ function deferred() {
   const promise = new Promise((done) => { resolve = done })
   return { promise, resolve }
 }
+
+describe('全部 Exporter 批量操作', () => {
+  it('仅启用 node_exporter 且所选主机已运行时，禁用行内和批量安装', async () => {
+    checkPermission.mockReturnValue(true)
+    serviceStatus = () => Promise.resolve(result(0))
+    await mountPage()
+    await wrapper.get('thead input[type=checkbox]').setValue(true)
+    expect(wrapper.text()).toContain('运行中')
+    const buttons = wrapper.findAll('button')
+    expect(buttons.find((button) => button.text() === '安装 Exporter').element.disabled).toBe(true)
+    expect(buttons.find((button) => button.text().startsWith('批量安装')).element.disabled).toBe(true)
+  })
+
+  it('混选已纳管和未纳管主机时，只向未纳管的在线主机下发安装', async () => {
+    checkPermission.mockReturnValue(true)
+    additionalHosts = [
+      { host_id: 9, host_name: 'new-host', host_agent_online: true, exporters: [] },
+      { host_id: 10, host_name: 'offline-host', host_agent_online: false, exporters: [] },
+    ]
+    request.post.mockResolvedValue(response({ results: [{ id: 9, ok: true }] }))
+    await mountPage()
+    await wrapper.get('thead input[type=checkbox]').setValue(true)
+    await wrapper.findAll('button').find((button) => button.text().startsWith('批量安装')).trigger('click')
+    const dialog = [...document.body.querySelectorAll('.ant-modal')].find((item) => item.textContent.includes('纳管并安装 Exporter'))
+    expect(dialog.querySelector('input[value^="可安装"]').value).toBe('可安装 1 台，跳过 2 台')
+    dialog.querySelector('.ant-modal-footer .ant-btn-primary').click()
+    await flushPromises()
+    expect(request.post).toHaveBeenCalledTimes(1)
+    expect(request.post).toHaveBeenCalledWith('monitor/targets/batch-create/', {
+      host_ids: [9], exporter_type: 'node_exporter', scrape_port: 9100, install_now: true,
+    }, null, expect.any(Object))
+  })
+
+  it.each([
+    ['停止', '批量停止 Exporter', 'batch-stop-service'],
+    ['卸载', '批量下发卸载任务', 'batch-uninstall'],
+  ])('点击%s后只发送预览中所选类型的目标 ID', async (action, title, endpoint) => {
+    checkPermission.mockReturnValue(true)
+    additionalExporters = [{ ...exporter(), id: 18, exporter_type: 'blackbox_exporter' }]
+    additionalHosts = [{
+      host_id: 99, host_name: 'offline-host', host_agent_online: false,
+      exporters: [{ ...exporter(), id: 98, exporter_type: 'blackbox_exporter' }],
+    }]
+    request.post.mockResolvedValue(response({ results: [{ id: 18, ok: true }] }))
+    await mountPage()
+    await wrapper.get('thead input[type=checkbox]').setValue(true)
+    const button = wrapper.findAll('button').find((candidate) => candidate.text().replace(/\s/g, '') === action)
+    expect(button.element.disabled).toBe(false)
+    await button.trigger('click')
+
+    const dialog = [...document.body.querySelectorAll('.ant-modal')].find((item) => item.textContent.includes(title))
+    const confirm = dialog.querySelector('.ant-modal-footer .ant-btn-primary')
+    expect(confirm.disabled).toBe(true)
+    expect(request.post).not.toHaveBeenCalled()
+    dialog.querySelector('.ant-select-selector').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    await flushPromises()
+    const option = [...document.body.querySelectorAll('.ant-select-item-option')]
+      .find((item) => item.textContent.trim() === 'blackbox_exporter')
+    option.click()
+    await flushPromises()
+    expect([...dialog.querySelectorAll('li')].map((item) => item.textContent)).toEqual(['host-129'])
+    confirm.click()
+    await flushPromises()
+    expect(request.post).toHaveBeenCalledTimes(1)
+    expect(request.post).toHaveBeenCalledWith(`monitor/targets/${endpoint}/`, { ids: [18] }, null, expect.any(Object))
+  })
+})
 
 describe('Prometheus 采集目标', () => {
   it('点击第 2 页切换显示的目标，刷新后仍显示第 2 页', async () => {

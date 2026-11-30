@@ -518,6 +518,7 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	monitorRoutes.POST("/targets/batch-delete/", middleware.RequirePermission("monitor:delete"), middleware.RequirePermission("monitor:execute"), monitorHandler.BatchDeleteTargets)
 	monitorRoutes.POST("/targets/batch-start-service/", middleware.RequirePermission("monitor:execute"), monitorHandler.BatchStartTargetService)
 	monitorRoutes.POST("/targets/batch-stop-service/", middleware.RequirePermission("monitor:execute"), monitorHandler.BatchStopTargetService)
+	monitorRoutes.POST("/targets/batch-uninstall/", middleware.RequirePermission("monitor:update"), middleware.RequirePermission("monitor:execute"), monitorHandler.BatchUninstallTargets)
 	monitorRoutes.GET("/targets/:id/", monitorHandler.GetTarget)
 	monitorRoutes.PATCH("/targets/:id/", middleware.RequirePermission("monitor:update"), monitorHandler.UpdateTarget)
 	monitorRoutes.PUT("/targets/:id/", middleware.RequirePermission("monitor:update"), monitorHandler.UpdateTarget)

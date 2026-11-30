@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"autoadmin/internal/api/response"
+	"autoadmin/internal/shared/apperror"
 	"autoadmin/internal/shared/installhistory"
 
 	"github.com/gin-gonic/gin"
@@ -109,16 +110,29 @@ func (handler *Handler) setTargetInstallState(ginContext *gin.Context, id int64,
 }
 
 func (handler *Handler) dispatchExporterJob(ginContext *gin.Context, row targetInstallRow) (int64, error) {
+	return handler.enqueueExporterJob(ginContext, row, false)
+}
+
+func (handler *Handler) enqueueExporterJob(ginContext *gin.Context, row targetInstallRow, explicitUninstall bool) (int64, error) {
+	if explicitUninstall && !row.ManagedEnabled {
+		return 0, apperror.New(apperror.CodeInvalidArgument, "Exporter 已停用纳管，请使用重新卸载处理失败任务")
+	}
 	action := "install"
-	if !row.ManagedEnabled {
+	if !row.ManagedEnabled || explicitUninstall {
 		action = "uninstall"
 	}
 	exporter := strings.TrimSpace(row.ExporterType)
+	fail := func(status, message string) error {
+		if explicitUninstall {
+			return apperror.New(apperror.CodeInvalidArgument, message)
+		}
+		return handler.setTargetInstallState(ginContext, row.ID, status, message)
+	}
 	if strings.TrimSpace(row.HostName) == "" {
-		return 0, handler.setTargetInstallState(ginContext, row.ID, "failed", fmt.Sprintf("主机未绑定 agent 实例，无法下发 %s %s任务", exporter, action))
+		return 0, fail("failed", fmt.Sprintf("主机未绑定 agent 实例，无法下发 %s %s任务", exporter, action))
 	}
 	if handler.gateway == nil || !handler.gateway.IsOnline(row.HostName) {
-		return 0, handler.setTargetInstallState(ginContext, row.ID, "failed", "主机 agent 离线，无法下发任务，请先确认 agent 运行状态")
+		return 0, fail("failed", "主机 agent 离线，无法下发任务，请先确认 agent 运行状态")
 	}
 	pending, _, err := monitorTargetPending(ginContext, handler.db, row.ID)
 	if err != nil {
@@ -126,16 +140,23 @@ func (handler *Handler) dispatchExporterJob(ginContext *gin.Context, row targetI
 	}
 	if pending {
 		// 与 Django 一致：保持 pending 并提示已有任务，由用户先取消再重试。
-		return 0, handler.setTargetInstallState(ginContext, row.ID, "pending", fmt.Sprintf("%s任务已存在（pending）", action))
+		return 0, fail("pending", fmt.Sprintf("%s任务已存在（pending）", action))
 	}
 
 	packageRow, playbookID, extra, err := handler.prepareExporterDispatch(ginContext, row, action)
 	if err != nil {
+		var failure guardFailure
+		if errors.As(err, &failure) {
+			return 0, fail(failure.status, failure.message)
+		}
 		return 0, err
 	}
 	content, err := playbookContent(ginContext, handler.db, playbookID)
 	if err != nil {
-		return 0, handler.setTargetInstallState(ginContext, row.ID, "failed", fmt.Sprintf("%s 绑定的 %s Playbook 已不存在，请重新在监控软件仓库中选择", exporter, action))
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		return 0, fail("failed", fmt.Sprintf("%s 绑定的 %s Playbook 已不存在，请重新在监控软件仓库中选择", exporter, action))
 	}
 
 	summary := "已下发安装任务"
@@ -149,7 +170,35 @@ func (handler *Handler) dispatchExporterJob(ginContext *gin.Context, row targetI
 	}}}
 	inventoryJSON, _ := json.Marshal(inventory)
 	extraJSON, _ := json.Marshal(extra)
-	queries := db.New(handler.db)
+	tx, err := handler.db.BeginTx(ginContext, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	queries := db.New(tx)
+	// Serialize dispatch per target and publish the desired state and job together.
+	locked, err := queries.GetMonitorTargetPatchForUpdate(ginContext, row.ID)
+	if err != nil {
+		return 0, err
+	}
+	if locked.ManagedEnabled != row.ManagedEnabled || locked.ExporterType != row.ExporterType {
+		return 0, apperror.New(apperror.CodeInvalidArgument, "Exporter 配置已变化，请刷新后重试")
+	}
+	latest, err := queries.GetTargetInstallHistoryForTimeout(ginContext, sql.NullInt64{Int64: row.ID, Valid: true})
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if latest.Status == "pending" || latest.Status == "running" {
+		return 0, apperror.New(apperror.CodeInvalidArgument, "有任务正在执行，请等待结束")
+	}
+	if explicitUninstall {
+		if err := queries.UpdateMonitorTargetPatch(ginContext, db.UpdateMonitorTargetPatchParams{
+			ExporterType: locked.ExporterType, ScrapePort: locked.ScrapePort, Labels: locked.Labels,
+			Remark: locked.Remark, UpdateTime: now, ID: row.ID, ManagedEnabled: false,
+		}); err != nil {
+			return 0, err
+		}
+	}
 	jobID, err := queries.CreateMonitorTargetJob(ginContext, db.CreateMonitorTargetJobParams{
 		CreateTime: now, UpdateTime: now, JobID: uuid.NewString(),
 		InventorySnapshot: inventoryJSON, ExtraVars: extraJSON,
@@ -177,12 +226,15 @@ func (handler *Handler) dispatchExporterJob(ginContext *gin.Context, row targetI
 		AutomationJobIDSnapshot:   sql.NullInt64{Int64: jobID, Valid: true},
 	})
 	if err != nil {
-		return jobID, err
+		return 0, err
 	}
 	if err = queries.MarkTargetInstallPending(ginContext, db.MarkTargetInstallPendingParams{
 		InstallMessage: summary, UpdateTime: now, ID: row.ID,
 	}); err != nil {
-		return jobID, err
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	// playbook 可能执行数分钟，异步跑，前端通过列表刷新和安装历史查看进度。
 	go func() {
@@ -252,13 +304,13 @@ func (handler *Handler) prepareExporterDispatch(ginContext *gin.Context, target 
 	if action == "uninstall" {
 		row, err := db.New(handler.db).GetUninstallPackageForTarget(ginContext, exporter)
 		if err == sql.ErrNoRows {
-			return noop, 0, nil, handler.setTargetInstallState(ginContext, target.ID, "failed", fmt.Sprintf("本地软件仓库缺少 %s 的启用安装包，无法下发卸载任务", exporter))
+			return noop, 0, nil, guardFailure{status: "failed", message: fmt.Sprintf("本地软件仓库缺少 %s 的启用安装包，无法下发卸载任务", exporter)}
 		}
 		if err != nil {
 			return noop, 0, nil, err
 		}
 		if !row.UninstallPlaybookTemplateID.Valid {
-			return noop, 0, nil, handler.setTargetInstallState(ginContext, target.ID, "failed", fmt.Sprintf("%s 未配置卸载 Playbook，请在监控软件仓库中选择", exporter))
+			return noop, 0, nil, guardFailure{status: "failed", message: fmt.Sprintf("%s 未配置卸载 Playbook，请在监控软件仓库中选择", exporter)}
 		}
 		return exporterPackageRow{
 			Version: row.Version, Arch: row.Arch, Family: row.PlatformFamily, Major: row.PlatformMajor,

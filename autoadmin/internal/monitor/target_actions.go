@@ -299,6 +299,31 @@ func (handler *Handler) BatchStopTargetService(context *gin.Context) {
 	handler.batchControlTargetService(context, "stop")
 }
 
+func (handler *Handler) BatchUninstallTargets(c *gin.Context) {
+	ids, ok := batchTargetIDs(c)
+	if !ok {
+		return
+	}
+	results := make([]response.BatchResult, 0, len(ids))
+	for _, id := range ids {
+		label := targetHostLabel(c, handler.db, id)
+		row, err := loadMonitorTargetRow(c, handler.db, id)
+		var jobID int64
+		if errors.Is(err, sql.ErrNoRows) {
+			err = apperror.New(apperror.CodeNotFound, "monitor target not found")
+		} else if err == nil {
+			jobID, err = handler.enqueueExporterJob(c, row, true)
+		}
+		item := response.BatchItem(id, err)
+		item.Host = label
+		if err == nil {
+			item.Detail = gin.H{"job_id": jobID}
+		}
+		results = append(results, item)
+	}
+	targetbatch.Report(c, results, nil)
+}
+
 func (handler *Handler) batchControlTargetService(context *gin.Context, action string) {
 	ids, ok := batchTargetIDs(context)
 	if !ok {

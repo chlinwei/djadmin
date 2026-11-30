@@ -371,6 +371,10 @@ export function batchStartMonitorTargets(ids) {
   return postTargetBatch('targets/batch-start-service/', { ids })
 }
 
+export function batchUninstallMonitorTargets(ids) {
+  return postTargetBatch('targets/batch-uninstall/', { ids })
+}
+
 export function batchStopMonitorTargets(ids) {
   return postTargetBatch('targets/batch-stop-service/', { ids })
 }

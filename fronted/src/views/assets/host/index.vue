@@ -237,10 +237,10 @@
                             <div :key="record.id">
                                 <a-row :gutter="6" class="action_row" :wrap="false">
                                     <a-col v-permission="'assets:hosts:view'">
-                                        <a-tooltip title="查看详情" placement="top">
+                                        <a-tooltip title="查看监控" placement="top">
                                             <a-button type="link" size="small" class="host-detail-action detail-action" @click="openDetail(record.id)">
                                                 <FontAwesomeIcon :icon="['fas', 'eye']" />
-                                                <span>详情</span>
+                                                <span>监控</span>
                                             </a-button>
                                         </a-tooltip>
                                     </a-col>

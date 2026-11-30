@@ -18,7 +18,7 @@ import {
   copyTextWithFallback,
   normalizeUnifiedLogAliases,
 } from '../../utils/logHelpers'
-import { goToAssetHost } from '../../utils/scopeHelpers'
+import { goToAssetHostDetail } from '../../utils/scopeHelpers'
 import {
   normalizeJobStatus,
   statusColor,
@@ -475,10 +475,7 @@ function openWorkflowRunHostViewer(record) {
 }
 
 function handleJobHostViewerHostClick(item) {
-  const hostId = Number(item?.host_id || 0)
-  if (Number.isInteger(hostId) && hostId > 0) {
-    goToAssetHost(router, message, hostId, item?.host_name || item?.instance_name || '')
-  }
+  return goToAssetHostDetail(router, item?.host_id)
 }
 
 async function openLogViewer(record) {

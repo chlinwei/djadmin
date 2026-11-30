@@ -81,36 +81,8 @@ export function removeLimitToken(limitText, tokenText) {
     .trim()
 }
 
-export const ASSET_HOST_ROUTE_CANDIDATES = ['/assets/hosts', '/assets/host', '/assets/hosts/index', '/assets/host/index']
-
-export function resolveAssetHostListPath(router) {
-  for (const path of ASSET_HOST_ROUTE_CANDIDATES) {
-    const resolved = router.resolve({ path })
-    if (Array.isArray(resolved?.matched) && resolved.matched.length > 0) {
-      return path
-    }
-  }
-  return ''
-}
-
-export function goToAssetHost(router, messageApi, hostId, hostName = '') {
+export function goToAssetHostDetail(router, hostId) {
   const normalizedHostId = Number(hostId)
-  if (!Number.isInteger(normalizedHostId) || normalizedHostId <= 0) {
-    return
-  }
-
-  const hostListPath = resolveAssetHostListPath(router)
-  if (!hostListPath) {
-    messageApi.warning('未找到资产主机页面路由')
-    return
-  }
-
-  const searchText = String(hostName || '').trim()
-  router.push({
-    path: hostListPath,
-    query: {
-      host_id: String(normalizedHostId),
-      ...(searchText ? { search: searchText } : {}),
-    },
-  })
+  if (!Number.isSafeInteger(normalizedHostId) || normalizedHostId <= 0) return
+  return router.push({ name: '主机监控', params: { id: String(normalizedHostId) } })
 }

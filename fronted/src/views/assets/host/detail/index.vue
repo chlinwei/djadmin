@@ -7,7 +7,7 @@
                         <FontAwesomeIcon :icon="['fas', 'arrow-left']" />
                         <span>&nbsp;返回</span>
                     </a-button>
-                    <span class="detail-title">主机详情</span>
+                    <span class="detail-title">主机监控</span>
                     <a-tag v-if="detailHost?.id" color="blue">ID: {{ detailHost.id }}</a-tag>
                     <a-tag v-if="detailHost?.id" :color="detailHost?.agent_online ? 'success' : 'error'">
                         Agent {{ detailHost?.agent_online ? '在线' : '离线' }}
@@ -26,7 +26,7 @@
                     v-if="!loading && !detailHost"
                     type="warning"
                     show-icon
-                    message="未找到主机详情"
+                    message="未找到主机"
                     description="请返回列表重试，或确认该主机是否已被删除。"
                 />
 

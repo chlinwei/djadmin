@@ -250,7 +250,7 @@ export const staticRouterMap = [
             },
             {
                 path: '/assets/hosts/detail/:id',
-                name: '主机详情页',
+                name: '主机监控',
                 component: () => import('../views/assets/host/detail/index.vue'),
             },
         ]

@@ -155,7 +155,7 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
     vi.clearAllMocks()
   })
 
-  it.each([false, true])('缓存切换后详情入口在管理权限=%s 时保持默认弹层、顶部提示和可点击行为', async (canUpdate) => {
+  it.each([false, true])('缓存切换后监控入口在管理权限=%s 时保持默认弹层、顶部提示和可点击行为', async (canUpdate) => {
     const originalPermissions = store.state.perms
     const permissions = ['assets:hosts:view', ...(canUpdate ? ['assets:hosts:update', 'assets:hosts:execute'] : [])]
     store.state.perms = permissions
@@ -181,9 +181,9 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
       const entry = entries[0]
       expect(entry.classes()).toContain('ant-btn-link')
       expect(entry.classes()).toContain('detail-action')
-      expect(entry.text()).toBe('详情')
+      expect(entry.text()).toBe('监控')
       expect(entry.get('font-awesome-icon-stub').attributes('icon')).toBe('fas,eye')
-      const tooltip = wrapper.findAllComponents(Tooltip).find((item) => item.props('title') === '查看详情')
+      const tooltip = wrapper.findAllComponents(Tooltip).find((item) => item.props('title') === '查看监控')
       expect(tooltip.props('placement')).toBe('top')
       for (const actionTooltip of wrapper.findAllComponents(Tooltip)) {
         expect(actionTooltip.props('getPopupContainer')).toBeUndefined()
@@ -194,7 +194,7 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
         await new Promise((resolve) => setTimeout(resolve, 150))
         await flushPromises()
         const popup = Array.from(document.querySelectorAll('.ant-tooltip'))
-          .find((element) => element.textContent === '查看详情' && !element.classList.contains('ant-tooltip-hidden'))
+          .find((element) => element.textContent === '查看监控' && !element.classList.contains('ant-tooltip-hidden'))
         expect(popup).toBeTruthy()
         expect(document.body.contains(popup)).toBe(true)
         expect(wrapper.element.contains(popup)).toBe(false)

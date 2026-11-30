@@ -53,6 +53,7 @@
             :scroll="{ x: 1700 }"
             :locale="tableLocale"
             :pagination="promTargetPagination"
+            @change="handlePromTargetTableChange"
           />
         </a-tab-pane>
 
@@ -1655,6 +1656,11 @@ async function loadPromTargets() {
   const res = await getPrometheusTargets()
   const data = parseApiData(res)
   return Array.isArray(data.results) ? data.results : []
+}
+
+function handlePromTargetTableChange({ current, pageSize }) {
+  promTargetPagination.current = current
+  promTargetPagination.pageSize = pageSize
 }
 
 async function loadPromTsdbStatus() {

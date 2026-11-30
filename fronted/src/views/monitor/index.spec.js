@@ -20,6 +20,7 @@ window.getComputedStyle = (element) => originalGetComputedStyle(element)
 let wrapper
 let installStatus
 let serviceStatus
+let promTargets
 function exporter() {
   return { id: 8, exporter_type: 'node_exporter', scrape_port: 9100, managed_enabled: true, install_status: installStatus }
 }
@@ -27,7 +28,9 @@ function exporter() {
 beforeEach(() => {
   installStatus = 'success'
   serviceStatus = () => Promise.resolve(result(4))
+  promTargets = []
   request.get.mockImplementation((url, params) => {
+    if (url === 'monitor/targets/prometheus/targets/') return Promise.resolve(response({ results: promTargets }))
     if (url === 'monitor/targets/host-overview/') {
       return Promise.resolve(response({ count: 1, results: [{
         host_id: 7, host_name: 'host-129', host_ip: '10.25.66.129', host_agent_online: true,
@@ -48,12 +51,12 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-async function mountPage() {
+async function mountPage(tab = 'managed-targets') {
   wrapper = mount(Monitor, {
     attachTo: document.body,
     global: { plugins: [Antd], stubs: { FontAwesomeIcon: true, RouterLink: true } },
   })
-  wrapper.vm.activeTabKey = 'managed-targets'
+  wrapper.vm.activeTabKey = tab
   await flushPromises()
   return wrapper
 }
@@ -63,6 +66,28 @@ function deferred() {
   const promise = new Promise((done) => { resolve = done })
   return { promise, resolve }
 }
+
+describe('Prometheus 采集目标', () => {
+  it('点击第 2 页切换显示的目标，刷新后仍显示第 2 页', async () => {
+    promTargets = Array.from({ length: 12 }, (_, index) => ({
+      job: 'node', instance: `target-${index + 1}:9100`, health: 'up',
+    }))
+    await mountPage('prom-targets')
+    const instances = () => wrapper.findAll('tbody tr[data-row-key]').map((row) => row.attributes('data-row-key'))
+    const targetRequests = () => request.get.mock.calls.filter(([url]) => url === 'monitor/targets/prometheus/targets/')
+    expect(instances()).toEqual(promTargets.slice(0, 10).map(({ instance }) => instance))
+    const secondPage = promTargets.slice(10).map(({ instance }) => instance)
+
+    await wrapper.get('.ant-pagination-item-2').trigger('click')
+    expect(instances()).toEqual(secondPage)
+    expect(targetRequests()).toHaveLength(1)
+
+    await wrapper.get('.right-actions button.ant-btn').trigger('click')
+    await flushPromises()
+    expect(targetRequests()).toHaveLength(2)
+    expect(instances()).toEqual(secondPage)
+  })
+})
 
 describe('Exporter 安装状态', () => {
   it('安装期间显示进度，完成后等待新查询并展示真实服务状态', async () => {

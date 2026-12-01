@@ -2,18 +2,20 @@ import { flushPromises, mount } from '@vue/test-utils'
 import Antd, { Modal } from 'ant-design-vue'
 import { describe, expect, it, vi } from 'vitest'
 import * as api from '@/api/monitor'
+import { getApplicationList } from '@/api/assets/application'
 import { checkPermission } from '@/directives/permission/permission'
 import request from '@/util/request'
 import AlertRules from './index.vue'
 import VmalertEvaluator from '../components/VmalertEvaluator.vue'
 
-const defaultGroup = { id: 'default-id', name: 'default', interval_seconds: 60 }
+const defaultGroup = { id: 'default-id', name: 'default', interval_seconds: 60, scope: 'host', application_id: null }
 
 vi.mock('@/directives/permission/permission', () => ({
   checkPermission: vi.fn((permission) => ['monitor:view', 'monitor:create', 'monitor:update', 'monitor:execute', 'monitor:delete'].includes(permission)),
 }))
 
 vi.mock('@/util/request', () => ({ default: { patch: vi.fn() } }))
+vi.mock('@/api/assets/application', () => ({ getApplicationList: vi.fn() }))
 
 vi.mock('@/api/monitor', () => ({
   getManagedAlertRules: vi.fn(async () => ({ data: { data: { groups: [defaultGroup], results: [] } } })),
@@ -127,6 +129,63 @@ it('asks for confirmation before publishing rules', async () => {
     expect(api.publishManagedAlertRules).not.toHaveBeenCalled()
   } finally {
     Modal.destroyAll()
+    wrapper.unmount()
+  }
+})
+
+it('requires one application for application groups, clears it for host groups and does not publish', async () => {
+  const permissions = checkPermission.getMockImplementation()
+  checkPermission.mockImplementation(permission => permission === 'assets:applications:view' || permissions(permission))
+  getApplicationList.mockResolvedValue({ data: { data: { results: [
+    { id: 12, name: '订单 MySQL' },
+    { id: 42, name: '支付 MySQL' },
+  ], totalPages: 1 } } })
+  api.saveManagedAlertGroup.mockResolvedValue({ data: { data: { id: 'mysql' } } })
+  const wrapper = mount(AlertRules, { global: { plugins: [Antd], stubs: {
+    FontAwesomeIcon: true,
+    ATable: true,
+    AModal: { props: ['open'], template: '<div v-if="open"><slot /><button @click="$emit(\'ok\')">保存组</button></div>' },
+    ASelect: { name: 'ScopedSelect', props: ['value', 'options', 'mode', 'placeholder'], template: '<div />' },
+  } } })
+  try {
+    await flushPromises()
+    const selects = () => wrapper.findAllComponents({ name: 'ScopedSelect' })
+    const scope = () => selects().find(select => select.props('options')?.some(({ value }) => value === 'application'))
+    const application = () => selects().find(select => select.props('placeholder') === '请选择一个应用')
+    const button = (label) => wrapper.findAll('button').find(item => item.text().trim() === label)
+    await button('新增规则组').trigger('click')
+    expect(scope().props('value')).toBe('host')
+    expect(application()).toBeUndefined()
+    scope().vm.$emit('update:value', 'application')
+    await flushPromises()
+    expect(application().props('mode')).toBeUndefined()
+    expect(application().props('options')).toEqual([
+      { value: 12, label: '订单 MySQL' },
+      { value: 42, label: '支付 MySQL' },
+    ])
+    await button('保存组').trigger('click')
+    expect(api.saveManagedAlertGroup).not.toHaveBeenCalled()
+    application().vm.$emit('update:value', 12)
+    await button('保存组').trigger('click')
+    await flushPromises()
+    expect(api.saveManagedAlertGroup).toHaveBeenLastCalledWith({
+      id: '', name: '', interval_seconds: 60, scope: 'application', application_id: 12,
+    })
+
+    await wrapper.vm.openGroup({ id: 'mysql', name: 'mysql', interval_seconds: 30, scope: 'application', application_id: 12 })
+    await flushPromises()
+    expect(application().props('value')).toBe(12)
+    scope().vm.$emit('update:value', 'host')
+    await flushPromises()
+    expect(application()).toBeUndefined()
+    await button('保存组').trigger('click')
+    await flushPromises()
+    expect(api.saveManagedAlertGroup).toHaveBeenLastCalledWith({
+      id: 'mysql', name: 'mysql', interval_seconds: 30, scope: 'host', application_id: null,
+    })
+    expect(api.publishManagedAlertRules).not.toHaveBeenCalled()
+  } finally {
+    checkPermission.mockImplementation(permissions)
     wrapper.unmount()
   }
 })

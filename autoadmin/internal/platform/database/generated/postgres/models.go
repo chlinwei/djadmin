@@ -875,6 +875,11 @@ type MonitorAlertNotificationEvent struct {
 	AlertID          int64          `json:"alert_id"`
 }
 
+type MonitorAlertServiceGroup struct {
+	ServiceID int64  `json:"service_id"`
+	GroupID   string `json:"group_id"`
+}
+
 type MonitorElasticsearchCluster struct {
 	ID                int64        `json:"id"`
 	CreateTime        time.Time    `json:"create_time"`

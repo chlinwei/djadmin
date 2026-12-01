@@ -73,7 +73,7 @@ func serviceRetentionTierRows(code string, enabled bool) *sqlmock.Rows {
 		AddRow(3, time.Now(), time.Now(), code, "Standard", 1, 30, "d", "1d", enabled, false, "")
 }
 
-func TestFinishServiceDeletionRemovesOnlyUnsharedDeployments(t *testing.T) {
+func TestFinishServiceDeletionRemovesOnlyUnsharedDeploymentsAndSerializesAlertUnbinding(t *testing.T) {
 	pool, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +96,10 @@ func TestFinishServiceDeletionRemovesOnlyUnsharedDeployments(t *testing.T) {
 		mock.ExpectExec("DELETE FROM assets_application_deployment[\\s\\S]+NOT EXISTS").
 			WithArgs(id).WillReturnResult(sqlmock.NewResult(0, affected))
 	}
+	mock.ExpectQuery("ListServiceAlertGroupIDs").WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"group_id"}).AddRow("mysql"))
+	mock.ExpectQuery("LockManagedAlertDraft").
+		WillReturnRows(sqlmock.NewRows([]string{"rules"}).AddRow([]byte("{}")))
 	mock.ExpectExec("DELETE FROM assets_application_service WHERE").WithArgs(int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()

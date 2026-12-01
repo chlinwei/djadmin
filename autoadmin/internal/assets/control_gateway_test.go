@@ -135,6 +135,7 @@ func TestSaveServiceValidatesDeploymentTemplateWithinTransaction(t *testing.T) {
 				if conflict {
 					mock.ExpectRollback()
 				} else {
+					expectNoServiceAlertGroups(mock, 18)
 					mock.ExpectCommit()
 				}
 				_, err = NewRepository(database).SaveApplicationService(context.Background(), 18, input, nil)

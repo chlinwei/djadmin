@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -33,16 +34,18 @@ const (
 )
 
 type managedRule struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Group           string `json:"group"`
-	Expression      string `json:"expression"`
-	ForSeconds      int    `json:"for_seconds"`
-	IntervalSeconds int    `json:"interval_seconds"`
-	Severity        string `json:"severity"`
-	Summary         string `json:"summary"`
-	Description     string `json:"description"`
-	Enabled         bool   `json:"enabled"`
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	Group           string  `json:"group"`
+	Expression      string  `json:"expression"`
+	ForSeconds      int     `json:"for_seconds"`
+	IntervalSeconds int     `json:"interval_seconds"`
+	Severity        string  `json:"severity"`
+	Summary         string  `json:"summary"`
+	Description     string  `json:"description"`
+	Enabled         bool    `json:"enabled"`
+	ServiceIDs      []int64 `json:"service_ids,omitempty"`
+	ApplicationID   int64   `json:"application_id,omitempty"`
 }
 
 func (rule managedRule) snapshot() prometheusAlertRule {
@@ -128,6 +131,8 @@ func (handler *Handler) applyDraftGroup(ctx context.Context, rule *managedRule) 
 		return apperror.New(apperror.CodeInvalidArgument, "规则组不存在，请刷新后重试")
 	}
 	rule.IntervalSeconds = group.IntervalSeconds
+	rule.ApplicationID = group.ApplicationID
+	rule.ServiceIDs = nil
 	return nil
 }
 
@@ -143,6 +148,10 @@ func dryRunManagedAlertRule(ctx context.Context, rule managedRule) error {
 	// Check disabled drafts too, using the same YAML shape as a published rule.
 	rule.Enabled = true
 	rule.ID = uuid.NewString()
+	if rule.ApplicationID > 0 {
+		// Validate the scoped expression shape even before any service opts in.
+		rule.ServiceIDs = []int64{1}
+	}
 	rendered, err := renderManagedRules([]managedRule{rule}, uuid.NewString())
 	if err != nil {
 		return err
@@ -203,12 +212,21 @@ func (handler *Handler) ManagedAlertRules(c *gin.Context) {
 		managedRule
 		PublicationStatus string `json:"publication_status"`
 	}
+	resolved, err := resolveManagedAlertScopes(c, q, draft)
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	resolvedByID := make(map[string]managedRule, len(resolved))
+	for _, rule := range resolved {
+		resolvedByID[rule.ID] = rule
+	}
 	results := make([]listedRule, 0, len(draft.Rules))
 	for _, rule := range draft.Rules {
 		status := "unpublished"
 		if previous, ok := published[rule.ID]; ok {
 			status = "modified"
-			if previous == rule {
+			if current, ok := resolvedByID[rule.ID]; ok && reflect.DeepEqual(previous, current) {
 				status = "published"
 			}
 		}
@@ -234,8 +252,8 @@ func (handler *Handler) SaveManagedAlertRule(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	err := handler.editManagedDraft(c, func(draft *managedAlertDraft) error {
-		if group, ok := draft.groupByName(rule.Group); !ok || group.IntervalSeconds != rule.IntervalSeconds {
+	err := handler.editManagedDraft(c, func(draft *managedAlertDraft, _ *db.Queries) error {
+		if group, ok := draft.groupByName(rule.Group); !ok || group.IntervalSeconds != rule.IntervalSeconds || group.ApplicationID != rule.ApplicationID {
 			return apperror.New(apperror.CodeInvalidArgument, "校验期间规则组已变更，请刷新后重试")
 		}
 		if rule.ID == "" {
@@ -287,10 +305,10 @@ func (handler *Handler) SetManagedAlertRuleEnabled(c *gin.Context) {
 				return
 			}
 			// Check the validated rule under the lock without overwriting unrelated changes.
-			err := handler.editManagedDraft(ctx, func(latest *managedAlertDraft) error {
+			err := handler.editManagedDraft(ctx, func(latest *managedAlertDraft, _ *db.Queries) error {
 				for i := range latest.Rules {
 					if latest.Rules[i].ID == id {
-						if latest.Rules[i] != current {
+						if !reflect.DeepEqual(latest.Rules[i], current) {
 							return apperror.New(apperror.CodeInvalidArgument, "校验期间规则已变更，请刷新后重试")
 						}
 						latest.Rules[i].Enabled = *input.Enabled
@@ -318,7 +336,7 @@ func (handler *Handler) DeleteManagedAlertRules(c *gin.Context) {
 		response.BusinessError(c, 400, "请选择要删除的规则", nil)
 		return
 	}
-	err := handler.editManagedDraft(c, func(draft *managedAlertDraft) error {
+	err := handler.editManagedDraft(c, func(draft *managedAlertDraft, _ *db.Queries) error {
 		selected := make(map[string]bool)
 		for _, id := range input.IDs {
 			selected[id] = true
@@ -342,7 +360,7 @@ func (handler *Handler) DeleteManagedAlertRules(c *gin.Context) {
 	response.Success(c, gin.H{})
 }
 
-func (handler *Handler) editManagedDraft(ctx context.Context, edit func(*managedAlertDraft) error) error {
+func (handler *Handler) editManagedDraft(ctx context.Context, edit func(*managedAlertDraft, *db.Queries) error) error {
 	tx, err := handler.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -357,7 +375,7 @@ func (handler *Handler) editManagedDraft(ctx context.Context, edit func(*managed
 	if err != nil {
 		return err
 	}
-	if err := edit(&draft); err != nil {
+	if err := edit(&draft, q); err != nil {
 		return err
 	}
 	raw, err = json.Marshal(draft)
@@ -407,6 +425,10 @@ func renderManagedRules(rules []managedRule, version string) ([]byte, error) {
 		if err := validateManagedRule(rule); err != nil {
 			return nil, err
 		}
+		expression, err := managedRuleExpression(rule)
+		if err != nil {
+			return nil, err
+		}
 		key := [2]string{rule.Group, rule.Name}
 		if names[key] {
 			return nil, apperror.New(apperror.CodeInvalidArgument, "同一规则组不能有重名的启用规则")
@@ -428,7 +450,7 @@ func renderManagedRules(rules []managedRule, version string) ([]byte, error) {
 			annotations["description"] = ruleForPlaceholder.ReplaceAllLiteralString(rule.Description, duration)
 		}
 		groups[index].Rules = append(groups[index].Rules, yamlRule{
-			Alert: rule.Name, Expr: rule.Expression, For: strconv.Itoa(rule.ForSeconds) + "s",
+			Alert: rule.Name, Expr: expression, For: strconv.Itoa(rule.ForSeconds) + "s",
 			Labels:      map[string]string{managedRuleID: rule.ID, "severity": rule.Severity},
 			Annotations: annotations,
 		})
@@ -451,7 +473,17 @@ func (handler *Handler) PublishManagedAlertRules(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	rules := draft.Rules
+	rules, err := resolveManagedAlertScopes(ctx, db.New(handler.db), draft)
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	for _, rule := range rules {
+		if rule.Enabled && len(rule.ServiceIDs) > maxAlertScopeServices {
+			response.Error(c, apperror.New(apperror.CodeInvalidArgument, fmt.Sprintf("规则组「%s」最多可评估 %d 个逻辑服务", rule.Group, maxAlertScopeServices)))
+			return
+		}
+	}
 	version := uuid.NewString()
 	rendered, err := renderManagedRules(rules, version)
 	if err != nil {
@@ -464,11 +496,28 @@ func (handler *Handler) PublishManagedAlertRules(c *gin.Context) {
 		response.BusinessError(c, http.StatusBadGateway, "无法读取 vmalert 规则，发布未执行；请检查评估器是否运行", nil)
 		return
 	}
+	baseURL, err := handler.validateAlertServiceTargets(ctx, rules)
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
 	for _, rule := range rules {
 		if !rule.Enabled {
 			continue
 		}
-		_, payload, err := handler.prometheusGet(ctx, "/api/v1/query", url.Values{"query": {rule.Expression}})
+		expression, err := managedRuleExpression(rule)
+		if err != nil {
+			response.Error(c, err)
+			return
+		}
+		query := url.Values{"query": {expression}}
+		var payload prometheusPayload
+		// When scopes were verified, query the same datasource as the target check.
+		if baseURL == "" {
+			_, payload, err = handler.prometheusGet(ctx, "/api/v1/query", query)
+		} else {
+			payload, err = handler.prometheusGetAt(ctx, baseURL, "/api/v1/query", query)
+		}
 		if err != nil {
 			prometheusReadError(c, payload, err)
 			return
@@ -492,6 +541,15 @@ func (handler *Handler) PublishManagedAlertRules(c *gin.Context) {
 	}
 	if string(current) != string(raw) {
 		response.BusinessError(c, 400, "校验期间草稿已变更，请重试发布", nil)
+		return
+	}
+	currentRules, err := resolveManagedAlertScopes(ctx, q, draft)
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	if !reflect.DeepEqual(currentRules, rules) {
+		response.BusinessError(c, 400, "校验期间逻辑服务的告警组关联已变更，请重试发布", nil)
 		return
 	}
 	releaseRules, err := json.Marshal(rules)

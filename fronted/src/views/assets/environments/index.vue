@@ -44,8 +44,6 @@ const columns = [
   { title: '环境编码', dataIndex: 'code', key: 'code', width: 180 },
   { title: '顺序', dataIndex: 'order', key: 'order', width: 100 },
   { title: '负责人', dataIndex: 'owner', key: 'owner', width: 180 },
-  { title: '逻辑服务', dataIndex: 'service_count', key: 'service_count', width: 120 },
-  { title: '部署实例', dataIndex: 'deployment_count', key: 'deployment_count', width: 120 },
   { title: '状态', key: 'enabled', width: 100 },
   { title: '备注', dataIndex: 'remark', key: 'remark', width: 260 },
   { title: '操作', key: 'action', fixed: 'right', width: 120 },

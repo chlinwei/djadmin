@@ -20,3 +20,20 @@ SELECT version, rules, rules_yaml FROM monitor_managed_alert_release ORDER BY id
 
 -- name: GetManagedAlertReleaseRules :one
 SELECT rules FROM monitor_managed_alert_release WHERE version = sqlc.arg(version);
+
+-- name: ListAlertServiceGroupBindings :many
+SELECT b.service_id, b.group_id, s.application_id
+FROM monitor_alert_service_group b JOIN assets_application_service s ON s.id = b.service_id
+ORDER BY b.service_id, b.group_id;
+
+-- name: ListServiceAlertGroupIDs :many
+SELECT group_id FROM monitor_alert_service_group WHERE service_id = sqlc.arg(service_id) ORDER BY group_id;
+
+-- name: CountAlertGroupBindings :one
+SELECT COUNT(*) FROM monitor_alert_service_group WHERE group_id = sqlc.arg(group_id);
+
+-- name: DeleteServiceAlertGroups :exec
+DELETE FROM monitor_alert_service_group WHERE service_id = sqlc.arg(service_id);
+
+-- name: AddServiceAlertGroup :exec
+INSERT INTO monitor_alert_service_group (service_id, group_id) VALUES (sqlc.arg(service_id), sqlc.arg(group_id));

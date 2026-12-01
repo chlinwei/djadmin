@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import requestUtil from '@/util/request'
-import { getApplicationServiceLogStatusSummary, getDeploymentRuntimeSnapshots, refreshApplicationDeploymentRuntimeStatus, saveApplicationService, saveApplicationDeploymentTemplate } from './index'
+import { getApplicationServiceAlertGroupOptions, getApplicationServiceLogStatusSummary, getDeploymentRuntimeSnapshots, refreshApplicationDeploymentRuntimeStatus, saveApplicationService, saveApplicationDeploymentTemplate } from './index'
 
 vi.mock('@/util/request', () => ({
     default: { get: vi.fn(), post: vi.fn(), patch: vi.fn() },
@@ -83,5 +83,17 @@ describe('逻辑服务保存错误提示归属', () => {
         } else {
             expect(request).toHaveBeenCalledWith('assets/application-services/', payload, null, { suppressBusinessErrorMessage: true })
         }
+    })
+
+    it('queries same-application alert groups with GET and handles business errors in the dialog', async () => {
+        vi.clearAllMocks()
+        const response = { data: { code: 200, data: { results: [] } } }
+        requestUtil.get.mockResolvedValueOnce(response)
+        expect(await getApplicationServiceAlertGroupOptions(5)).toBe(response)
+        expect(requestUtil.get).toHaveBeenCalledWith(
+            'assets/application-services/alert-group-options/',
+            { application_id: 5 }, null, { suppressBusinessErrorMessage: true },
+        )
+        expect(requestUtil.post).not.toHaveBeenCalled()
     })
 })

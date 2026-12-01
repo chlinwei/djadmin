@@ -15,6 +15,7 @@ type Querier interface {
 	ActivateAgentPackage(ctx context.Context, id uint64) (int64, error)
 	AddMaintenanceWindowAudit(ctx context.Context, arg AddMaintenanceWindowAuditParams) error
 	AddRoleMenu(ctx context.Context, arg AddRoleMenuParams) error
+	AddServiceAlertGroup(ctx context.Context, arg AddServiceAlertGroupParams) error
 	AddSharedLogSourceLink(ctx context.Context, arg AddSharedLogSourceLinkParams) error
 	AddUserRole(ctx context.Context, arg AddUserRoleParams) error
 	AdvanceSharedLogSourceGeneration(ctx context.Context, id int64) error
@@ -57,6 +58,7 @@ type Querier interface {
 	CompleteScheduledTask(ctx context.Context, arg CompleteScheduledTaskParams) error
 	CountAPITokensByApiID(ctx context.Context, apiID string) (int64, error)
 	CountActiveAgentInstallJobs(ctx context.Context, hostIds []int64) (int64, error)
+	CountAlertGroupBindings(ctx context.Context, groupID string) (int64, error)
 	// Keep the notification predicate in sync with ListAlertHistories and notificationStatusFrom.
 	CountAlertHistories(ctx context.Context, arg CountAlertHistoriesParams) (int64, error)
 	CountAlertMedia(ctx context.Context, arg CountAlertMediaParams) (int64, error)
@@ -402,6 +404,7 @@ type Querier interface {
 	DeleteRoleByID(ctx context.Context, id int32) (int64, error)
 	DeleteRoleMenus(ctx context.Context, roleID int32) error
 	DeleteRoleUsers(ctx context.Context, roleID int32) error
+	DeleteServiceAlertGroups(ctx context.Context, serviceID int64) error
 	DeleteServiceDependency(ctx context.Context, id int64) (int64, error)
 	DeleteServiceDependencyType(ctx context.Context, id int64) (int64, error)
 	DeleteServiceDeployments(ctx context.Context, serviceID int64) error
@@ -721,6 +724,7 @@ type Querier interface {
 	// ListAlertNotificationDeliveries（把空值渲染成 '-'）语义不同，故单独一条。
 	ListAlertNotificationDeliveriesForChain(ctx context.Context, eventID int64) ([]ListAlertNotificationDeliveriesForChainRow, error)
 	ListAlertNotificationEvents(ctx context.Context, alertID int64) ([]MonitorAlertNotificationEvent, error)
+	ListAlertServiceGroupBindings(ctx context.Context) ([]ListAlertServiceGroupBindingsRow, error)
 	ListAllHostGroups(ctx context.Context) ([]ListAllHostGroupsRow, error)
 	ListApplicationDeployments(ctx context.Context, arg ListApplicationDeploymentsParams) ([]ListApplicationDeploymentsRow, error)
 	// 批量取多个逻辑服务的流名维度码（日志中心的**跨服务日志检索**，2026-09-28）：
@@ -964,6 +968,7 @@ type Querier interface {
 	// 没有任何日志定义的服务不会出现在结果里 → 它的所有档位都不生效 → 存量流全部判为历史流
 	// （与"这个服务现在什么都不采"一致）。
 	ListServiceActiveStreamTiers(ctx context.Context) ([]ListServiceActiveStreamTiersRow, error)
+	ListServiceAlertGroupIDs(ctx context.Context, serviceID int64) ([]string, error)
 	ListServiceDefaultTierNames(ctx context.Context, ids []int64) ([]ListServiceDefaultTierNamesRow, error)
 	// Deletion must also clean disabled clusters: they can still contain historical logs.
 	ListServiceDeletionClusterIDs(ctx context.Context) ([]int64, error)

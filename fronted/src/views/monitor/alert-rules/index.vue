@@ -92,6 +92,18 @@
         <a-form-item label="评估间隔（秒）" required>
           <a-input-number v-model:value="groupForm.interval_seconds" :min="15" :max="3600" :precision="0" />
         </a-form-item>
+        <a-form-item label="监控范围" required>
+          <a-select v-model:value="groupForm.scope" :options="groupScopeOptions" :getPopupContainer="getPopupContainer" />
+        </a-form-item>
+        <a-form-item v-if="groupForm.scope === 'application'" label="应用" required
+          extra="在该应用的逻辑服务表单中关联本规则组。">
+          <a-select v-model:value="groupForm.application_id" show-search option-filter-prop="label"
+            :options="groupApplicationOptions" :loading="loadingGroupApplications"
+            :disabled="groupReadOnly || !canReadApplications || loadingGroupApplications || groupApplicationsFailed"
+            :getPopupContainer="getPopupContainer" placeholder="请选择一个应用" />
+          <a-alert v-if="groupApplicationsFailed" type="error" message="应用选项加载失败，请重新打开规则组后重试" show-icon />
+          <a-alert v-else-if="!canReadApplications && !groupReadOnly" type="info" message="需要应用查看权限才能选择应用" show-icon />
+        </a-form-item>
       </a-form>
     </a-modal>
 
@@ -154,6 +166,8 @@ import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import { checkPermission } from '@/directives/permission/permission'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
+import { fetchAllPages } from '@/util/fetchAllPages'
+import { getApplicationList } from '@/api/assets/application'
 import {
   deleteManagedAlertGroups, deleteManagedAlertRules, getManagedAlertRules, publishManagedAlertRules,
   saveManagedAlertGroup, saveManagedAlertRule, validateManagedAlertRule,
@@ -221,9 +235,22 @@ const visibleRules = computed(() => {
     && (!ruleEnabled.value || rule.enabled === (ruleEnabled.value === 'enabled')))
 })
 const groupEditorOpen = ref(false)
-const groupForm = reactive({ id: '', name: '', interval_seconds: 60 })
+const groupDefaults = { id: '', name: '', interval_seconds: 60, scope: 'host', application_id: null }
+const groupForm = reactive({ ...groupDefaults })
 const groupReadOnly = computed(() => groupForm.id ? !canUpdate.value : !canCreate.value)
 const groupEditorTitle = computed(() => groupForm.id ? (groupReadOnly.value ? '查看规则组' : '编辑规则组') : '新增规则组')
+const groupScopeOptions = [{ value: 'host', label: '主机通用' }, { value: 'application', label: '应用级' }]
+const canReadApplications = computed(() => checkPermission('assets:applications:view'))
+const groupApplications = ref([])
+const loadingGroupApplications = ref(false)
+const groupApplicationsFailed = ref(false)
+const groupApplicationOptions = computed(() => {
+  const id = groupForm.application_id
+  const options = groupApplications.value
+  return id && !options.some(({ value }) => value === id)
+    ? [...options, { value: id, label: `应用 #${id}` }]
+    : options
+})
 const loadError = ref('')
 const loading = ref(false)
 const busy = ref('')
@@ -296,13 +323,39 @@ function save() {
 }
 
 function openGroup(group) {
-  Object.assign(groupForm, group || { id: '', name: '', interval_seconds: 60 })
+  for (const key of Object.keys(groupDefaults)) groupForm[key] = group?.[key] ?? groupDefaults[key]
   groupEditorOpen.value = true
 }
 
+watch(() => groupForm.scope, (scope) => {
+  if (scope === 'host') groupForm.application_id = null
+})
+
+watch(() => groupEditorOpen.value && groupForm.scope === 'application' && canReadApplications.value, async (active, _, onCleanup) => {
+  groupApplications.value = []
+  groupApplicationsFailed.value = false
+  loadingGroupApplications.value = active
+  if (!active) return
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const records = await fetchAllPages((params) => getApplicationList(params, { suppressBusinessErrorMessage: true }))
+    if (!stale) groupApplications.value = records.map(({ id, name }) => ({ value: id, label: name }))
+  } catch {
+    if (!stale) groupApplicationsFailed.value = true
+  } finally {
+    if (!stale) loadingGroupApplications.value = false
+  }
+})
+
 function saveGroup() {
   if (groupReadOnly.value) return
-  return perform('group', () => saveManagedAlertGroup({ ...groupForm }), ({ id }) => {
+  const applicationId = groupForm.scope === 'application' ? groupForm.application_id : null
+  if (groupForm.scope === 'application' && !applicationId) {
+    message.error('应用级规则组须选择一个应用')
+    return
+  }
+  return perform('group', () => saveManagedAlertGroup({ ...groupForm, application_id: applicationId }), ({ id }) => {
     groupEditorOpen.value = false
     groupKeyword.value = ''
     load(id)

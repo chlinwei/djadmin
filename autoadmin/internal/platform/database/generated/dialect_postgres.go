@@ -25,6 +25,7 @@ func New(dbtx DBTX) *Queries { return &Queries{Queries: postgres.New(dbtx)} }
 // 以下为当前方言产物的全部导出类型别名（PG 侧已剔除需要手工适配的类型）。
 type AddMaintenanceWindowAuditParams = postgres.AddMaintenanceWindowAuditParams
 type AddRoleMenuParams = postgres.AddRoleMenuParams
+type AddServiceAlertGroupParams = postgres.AddServiceAlertGroupParams
 type AddSharedLogSourceLinkParams = postgres.AddSharedLogSourceLinkParams
 type AddUserRoleParams = postgres.AddUserRoleParams
 type AgentPackage = postgres.AgentPackage
@@ -358,6 +359,7 @@ type ListAlertMediaBriefByIDsRow = postgres.ListAlertMediaBriefByIDsRow
 type ListAlertMediaParams = postgres.ListAlertMediaParams
 type ListAlertNotificationDeliveriesForChainRow = postgres.ListAlertNotificationDeliveriesForChainRow
 type ListAlertNotificationDeliveriesRow = postgres.ListAlertNotificationDeliveriesRow
+type ListAlertServiceGroupBindingsRow = postgres.ListAlertServiceGroupBindingsRow
 type ListAllHostGroupsRow = postgres.ListAllHostGroupsRow
 type ListApplicationDeploymentsParams = postgres.ListApplicationDeploymentsParams
 type ListApplicationDeploymentsRow = postgres.ListApplicationDeploymentsRow
@@ -576,6 +578,7 @@ type MonitorAlertHistory = postgres.MonitorAlertHistory
 type MonitorAlertMedium = postgres.MonitorAlertMedium
 type MonitorAlertNotificationDelivery = postgres.MonitorAlertNotificationDelivery
 type MonitorAlertNotificationEvent = postgres.MonitorAlertNotificationEvent
+type MonitorAlertServiceGroup = postgres.MonitorAlertServiceGroup
 type MonitorElasticsearchCluster = postgres.MonitorElasticsearchCluster
 type MonitorLogBatchJob = postgres.MonitorLogBatchJob
 type MonitorLogBatchJobItem = postgres.MonitorLogBatchJobItem

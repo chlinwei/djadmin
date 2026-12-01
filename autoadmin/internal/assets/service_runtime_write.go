@@ -32,6 +32,7 @@ type ApplicationServiceInput struct {
 	MemberConfigs        *[]ServiceMemberInput     `json:"member_configs"`
 	Remark               *string                   `json:"remark"`
 	LogSettings          *[]ServiceLogSettingInput `json:"log_settings"`
+	AlertGroupIDs        *[]string                 `json:"alert_group_ids"`
 }
 type ServiceMemberInput struct {
 	Deployment int64 `json:"deployment"`
@@ -219,6 +220,9 @@ func (r *Repository) SaveApplicationService(ctx context.Context, id int64, input
 		if err = checker(ctx, tx, serviceID); err != nil {
 			return 0, err
 		}
+	}
+	if err = saveServiceAlertGroups(ctx, queries, serviceID, input.Application, id > 0, input.AlertGroupIDs); err != nil {
+		return 0, err
 	}
 	if err = tx.Commit(); err != nil {
 		return 0, err

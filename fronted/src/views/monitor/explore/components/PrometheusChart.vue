@@ -1,26 +1,50 @@
 <template>
-  <div class="prometheus-chart-wrapper">
-    <div ref="chartRef" class="prometheus-chart"></div>
-    <!-- legend 在图表外部渲染，避免 ECharts 内部 legend 分列问题 -->
-    <div v-if="legendItems.length" class="prometheus-legend">
-      <div
-        v-for="item in legendItems"
-        :key="item.name"
-        class="prometheus-legend-item"
-        :class="{ 'is-hidden': hiddenSeries.has(item.name) }"
-        @click.exact="onLegendClick(item.name)"
-        @click.ctrl.exact="onLegendCtrlClick(item.name)"
-      >
-        <span class="legend-dot" :style="{ background: item.color }"></span>
-        <span class="legend-label">{{ item.name }}</span>
+  <section ref="fullscreenPanel" class="prometheus-chart-panel">
+    <div class="prometheus-chart-toolbar">
+      <a-tooltip :title="fullscreenLabel" placement="top" :get-popup-container="getFullscreenPopupContainer">
+        <a-button size="small" :aria-label="fullscreenLabel" @click="toggleFullscreen">
+          <template #icon>
+            <FullscreenExitOutlined v-if="isFullscreen" />
+            <FullscreenOutlined v-else />
+          </template>
+          {{ fullscreenLabel }}
+        </a-button>
+      </a-tooltip>
+    </div>
+    <div class="prometheus-chart-wrapper">
+      <TimeRangeChartPlot
+        ref="plotRef"
+        class="prometheus-chart"
+        :grid="chartGrid"
+        :get-chart="getChart"
+        :time-window="timeWindow"
+        :loading="loading"
+        @select-range="emit('select-range', $event)"
+      />
+      <!-- legend 在图表外部渲染，避免 ECharts 内部 legend 分列问题 -->
+      <div v-if="legendItems.length" class="prometheus-legend">
+        <div
+          v-for="item in legendItems"
+          :key="item.name"
+          class="prometheus-legend-item"
+          :class="{ 'is-hidden': hiddenSeries.has(item.name) }"
+          @click.exact="onLegendClick(item.name)"
+          @click.ctrl.exact="onLegendCtrlClick(item.name)"
+        >
+          <span class="legend-dot" :style="{ background: item.color }"></span>
+          <span class="legend-label">{{ item.name }}</span>
+        </div>
       </div>
     </div>
-  </div>
+  </section>
 </template>
 
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { FullscreenExitOutlined, FullscreenOutlined } from '@ant-design/icons-vue'
+import { message } from 'ant-design-vue'
 import * as echarts from 'echarts'
+import TimeRangeChartPlot from '@/components/TimeRangeChartPlot.vue'
 
 const props = defineProps({
   // 查询结果数据，格式来自 Prometheus 范围查询响应
@@ -33,10 +57,21 @@ const props = defineProps({
     type: Number,
     default: 400,
   },
+  timeWindow: Array,
+  loading: Boolean,
 })
+const emit = defineEmits(['select-range'])
+const chartGrid = { left: 60, right: 20, top: 50, bottom: 40, containLabel: false }
 
-const chartRef = ref(null)
+const plotRef = ref(null)
+const fullscreenPanel = ref(null)
+const isFullscreen = ref(false)
+const fullscreenLabel = computed(() => isFullscreen.value ? '退出全屏' : '全屏显示')
+// A tooltip appended to body would be beneath the browser's fullscreen layer.
+const getFullscreenPopupContainer = () => fullscreenPanel.value
 let chartInstance = null
+let resizeObserver = null
+const getChart = () => chartInstance
 
 // 外部 legend 状态
 const legendItems = ref([])   // [{ name, color }]
@@ -45,11 +80,15 @@ let soloSeriesName = null
 
 // 将 Prometheus 范围查询结果转换为 ECharts 格式
 function buildChartOption(resultData) {
+  const bounds = timeAxisBounds(props.timeWindow)
+  legendItems.value = []
+  hiddenSeries.value.clear()
+  soloSeriesName = null
   if (!resultData || !resultData.result || !Array.isArray(resultData.result)) {
     return {
       title: { text: '暂无数据' },
-      grid: { left: 60, right: 20, top: 40, bottom: 40 },
-      xAxis: { type: 'time' },
+      grid: chartGrid,
+      xAxis: { type: 'time', ...bounds },
       yAxis: { type: 'value' },
       series: [],
     }
@@ -89,8 +128,8 @@ function buildChartOption(resultData) {
   if (series.length === 0) {
     return {
       title: { text: '暂无数据' },
-      grid: { left: 60, right: 20, top: 40, bottom: 40 },
-      xAxis: { type: 'time' },
+      grid: chartGrid,
+      xAxis: { type: 'time', ...bounds },
       yAxis: { type: 'value' },
       series: [],
     }
@@ -102,9 +141,6 @@ function buildChartOption(resultData) {
     name: s.name,
     color: colors[i % colors.length],
   }))
-  // 数据刷新时清空隐藏状态
-  hiddenSeries.value.clear()
-  soloSeriesName = null
 
   return {
     title: {
@@ -131,15 +167,10 @@ function buildChartOption(resultData) {
       },
     },
     legend: { show: false },  // legend 由外部 HTML 接管
-    grid: {
-      left: 60,
-      right: 20,
-      top: 50,
-      bottom: 40,
-      containLabel: false,
-    },
+    grid: chartGrid,
     xAxis: {
       type: 'time',
+      ...bounds,
       boundaryGap: false,
       axisLabel: {
         fontSize: 11,
@@ -231,8 +262,29 @@ function buildMetricLabel(metric) {
 }
 
 function resizeChart() {
-  if (chartInstance && chartRef.value) {
-    chartInstance.resize()
+  plotRef.value?.clearSelection()
+  chartInstance?.resize()
+}
+
+function timeAxisBounds(window) {
+  return window ? { min: window[0], max: window[1] } : {}
+}
+
+function onFullscreenChange() {
+  isFullscreen.value = document.fullscreenElement === fullscreenPanel.value
+}
+
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement === fullscreenPanel.value) {
+      await document.exitFullscreen()
+    } else {
+      if (document.fullscreenElement) throw new Error('请先退出当前全屏')
+      if (typeof fullscreenPanel.value.requestFullscreen !== 'function') throw new Error('当前浏览器不支持全屏显示')
+      await fullscreenPanel.value.requestFullscreen()
+    }
+  } catch (error) {
+    message.error(`切换全屏失败：${error.message || '浏览器拒绝了全屏请求'}`)
   }
 }
 
@@ -286,40 +338,32 @@ function updateChartVisibility() {
 }
 
 onMounted(() => {
-  if (!chartRef.value) return
+  const canvas = plotRef.value.canvas
+  chartInstance = echarts.init(canvas, null, { renderer: 'canvas' })
 
-  // 初始化图表实例
-  chartInstance = echarts.init(chartRef.value, null, { renderer: 'canvas' })
-
-  // 监听窗口大小变化
-  window.addEventListener('resize', resizeChart)
+  // 图例增减会改变绘图区高度，但不会触发窗口 resize。
+  resizeObserver = new ResizeObserver(resizeChart)
+  resizeObserver.observe(canvas)
+  document.addEventListener('fullscreenchange', onFullscreenChange)
 
   // 设置初始选项
   chartInstance.setOption(buildChartOption(props.resultData))
 })
 
 watch(
-  () => props.resultData,
-  (newData) => {
+  [() => props.resultData, () => props.timeWindow],
+  ([newData]) => {
     if (chartInstance) {
-      soloSeriesName = null  // 数据刷新时重置单选状态
+      plotRef.value.clearSelection()
       chartInstance.setOption(buildChartOption(newData), true)
     }
   },
   { deep: true },
 )
 
-watch(
-  () => props.height,
-  () => {
-    nextTick(() => {
-      resizeChart()
-    })
-  },
-)
-
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', resizeChart)
+  resizeObserver?.disconnect()
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
   if (chartInstance) {
     chartInstance.dispose()
     chartInstance = null
@@ -328,6 +372,25 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.prometheus-chart-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+
+.prometheus-chart-panel:fullscreen {
+  display: flex;
+  flex-direction: column;
+  padding: 40px 16px 16px;
+  background: #fff;
+}
+
+.prometheus-chart-panel:fullscreen .prometheus-chart-wrapper {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+
 .prometheus-chart-wrapper {
   display: flex;
   flex-direction: column;
@@ -338,7 +401,6 @@ onBeforeUnmount(() => {
 
 .prometheus-chart {
   flex: 1;
-  min-width: 0;
   border: 1px solid #d9d9d9;
   border-radius: 4px;
   background: #fafafa;
@@ -346,6 +408,8 @@ onBeforeUnmount(() => {
 
 .prometheus-legend {
   width: 100%;
+  max-height: 35%;
+  overflow: auto;
   border: 1px solid #d9d9d9;
   border-radius: 4px;
   background: #fff;

@@ -49,6 +49,7 @@ vi.mock('@/api/assets/application', () => ({
       ],
     } },
   })),
+  getApplicationServiceAlertGroupOptions: vi.fn(async () => ({ data: { data: { results: [] } } })),
   getBusinessSystemList: vi.fn(() => Promise.resolve({
     data: { data: { results: [{ id: 3, name: '订单系统' }] } },
   })),
@@ -113,7 +114,13 @@ import ApplicationServiceDialog from './ApplicationServiceDialog.vue'
 import DeploymentDialog from './DeploymentDialog.vue'
 
 // 这两个 mock 的实现在 afterEach 里要还原（见 restoreTemplateMocks），所以要拿到模块引用。
-import { getApplicationDeploymentList, getApplicationDeploymentTemplate, getApplicationDeploymentTemplateList, getApplicationService, saveApplicationService } from '@/api/assets/application'
+import { getApplicationDeploymentList, getApplicationDeploymentTemplate, getApplicationDeploymentTemplateList, getApplicationService, getApplicationServiceAlertGroupOptions, saveApplicationService } from '@/api/assets/application'
+
+const tomcatAlertGroup = { id: 'cab008f6-59ea-4bdb-b4ff-7a8ea1524b19', name: 'Tomcat 错误率' }
+const redisAlertGroup = { id: '152c4239-8c37-4606-acbe-508dfcd3d621', name: 'Redis 健康检查' }
+const anotherRedisAlertGroup = { id: '3b98e2e8-e9f2-4c65-b11b-8667aba2d4d1', name: 'Redis 延迟' }
+const alertGroupSelect = (wrapper) => wrapper.findAllComponents({ name: 'AFormItem' })
+  .find((item) => item.props('name') === 'alert_group_ids').findComponent({ name: 'ASelect' })
 
 // 两个模板的基础 fixtures（默认 mock 用它们）。62 是 external_ha：HA 拓扑的用例要它出现在
 // 模板候选里（templateOptions 按拓扑过滤 control_type）。
@@ -166,6 +173,7 @@ describe('ApplicationServiceDialog', () => {
       business_system_name: '订单系统', environment: 31, environment_name: '生产',
       application_version: 51, application_version_name: '9.1', deployment_template: 62,
       member_instances: [13], macro_values: { DB_PASSWORD: 'private-override' },
+      alert_group_ids: [tomcatAlertGroup.id], alert_groups: [tomcatAlertGroup],
     } } })
     getApplicationDeploymentTemplate.mockResolvedValueOnce({ data: { data: {
       id: 62, name: '订单模板', application: 5, macro_definitions: [{ name: 'DB_PASSWORD', value: 'private-default' }],
@@ -181,6 +189,9 @@ describe('ApplicationServiceDialog', () => {
       await flushPromises()
       expect(getApplicationDeploymentList).toHaveBeenCalledWith(expect.objectContaining({ application_service: 20 }))
       expect(getApplicationDeploymentTemplateList).not.toHaveBeenCalled()
+      expect(getApplicationServiceAlertGroupOptions).not.toHaveBeenCalled()
+      expect(alertGroupSelect(wrapper).props()).toMatchObject({ disabled: true, mode: 'multiple', value: [tomcatAlertGroup.id] })
+      expect(wrapper.text()).toContain(tomcatAlertGroup.name)
       expect(wrapper.text()).toContain('订单系统')
       expect(wrapper.text()).toContain('订单模板')
       expect(wrapper.text()).not.toMatch(/新增部署实例|重置为默认|新建应用|删除|编辑/)
@@ -197,6 +208,70 @@ describe('ApplicationServiceDialog', () => {
       await wrapper.vm.submit()
       expect(wrapper.vm.selectedDeploymentIds).toEqual([13])
       expect(saveApplicationService).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('only offers groups from the current application and saves optional UUID selections, ignoring stale options', async () => {
+    const source = (await getApplicationService()).data.data
+    getApplicationService.mockResolvedValueOnce({ data: { data: {
+      ...source, alert_group_ids: [tomcatAlertGroup.id], alert_groups: [tomcatAlertGroup],
+    } } })
+    let resolveTomcat
+    getApplicationServiceAlertGroupOptions
+      .mockImplementationOnce(() => new Promise(resolve => { resolveTomcat = resolve }))
+      .mockResolvedValueOnce({ data: { data: { results: [redisAlertGroup, anotherRedisAlertGroup] } } })
+    const wrapper = mount(ApplicationServiceDialog, {
+      props: { open: true, serviceId: 20 },
+      global: { plugins: [Antd], stubs: { AModal: { template: '<div><slot /></div>' } } },
+    })
+    try {
+      await flushPromises()
+      expect(getApplicationServiceAlertGroupOptions).toHaveBeenNthCalledWith(1, 5)
+      expect(alertGroupSelect(wrapper).props('value')).toEqual([tomcatAlertGroup.id])
+      wrapper.vm.form.application = 2
+      await flushPromises()
+      expect(getApplicationServiceAlertGroupOptions).toHaveBeenNthCalledWith(2, 2)
+      expect(alertGroupSelect(wrapper).props('value')).toEqual([])
+      resolveTomcat({ data: { data: { results: [tomcatAlertGroup] } } })
+      await flushPromises()
+      expect(alertGroupSelect(wrapper).props('options')).toEqual([
+        { value: redisAlertGroup.id, label: redisAlertGroup.name },
+        { value: anotherRedisAlertGroup.id, label: anotherRedisAlertGroup.name },
+      ])
+      const selected = [redisAlertGroup.id, anotherRedisAlertGroup.id]
+      alertGroupSelect(wrapper).vm.$emit('update:value', selected)
+      vi.spyOn(wrapper.vm.formRef, 'validate').mockResolvedValue()
+      await wrapper.vm.submit()
+      expect(saveApplicationService).toHaveBeenLastCalledWith(expect.objectContaining({ application: 2, alert_group_ids: selected }))
+      expect(saveApplicationService.mock.calls.at(-1)[0]).not.toHaveProperty('alert_groups')
+
+      wrapper.vm.form.application = 1
+      await flushPromises()
+      await wrapper.vm.submit()
+      expect(saveApplicationService).toHaveBeenLastCalledWith(expect.objectContaining({ application: 1, alert_group_ids: [] }))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps linked names and shows a safe message if alert group options cannot load', async () => {
+    const source = (await getApplicationService()).data.data
+    getApplicationService.mockResolvedValueOnce({ data: { data: {
+      ...source, alert_group_ids: [tomcatAlertGroup.id], alert_groups: [tomcatAlertGroup],
+    } } })
+    getApplicationServiceAlertGroupOptions.mockRejectedValueOnce(new Error('internal options diagnostic'))
+    const wrapper = mount(ApplicationServiceDialog, {
+      props: { open: true, serviceId: 20 },
+      global: { plugins: [Antd], stubs: { AModal: { template: '<div><slot /></div>' } } },
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('告警规则组选项加载失败')
+      expect(wrapper.text()).toContain(tomcatAlertGroup.name)
+      expect(wrapper.text()).not.toContain('internal options diagnostic')
+      expect(alertGroupSelect(wrapper).props('disabled')).toBe(true)
     } finally {
       wrapper.unmount()
     }

@@ -19,9 +19,11 @@ export default createStore({
     getters: {},
     mutations: {
         add_tab: (state, tab) => {
-            // 服务树与日志中心用 query 保存当前位置；节点切换仍属于同一工作台，不能每次新增标签。
+            // 这些页面的 query 只用于页内定位或一次性预填，变化时复用当前页面的工作台标签。
             const pagePath = tab.key.split(/[?#]/)[0]
-            const workspaceTab = ['/assets/service-tree/index', '/monitor/logging/center'].includes(pagePath)
+            const workspaceTab = [
+                '/assets/service-tree/index', '/monitor/logging/center', '/monitor/notification/maintenance'
+            ].includes(pagePath)
             //如果点击的菜单，已经是active的tab,则直接返回
             //查看是否已经存在
             let flag = state.tabs.findIndex(e => {

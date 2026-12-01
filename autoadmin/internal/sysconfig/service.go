@@ -7,12 +7,27 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const secretMask = "******"
+const AlertExplorePublicURLKey = "monitor.alert.explore_public_url"
+
+func ParseAlertExplorePublicURL(text string) (*url.URL, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, nil
+	}
+	parsed, err := url.Parse(text)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Hostname() == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(text, "#") {
+		return nil, ErrInvalidAlertExplorePublicURL
+	}
+	return parsed, nil
+}
 
 type Config struct {
 	ID           int64   `json:"id"`
@@ -57,13 +72,13 @@ func (s *Service) Update(ctx context.Context, id int64, value any, defaultValue 
 	if row.IsReadonly {
 		return Config{}, ErrReadonly
 	}
-	normalized, err := normalize(row.ValueType, value)
+	normalized, err := normalizeConfig(row, value)
 	if err != nil {
 		return Config{}, err
 	}
 	newDefault := row.DefaultValue
 	if defaultValue != nil && allowDefault {
-		defaultText, err := normalize(row.ValueType, defaultValue)
+		defaultText, err := normalizeConfig(row, defaultValue)
 		if err != nil {
 			return Config{}, err
 		}
@@ -97,6 +112,12 @@ func (s *Service) Reset(ctx context.Context, id int64) (Config, error) {
 		return Config{}, ErrNoDefault
 	}
 	value := row.DefaultValue.String
+	if row.Key == AlertExplorePublicURLKey {
+		value, err = normalizeConfig(row, value)
+		if err != nil {
+			return Config{}, err
+		}
+	}
 	if row.ValueType == "secret" {
 		value, err = identity.HashPassword(value)
 		if err != nil {
@@ -109,6 +130,15 @@ func (s *Service) Reset(ctx context.Context, id int64) (Config, error) {
 	}
 	return s.GetByID(ctx, id)
 }
+func normalizeConfig(row db.SysConfig, value any) (string, error) {
+	if row.Key == AlertExplorePublicURLKey {
+		text := strings.TrimSpace(toString(value))
+		_, err := ParseAlertExplorePublicURL(text)
+		return text, err
+	}
+	return normalize(row.ValueType, value)
+}
+
 func normalize(kind string, value any) (string, error) {
 	if kind == "secret" {
 		text := strings.TrimSpace(toString(value))

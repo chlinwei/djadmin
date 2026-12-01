@@ -264,7 +264,12 @@ func alertHistoryResponseFrom(row db.ListAlertHistoriesRow) alertHistoryResponse
 
 func (handler *Handler) ListAlertHistories(context *gin.Context) { handler.alertHistories(context, 0) }
 func (handler *Handler) GetAlertHistory(context *gin.Context) {
-	handler.alertHistories(context, parseID(context.Param("id")))
+	id := parseID(context.Param("id"))
+	if id <= 0 {
+		response.Error(context, apperror.New(apperror.CodeInvalidArgument, "无效的告警历史 ID"))
+		return
+	}
+	handler.alertHistories(context, id)
 }
 
 func (handler *Handler) alertHistories(context *gin.Context, id int64) {

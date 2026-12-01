@@ -230,6 +230,7 @@ func TestSaveApplicationServiceKeepsFormatVerification(t *testing.T) {
 		).AddRow(int64(24), nil, nil, nil))
 	mock.ExpectQuery("SELECT deployment_id FROM assets_application_service_deployment").
 		WithArgs(int64(15)).WillReturnRows(sqlmock.NewRows([]string{"deployment_id"}))
+	expectNoServiceAlertGroups(mock, 15)
 	mock.ExpectCommit()
 
 	settings := []ServiceLogSettingInput{{LogDefinition: 24}}
@@ -273,6 +274,7 @@ func TestSaveApplicationServiceDeletesUnsubmittedLogSettings(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT deployment_id FROM assets_application_service_deployment").
 		WithArgs(int64(15)).WillReturnRows(sqlmock.NewRows([]string{"deployment_id"}))
+	expectNoServiceAlertGroups(mock, 15)
 	mock.ExpectCommit()
 
 	settings := []ServiceLogSettingInput{{LogDefinition: 24}}

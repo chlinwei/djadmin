@@ -94,6 +94,7 @@ export const activateVmalertPackage = (digest) => requestUtil.post(prefix + 'vma
 export function getAlertHistories(params) {
   return requestUtil.get(prefix + 'alert-histories/', params)
 }
+export const getAlertHistory = (id) => requestUtil.get(prefix + `alert-histories/${id}/`)
 
 // 用户视角的通知链路诊断（P1）：userId 为空表示当前登录用户。
 export function getUserNotificationChain(userId) {

@@ -8,6 +8,7 @@ import (
 
 	"autoadmin/internal/api/response"
 	"autoadmin/internal/identity"
+	"autoadmin/internal/shared/alertscope"
 	"autoadmin/internal/shared/apperror"
 
 	"github.com/gin-gonic/gin"
@@ -57,7 +58,36 @@ func (handler *Handler) GetApplicationService(context *gin.Context) {
 		return
 	}
 	item.Ports = ports
-	respond(context, item, nil)
+	ctx := context.Request.Context()
+	q := handler.service.repository.queries
+	ids, err := q.ListServiceAlertGroupIDs(ctx, id)
+	if err != nil {
+		respond(context, nil, translate(err))
+		return
+	}
+	groups := make([]alertscope.Option, 0)
+	if len(ids) > 0 {
+		raw, err := q.GetManagedAlertDraft(ctx)
+		if err != nil {
+			response.Error(context, err)
+			return
+		}
+		options, err := alertscope.Options(raw, item.Application)
+		if err != nil {
+			response.Error(context, err)
+			return
+		}
+		groups, err = validateServiceAlertGroups(options, ids)
+		if err != nil {
+			response.Error(context, err)
+			return
+		}
+	}
+	respond(context, struct {
+		ApplicationService
+		AlertGroupIDs []string            `json:"alert_group_ids"`
+		AlertGroups   []alertscope.Option `json:"alert_groups"`
+	}{item, append([]string{}, ids...), groups}, nil)
 }
 func (handler *Handler) GetApplicationServiceLogConfig(context *gin.Context) {
 	id, ok := resourceID(context)

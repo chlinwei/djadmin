@@ -117,6 +117,7 @@ func TestServiceSaveDoesNotRunHostLogConsistencyCheck(t *testing.T) {
 	mock.ExpectExec("UPDATE assets_application_service").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT deployment_id FROM assets_application_service_deployment").
 		WithArgs(int64(15)).WillReturnRows(sqlmock.NewRows([]string{"deployment_id"}))
+	expectNoServiceAlertGroups(mock, 15)
 	mock.ExpectCommit()
 	// 保存后详情读取独立于写入事务；用哨兵错误确认已完成提交并进入读回阶段。
 	readbackError := errors.New("readback sentinel")

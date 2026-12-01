@@ -69,6 +69,10 @@ func TestApplicationServiceDetailCarriesTemplatePorts(t *testing.T) {
 		}).
 			AddRow(int64(1), testRuleUpdatedAt, testRuleUpdatedAt, nil, "HTTP", "tcp", "0.0.0.0", int64(8080), true, true, true).
 			AddRow(int64(2), testRuleUpdatedAt, testRuleUpdatedAt, nil, "管理端口", "tcp", "127.0.0.1", int64(9000), false, false, true))
+	mock.ExpectQuery("ListServiceAlertGroupIDs").WithArgs(int64(21)).
+		WillReturnRows(sqlmock.NewRows([]string{"group_id"}).AddRow("orders"))
+	mock.ExpectQuery("GetManagedAlertDraft").
+		WillReturnRows(sqlmock.NewRows([]string{"rules"}).AddRow([]byte(`{"groups":[{"id":"orders","name":"API 基础告警","scope":"application","application_id":5}]}`)))
 
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -79,12 +83,20 @@ func TestApplicationServiceDetailCarriesTemplatePorts(t *testing.T) {
 	handler.GetApplicationService(context)
 
 	var payload struct {
-		Data ApplicationService `json:"data"`
+		Data struct {
+			ApplicationService
+			AlertGroupIDs []string                `json:"alert_group_ids"`
+			AlertGroups   []struct{ Name string } `json:"alert_groups"`
+		} `json:"data"`
 	}
 	if err = json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("解析响应体: %v（body=%s）", err, recorder.Body.String())
 	}
 	ports := payload.Data.Ports
+	if len(payload.Data.AlertGroupIDs) != 1 || payload.Data.AlertGroupIDs[0] != "orders" ||
+		len(payload.Data.AlertGroups) != 1 || payload.Data.AlertGroups[0].Name != "API 基础告警" {
+		t.Fatalf("服务详情未返回所选告警组：%s", recorder.Body)
+	}
 	if len(ports) != 2 {
 		t.Fatalf("服务详情应带 2 个端口，得到 %d（body=%s）", len(ports), recorder.Body.String())
 	}

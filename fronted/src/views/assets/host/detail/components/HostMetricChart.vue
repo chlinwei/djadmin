@@ -1,13 +1,20 @@
 <template>
-    <div class="metric-chart-shell">
-        <div ref="chartRef" class="metric-chart"></div>
-    </div>
+    <TimeRangeChartPlot
+        ref="plotRef"
+        class="metric-chart-shell"
+        :grid="chartGrid"
+        :get-chart="getChart"
+        :time-window="timeWindow"
+        :loading="loading"
+        @select-range="emit('select-range', $event)"
+    />
 </template>
 
 <script setup>
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { formatTimeWithTimezone } from '@/util/timezone'
+import TimeRangeChartPlot from '@/components/TimeRangeChartPlot.vue'
 
 const props = defineProps({
     title: { type: String, required: true },
@@ -16,16 +23,21 @@ const props = defineProps({
     seriesLabel: { type: Function, default: () => '使用率' },
     unit: { type: String, default: '%' },
     yAxisMax: { type: Number, default: 100 },
+    timeWindow: Array,
+    loading: Boolean,
 })
+const emit = defineEmits(['select-range'])
+const chartGrid = { left: 52, right: 24, top: 58, bottom: 42 }
 
-const chartRef = ref(null)
+const plotRef = ref(null)
 let chart = null
+const getChart = () => chart
 let resizeObserver = null
 
 function buildOption() {
     const timestamps = props.result.flatMap((item) => (item.values || []).map(([timestamp]) => Number(timestamp) * 1000))
-    const minTimestamp = timestamps.length ? Math.min(...timestamps) : 0
-    const maxTimestamp = timestamps.length ? Math.max(...timestamps) : 0
+    const minTimestamp = props.timeWindow?.[0] ?? (timestamps.length ? Math.min(...timestamps) : 0)
+    const maxTimestamp = props.timeWindow?.[1] ?? (timestamps.length ? Math.max(...timestamps) : 0)
     const rangeMilliseconds = Math.max(0, maxTimestamp - minTimestamp)
     const axisTimeFormat = rangeMilliseconds <= 24 * 60 * 60 * 1000 ? 'HH:mm' : 'MM-DD HH:mm'
     const series = props.result.map((item, index) => ({
@@ -55,9 +67,11 @@ function buildOption() {
             },
         },
         legend: { type: 'scroll', top: 10, right: 16, left: 120 },
-        grid: { left: 52, right: 24, top: 58, bottom: 42 },
+        grid: chartGrid,
         xAxis: {
             type: 'time',
+            min: props.timeWindow?.[0],
+            max: props.timeWindow?.[1],
             splitNumber: 6,
             axisLabel: {
                 hideOverlap: true,
@@ -88,13 +102,16 @@ function renderChart() {
 }
 
 onMounted(() => {
-    chart = echarts.init(chartRef.value)
-    resizeObserver = new ResizeObserver(() => chart?.resize())
-    resizeObserver.observe(chartRef.value)
+    chart = echarts.init(plotRef.value.canvas)
+    resizeObserver = new ResizeObserver(() => {
+        plotRef.value?.clearSelection()
+        chart?.resize()
+    })
+    resizeObserver.observe(plotRef.value.canvas)
     renderChart()
 })
 
-watch(() => [props.result, props.timezone, props.title], () => nextTick(renderChart), { deep: true })
+watch(() => [props.result, props.timeWindow, props.timezone, props.title], () => nextTick(renderChart), { deep: true })
 
 onBeforeUnmount(() => {
     resizeObserver?.disconnect()
@@ -105,14 +122,10 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .metric-chart-shell {
+    height: 302px;
     min-width: 0;
     border: 1px solid #e5e7eb;
     border-radius: 8px;
     background: #fff;
-}
-
-.metric-chart {
-    width: 100%;
-    height: 300px;
 }
 </style>

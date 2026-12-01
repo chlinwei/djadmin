@@ -371,6 +371,7 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 
 	services := engine.Group("/assets/application-services", middleware.Authenticate(tokens))
 	services.GET("/", middleware.RequirePermission("assets:applications:view"), assetsHandler.ListApplicationServices)
+	services.GET("/alert-group-options/", middleware.RequirePermission("assets:applications:view"), assetsHandler.ApplicationServiceAlertGroupOptions)
 	services.GET("/:id/log-config/", middleware.RequirePermission("assets:applications:view"), assetsHandler.GetApplicationServiceLogConfig)
 	// 路径通配按需展开（只读展示）：把含 * 的日志路径在承载实例上展开成真实文件清单。
 	services.GET("/:id/log-config/glob/", middleware.RequirePermission("assets:applications:view"), assetsHandler.GetApplicationServiceLogGlob)

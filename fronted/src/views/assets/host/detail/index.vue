@@ -148,47 +148,47 @@
                             <a-spin :spinning="performanceLoading">
                                 <h3 class="performance-section-title">资源</h3>
                                 <div class="performance-grid">
-                                    <HostMetricChart title="CPU 使用率" :result="performanceData.cpu" :timezone="timezone" />
-                                    <HostMetricChart title="内存使用率" :result="performanceData.memory" :timezone="timezone" />
-                                    <HostMetricChart title="系统负载" :result="performanceData.load" :timezone="timezone" :series-label="metricNameSeriesLabel" unit="" :y-axis-max="0" />
-                                    <HostMetricChart title="Swap 使用率" :result="performanceData.swap" :timezone="timezone" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="CPU 使用率" :result="performanceData.cpu" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="内存使用率" :result="performanceData.memory" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="系统负载" :result="performanceData.load" :series-label="metricNameSeriesLabel" unit="" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="Swap 使用率" :result="performanceData.swap" />
                                 </div>
 
                                 <h3 class="performance-section-title">存储</h3>
                                 <div class="performance-grid">
                                     <HostMetricChart
+                                        v-bind="performanceChartBindings"
                                         title="磁盘使用率"
                                         :result="performanceData.disk"
-                                        :timezone="timezone"
                                         :series-label="diskSeriesLabel"
                                     />
-                                    <HostMetricChart title="inode 使用率" :result="performanceData.inode" :timezone="timezone" :series-label="diskSeriesLabel" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="inode 使用率" :result="performanceData.inode" :series-label="diskSeriesLabel" />
                                     <HostMetricChart
+                                        v-bind="performanceChartBindings"
                                         title="磁盘读写速度"
                                         :result="performanceData.diskThroughput"
-                                        :timezone="timezone"
                                         :series-label="directionDeviceSeriesLabel"
                                         unit="MiB/s"
                                         :y-axis-max="0"
                                     />
-                                    <HostMetricChart title="磁盘 IOPS" :result="performanceData.diskIops" :timezone="timezone" :series-label="directionDeviceSeriesLabel" unit="ops/s" :y-axis-max="0" />
-                                    <HostMetricChart title="磁盘平均延迟" :result="performanceData.diskLatency" :timezone="timezone" :series-label="directionDeviceSeriesLabel" unit="ms" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="磁盘 IOPS" :result="performanceData.diskIops" :series-label="directionDeviceSeriesLabel" unit="ops/s" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="磁盘平均延迟" :result="performanceData.diskLatency" :series-label="directionDeviceSeriesLabel" unit="ms" :y-axis-max="0" />
                                 </div>
 
                                 <h3 class="performance-section-title">网络</h3>
                                 <div class="performance-grid">
-                                    <HostMetricChart title="网络收发速度" :result="performanceData.networkThroughput" :timezone="timezone" :series-label="directionDeviceSeriesLabel" unit="MiB/s" :y-axis-max="0" />
-                                    <HostMetricChart title="网络错误包" :result="performanceData.networkErrors" :timezone="timezone" :series-label="directionDeviceSeriesLabel" unit="个/s" :y-axis-max="0" />
-                                    <HostMetricChart title="TCP 已建立连接" :result="performanceData.tcpConnections" :timezone="timezone" unit="个" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="网络收发速度" :result="performanceData.networkThroughput" :series-label="directionDeviceSeriesLabel" unit="MiB/s" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="网络错误包" :result="performanceData.networkErrors" :series-label="directionDeviceSeriesLabel" unit="个/s" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="TCP 已建立连接" :result="performanceData.tcpConnections" unit="个" :y-axis-max="0" />
                                 </div>
 
                                 <h3 class="performance-section-title">系统</h3>
                                 <div class="performance-grid">
-                                    <HostMetricChart title="文件描述符使用率" :result="performanceData.fileDescriptor" :timezone="timezone" />
-                                    <HostMetricChart title="进程状态" :result="performanceData.processes" :timezone="timezone" :series-label="stateSeriesLabel" unit="个" :y-axis-max="0" />
-                                    <HostMetricChart title="上下文切换" :result="performanceData.contextSwitches" :timezone="timezone" unit="次/s" :y-axis-max="0" />
-                                    <HostMetricChart title="CPU 中断" :result="performanceData.interrupts" :timezone="timezone" unit="次/s" :y-axis-max="0" />
-                                    <HostMetricChart title="时间同步偏差" :result="performanceData.timeOffset" :timezone="timezone" unit="秒" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="文件描述符使用率" :result="performanceData.fileDescriptor" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="进程状态" :result="performanceData.processes" :series-label="stateSeriesLabel" unit="个" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="上下文切换" :result="performanceData.contextSwitches" unit="次/s" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="CPU 中断" :result="performanceData.interrupts" unit="次/s" :y-axis-max="0" />
+                                    <HostMetricChart v-bind="performanceChartBindings" title="时间同步偏差" :result="performanceData.timeOffset" unit="秒" :y-axis-max="0" />
                                 </div>
                             </a-spin>
                         </a-tab-pane>
@@ -253,6 +253,7 @@ const performanceRangePresets = ref(buildUserTimezoneRangePresets(timezone.value
 const performanceRangeShowTime = computed(() => buildUserTimezoneShowTime(timezone.value))
 const performanceLoading = ref(false)
 const performanceError = ref('')
+const performanceChartWindow = ref(null)
 const performanceMetricKeys = [
     'cpu', 'memory', 'load', 'swap', 'disk', 'inode', 'diskThroughput', 'diskIops',
     'diskLatency', 'networkThroughput', 'networkErrors', 'tcpConnections',
@@ -272,20 +273,13 @@ const parsePrometheusResult = (response) => {
     return Array.isArray(data.result) ? data.result : []
 }
 
-const buildPerformanceQueryParams = (query) => {
-    const [start, end] = performanceTimeRange.value || []
-    const durationSeconds = Math.max(0, (end?.valueOf?.() - start?.valueOf?.()) / 1000)
+const getPerformanceStep = (durationSeconds) => {
     let step = '30s'
     if (durationSeconds > 7 * 86400) step = '1h'
     else if (durationSeconds > 2 * 86400) step = '15m'
     else if (durationSeconds > 12 * 3600) step = '5m'
     else if (durationSeconds > 2 * 3600) step = '2m'
-    return {
-        query,
-        start: toUtcQueryISOStringByUserTimezone(start, timezone.value),
-        end: toUtcQueryISOStringByUserTimezone(end, timezone.value),
-        step,
-    }
+    return step
 }
 
 const onPerformanceRangeOpenChange = (open) => {
@@ -314,12 +308,12 @@ const clearPerformanceData = () => {
     })
 }
 
-const loadPerformanceData = async () => {
+const loadPerformanceData = async (selectedWindow) => {
     if (!nodeExporterEnabled.value || performanceLoading.value) {
         return
     }
     const [startTime, endTime] = performanceTimeRange.value || []
-    if (!startTime || !endTime || endTime.valueOf() <= startTime.valueOf()) {
+    if (!startTime?.isValid() || !endTime?.isValid() || endTime.valueOf() <= startTime.valueOf()) {
         performanceError.value = '请选择有效的性能查询时间范围'
         return
     }
@@ -349,11 +343,18 @@ const loadPerformanceData = async () => {
     performanceLoading.value = true
     performanceError.value = ''
     try {
+        // A chart selection already identifies absolute instants, including during a repeated DST hour.
+        const [start, end] = selectedWindow
+            ? selectedWindow.map((time) => new Date(time).toISOString())
+            : [startTime, endTime].map((time) => toUtcQueryISOStringByUserTimezone(time, timezone.value))
+        const window = [Date.parse(start), Date.parse(end)]
+        const step = getPerformanceStep((window[1] - window[0]) / 1000)
         const queryEntries = Object.entries(queries)
         const settledResults = await Promise.allSettled(queryEntries.map(async ([key, query]) => {
-            const response = await queryPrometheusRange(buildPerformanceQueryParams(query))
+            const response = await queryPrometheusRange({ query, start, end, step })
             return [key, parsePrometheusResult(response)]
         }))
+        performanceChartWindow.value = window
         let failedCount = 0
         settledResults.forEach((result, index) => {
             const key = queryEntries[index][0]
@@ -369,11 +370,25 @@ const loadPerformanceData = async () => {
         }
     } catch (error) {
         clearPerformanceData()
+        performanceChartWindow.value = null
         performanceError.value = error?.response?.data?.msg || error?.message || '加载主机性能数据失败'
     } finally {
         performanceLoading.value = false
     }
 }
+
+const selectPerformanceWindow = (window) => {
+    if (performanceLoading.value) return
+    performanceTimeRange.value = window.map((time) => dayjs(time).tz(timezone.value))
+    return loadPerformanceData(window)
+}
+
+const performanceChartBindings = computed(() => ({
+    timezone: timezone.value,
+    timeWindow: performanceChartWindow.value,
+    loading: performanceLoading.value,
+    onSelectRange: selectPerformanceWindow,
+}))
 
 const DEFAULT_COLLECT_DISPATCH_INTERVAL_SECONDS = 8
 const MIN_COLLECT_DISPATCH_INTERVAL_SECONDS = 3

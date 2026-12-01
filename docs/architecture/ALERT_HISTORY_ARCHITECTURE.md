@@ -17,7 +17,7 @@
 | `{{labels.environment}}` | 告警标签中的 `environment`，触发和恢复均可用；不支持任意标签键取值 |
 | `{{started_at}}`、`{{resolved_at}}` | 告警历史的触发、恢复时间，按用户时区输出并带 UTC 偏移（例如 `2026-01-15 10:15:00 (UTC+08:00)`，UTC 使用 RFC 3339）；恢复时间仅在恢复事件中显示 |
 | `{{duration}}` | 仅恢复事件有值，按恢复时间减去触发时间计算，例如 `15m0s`；时间缺失或恢复早于触发时输出 `—` |
-| `{{generator_url}}` | 告警来源提供的地址，例如 Prometheus 表达式页面；不是平台内的告警详情链接 |
+| `{{generator_url}}` | 配置 `monitor.alert.explore_public_url` 后链接到 djadmin Explore；未配置时为事件原始来源地址。历史记录仍保留原始地址。 |
 
 编辑器按所选事件提示变量：恢复邮件在通用变量之外列出 `{{resolved_at}}` 和 `{{duration}}`；
 触发模板若写入这两个变量则输出 `—`。上表字段缺失时也输出 `—`，不影响发信。

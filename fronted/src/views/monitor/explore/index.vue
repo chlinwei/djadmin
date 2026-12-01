@@ -40,7 +40,13 @@
 
         <!-- 图形模式：只显示图表，全宽 -->
         <div v-if="queryMode === 'range'">
-          <PrometheusChart :result-data="rangeQueryResult" :height="500" />
+          <PrometheusChart
+            :result-data="rangeQueryResult"
+            :time-window="plottedTimeWindow"
+            :loading="loading"
+            :height="500"
+            @select-range="selectTimeWindow"
+          />
         </div>
 
         <!-- Instant 查询模式：只显示表格 -->
@@ -77,6 +83,7 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { createPagination, tableLocale } from '@/util/tableStyle'
 import dayjs from 'dayjs'
 import store from '@/store'
@@ -84,7 +91,7 @@ import { getServerUrl } from '@/util/request'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime, toUtcQueryISOStringByUserTimezone } from '@/util/timezoneRange'
-import { queryPrometheusInstant, queryPrometheusRange } from '@/api/monitor'
+import { getAlertHistory, queryPrometheusInstant, queryPrometheusRange } from '@/api/monitor'
 import PromQLEditor from './components/PromQLEditor.vue'
 import PrometheusChart from './components/PrometheusChart.vue'
 
@@ -94,14 +101,16 @@ defineOptions({
 
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
 const userTimezone = computed(() => store.state.user?.timezone || 'Asia/Shanghai')
+const route = useRoute()
 
 const queryText = ref('')
 const queryMode = ref('instant')
+let applyingAlertQuery = false
 
 // 切换表格/图形时自动重新执行查询
 watch(queryMode, () => {
-  if (queryText.value) runQuery()
-})
+  if (!applyingAlertQuery && queryText.value) runQuery()
+}, { flush: 'sync' })
 const queryStep = ref('30s')
 const queryRange = ref([dayjs().subtract(1, 'hour'), dayjs()])
 const rangePresets = ref([])
@@ -111,6 +120,8 @@ const loading = ref(false)
 const errorMessage = ref('')
 const resultType = ref('')
 const rawResult = ref([])
+const plottedTimeWindow = ref(null)
+let queryVersion = 0
 
 // codemirror-promql 会请求 <remoteUrl>/api/v1/*，这里走后端同域代理避免跨域/鉴权问题。
 const completionRemoteUrl = computed(() => `${getServerUrl()}/monitor/targets/prometheus/proxy`)
@@ -223,33 +234,100 @@ function handleTableChange(pager) {
   pageSize.value = pager.pageSize
 }
 
-async function runQuery() {
+function runQuery() {
+  return executeQuery()
+}
+
+function selectTimeWindow([start, end]) {
+  queryRange.value = [dayjs(start).tz(userTimezone.value), dayjs(end).tz(userTimezone.value)]
+  // The axis emits absolute times; don't reinterpret them as picker wall time at DST transitions.
+  return executeQuery({
+    start: new Date(start).toISOString(),
+    end: new Date(end).toISOString(),
+  })
+}
+
+async function executeQuery(absoluteRange) {
   const expression = String(queryText.value || '').trim()
   if (!expression) {
     errorMessage.value = '请输入 PromQL 表达式'
     return
   }
 
+  const version = ++queryVersion
   loading.value = true
   errorMessage.value = ''
   currentPage.value = 1
   try {
-    const response = queryMode.value === 'range'
-      ? await queryPrometheusRange(buildRangeQueryParams())
+    const rangeParams = queryMode.value === 'range' ? { ...buildRangeQueryParams(), ...absoluteRange } : null
+    const response = rangeParams
+      ? await queryPrometheusRange(rangeParams)
       : await queryPrometheusInstant({ query: expression })
 
+    if (version !== queryVersion) return
     const data = parseApiData(response)
 
     resultType.value = String(data.result_type || '')
     rawResult.value = Array.isArray(data.result) ? data.result : []
+    plottedTimeWindow.value = rangeParams?.start && rangeParams?.end
+      ? [Date.parse(rangeParams.start), Date.parse(rangeParams.end)]
+      : null
   } catch (error) {
+    if (version !== queryVersion) return
     errorMessage.value = error?.response?.data?.msg || error?.message || '执行查询失败'
     resultType.value = ''
     rawResult.value = []
+    plottedTimeWindow.value = null
   } finally {
-    loading.value = false
+    if (version === queryVersion) loading.value = false
   }
 }
+
+watch(() => route.path === '/monitor/alerting/explore' ? route.query.alert_id : undefined, async (id, _, onCleanup) => {
+  if (id === undefined) return
+  let active = true
+  // Invalidate both the history request and its graph query when the alert link changes.
+  onCleanup(() => {
+    active = false
+    ++queryVersion
+    loading.value = false
+  })
+  ++queryVersion
+  queryText.value = ''
+  resultType.value = ''
+  rawResult.value = []
+  plottedTimeWindow.value = null
+  errorMessage.value = ''
+  if (typeof id !== 'string' || !/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n) {
+    loading.value = false
+    errorMessage.value = '无效的告警历史 ID'
+    return
+  }
+  loading.value = true
+  try {
+    const alert = parseApiData(await getAlertHistory(id))
+    if (!active) return
+    const expression = alert.rule_snapshot?.query?.trim()
+    const startedAt = alert.started_at ? dayjs(alert.started_at) : null
+    if (!expression || !startedAt?.isValid()) {
+      throw new Error('告警缺少规则表达式或触发时间，无法打开图形')
+    }
+    // The history timestamp is absolute; put the same instant into the picker's user-timezone display.
+    const start = startedAt.subtract(30, 'minute').tz(userTimezone.value)
+    const end = startedAt.add(30, 'minute').tz(userTimezone.value)
+    queryRange.value = [start, end]
+    queryText.value = expression
+    applyingAlertQuery = true
+    queryMode.value = 'range'
+    applyingAlertQuery = false
+    await runQuery()
+  } catch (error) {
+    if (active) {
+      errorMessage.value = error?.response?.data?.msg || error?.message || '无法加载来源告警'
+      loading.value = false
+    }
+  }
+}, { immediate: true })
 </script>
 
 <style scoped>

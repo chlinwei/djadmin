@@ -91,6 +91,16 @@ func (r *Repository) finishServiceDeletion(ctx context.Context, id int64, revoke
 			return err
 		}
 	}
+	groups, err := q.ListServiceAlertGroupIDs(ctx, id)
+	if err != nil {
+		return err
+	}
+	if len(groups) > 0 {
+		// The cascade changes the binding set; serialize it with the final publication check.
+		if _, err := q.LockManagedAlertDraft(ctx); err != nil {
+			return err
+		}
+	}
 	if err = batchwrite.RequireRow(q.DeleteApplicationService(ctx, id)); err != nil {
 		return err
 	}

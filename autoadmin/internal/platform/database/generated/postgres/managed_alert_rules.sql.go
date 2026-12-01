@@ -10,6 +10,31 @@ import (
 	"encoding/json"
 )
 
+const addServiceAlertGroup = `-- name: AddServiceAlertGroup :exec
+INSERT INTO monitor_alert_service_group (service_id, group_id) VALUES ($1, $2)
+`
+
+type AddServiceAlertGroupParams struct {
+	ServiceID int64  `json:"service_id"`
+	GroupID   string `json:"group_id"`
+}
+
+func (q *Queries) AddServiceAlertGroup(ctx context.Context, arg AddServiceAlertGroupParams) error {
+	_, err := q.db.ExecContext(ctx, addServiceAlertGroup, arg.ServiceID, arg.GroupID)
+	return err
+}
+
+const countAlertGroupBindings = `-- name: CountAlertGroupBindings :one
+SELECT COUNT(*) FROM monitor_alert_service_group WHERE group_id = $1
+`
+
+func (q *Queries) CountAlertGroupBindings(ctx context.Context, groupID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countAlertGroupBindings, groupID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createManagedAlertRelease = `-- name: CreateManagedAlertRelease :exec
 INSERT INTO monitor_managed_alert_release (version, rules, rules_yaml)
 VALUES ($1, $2, $3)
@@ -23,6 +48,15 @@ type CreateManagedAlertReleaseParams struct {
 
 func (q *Queries) CreateManagedAlertRelease(ctx context.Context, arg CreateManagedAlertReleaseParams) error {
 	_, err := q.db.ExecContext(ctx, createManagedAlertRelease, arg.Version, arg.Rules, arg.RulesYaml)
+	return err
+}
+
+const deleteServiceAlertGroups = `-- name: DeleteServiceAlertGroups :exec
+DELETE FROM monitor_alert_service_group WHERE service_id = $1
+`
+
+func (q *Queries) DeleteServiceAlertGroups(ctx context.Context, serviceID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteServiceAlertGroups, serviceID)
 	return err
 }
 
@@ -67,6 +101,68 @@ func (q *Queries) GetManagedAlertReleaseRules(ctx context.Context, version strin
 	var rules json.RawMessage
 	err := row.Scan(&rules)
 	return rules, err
+}
+
+const listAlertServiceGroupBindings = `-- name: ListAlertServiceGroupBindings :many
+SELECT b.service_id, b.group_id, s.application_id
+FROM monitor_alert_service_group b JOIN assets_application_service s ON s.id = b.service_id
+ORDER BY b.service_id, b.group_id
+`
+
+type ListAlertServiceGroupBindingsRow struct {
+	ServiceID     int64  `json:"service_id"`
+	GroupID       string `json:"group_id"`
+	ApplicationID int64  `json:"application_id"`
+}
+
+func (q *Queries) ListAlertServiceGroupBindings(ctx context.Context) ([]ListAlertServiceGroupBindingsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listAlertServiceGroupBindings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAlertServiceGroupBindingsRow{}
+	for rows.Next() {
+		var i ListAlertServiceGroupBindingsRow
+		if err := rows.Scan(&i.ServiceID, &i.GroupID, &i.ApplicationID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listServiceAlertGroupIDs = `-- name: ListServiceAlertGroupIDs :many
+SELECT group_id FROM monitor_alert_service_group WHERE service_id = $1 ORDER BY group_id
+`
+
+func (q *Queries) ListServiceAlertGroupIDs(ctx context.Context, serviceID int64) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listServiceAlertGroupIDs, serviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var group_id string
+		if err := rows.Scan(&group_id); err != nil {
+			return nil, err
+		}
+		items = append(items, group_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockManagedAlertDraft = `-- name: LockManagedAlertDraft :one

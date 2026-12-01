@@ -9,7 +9,9 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,6 +73,22 @@ func (handler *Handler) VmalertWebhook(context *gin.Context) {
 		if !ok || rule.Name != mapString(alert.Labels, "alertname") {
 			context.JSON(400, gin.H{"error": "unknown managed alert rule"})
 			return
+		}
+		if len(rule.ServiceIDs) > 0 {
+			// Keep the event's evaluated service scope in history so Explore never runs the unscoped draft query.
+			serviceID, parseErr := strconv.ParseInt(mapString(alert.Labels, alertServiceLabel), 10, 64)
+			if parseErr != nil || !slices.Contains(rule.ServiceIDs, serviceID) {
+				context.JSON(400, gin.H{"error": "unknown managed alert service"})
+				return
+			}
+			rule.ServiceIDs = []int64{serviceID}
+			expression, err := managedRuleExpression(rule)
+			if err != nil {
+				slog.ErrorContext(context, "build scoped alert history expression", "error", err)
+				context.JSON(500, gin.H{"error": "cannot build alert history expression"})
+				return
+			}
+			rule.Expression = expression
 		}
 		rules[i] = rule
 	}

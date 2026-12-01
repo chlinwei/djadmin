@@ -1,8 +1,8 @@
 import requestUtil from '@/util/request'
 // 获取列表
 var prefix="assets/applications/"
-export function getApplicationList(params) {
-    return requestUtil.get(prefix,params)
+export function getApplicationList(params, options) {
+    return requestUtil.get(prefix, params, null, options)
 }
 
 // 保存或新增
@@ -108,6 +108,10 @@ export function getApplicationServiceList(params) {
 
 export function getApplicationService(id) {
     return requestUtil.get(`${applicationServicePrefix}${id}/`)
+}
+
+export function getApplicationServiceAlertGroupOptions(applicationId) {
+    return requestUtil.get(`${applicationServicePrefix}alert-group-options/`, { application_id: applicationId }, null, { suppressBusinessErrorMessage: true })
 }
 
 export function getApplicationServiceLogConfig(id) {

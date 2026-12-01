@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
 	"autoadmin/internal/platform/database"
 	db "autoadmin/internal/platform/database/generated"
+	"autoadmin/internal/sysconfig"
 )
 
 // 告警通知分发链路（策略树版）：webhook/对账提交事务 -> enqueue（策略树预判 + 去重建
@@ -233,6 +235,12 @@ func (handler *Handler) sendAlertNotificationEvent(eventID int64) (bool, error) 
 		})
 		return false, err
 	}
+	for _, media := range medias {
+		if media.mediaType == "email" {
+			target.generatorURL = alertNotificationSourceURL(ctx, queries, target)
+			break
+		}
+	}
 	if err = queries.MarkAlertNotificationEventSending(ctx, db.MarkAlertNotificationEventSendingParams{
 		UpdateTime: now, ID: eventID,
 	}); err != nil {
@@ -369,6 +377,29 @@ func (handler *Handler) sendAlertNotificationEvent(eventID int64) (bool, error) 
 
 // deliverAlertNotification 投递单个地址：get-or-create delivery（唯一键 event,media,user,address），
 // 已 success 的跳过，否则置 sending、attempt_count+1，逐地址发信并按结果落 success/failed。
+func alertNotificationSourceURL(ctx context.Context, queries *db.Queries, target alertNotificationTarget) string {
+	raw, err := queries.GetConfigValueByKey(ctx, sysconfig.AlertExplorePublicURLKey)
+	if err != nil {
+		if err != sql.ErrNoRows {
+			slog.WarnContext(ctx, "cannot read alert Explore public URL; retain original alert source", "alert_id", target.id, "error", err)
+		}
+		return target.generatorURL
+	}
+	base, err := sysconfig.ParseAlertExplorePublicURL(raw)
+	if err != nil {
+		slog.WarnContext(ctx, "invalid alert Explore public URL; retain original alert source", "alert_id", target.id, "error", err)
+		return target.generatorURL
+	}
+	if base == nil {
+		return target.generatorURL
+	}
+	result := base.JoinPath("monitor/alerting/explore")
+	query := result.Query()
+	query.Set("alert_id", strconv.FormatInt(target.id, 10))
+	result.RawQuery = query.Encode()
+	return result.String()
+}
+
 func (handler *Handler) deliverAlertNotification(eventID int64, media alertNotificationMedia, userID int64, username, recipient string, config map[string]any, target alertNotificationTarget, location *time.Location, errors *[]string, retryable *bool) (bool, error) {
 	queries := db.New(handler.db)
 	ctx := context.Background()

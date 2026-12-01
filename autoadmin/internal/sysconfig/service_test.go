@@ -49,6 +49,23 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
+func TestNormalizeAlertExplorePublicURL(t *testing.T) {
+	row := db.SysConfig{Key: AlertExplorePublicURLKey, ValueType: "string"}
+	for input, want := range map[string]string{
+		"  ":                                 "",
+		" https://djadmin.example.com/ops/ ": "https://djadmin.example.com/ops/",
+	} {
+		if got, err := normalizeConfig(row, input); err != nil || got != want {
+			t.Errorf("normalizeConfig(%q) = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	for _, input := range []string{"/ops", "ftp://example.com", "https://user@example.com", "https://example.com?x=1", "https://example.com#fragment"} {
+		if _, err := normalizeConfig(row, input); err != ErrInvalidAlertExplorePublicURL {
+			t.Errorf("normalizeConfig(%q) error = %v; want invalid URL", input, err)
+		}
+	}
+}
+
 // secret：非掩码值必须被哈希（不可逆明文落库）；掩码值原样透传（编辑页未改密时防重复哈希）。
 func TestNormalizeSecret(t *testing.T) {
 	hashed, err := normalize("secret", "my-password")

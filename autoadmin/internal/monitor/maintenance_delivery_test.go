@@ -116,6 +116,7 @@ func TestMaintenanceStartsBetweenAddressesAndReleasesOnlyUnsent(t *testing.T) {
 	}
 	m.ExpectQuery("GetAlertNotificationEventDispatch").WillReturnRows(dispatchTestRow("firing", "pending", "firing", 0))
 	expectPolicyMediaHit(m, "邮件", "email")
+	expectAlertExploreURL(m, "")
 	m.ExpectExec("MarkAlertNotificationEventSending").WillReturnResult(sqlmock.NewResult(0, 1))
 	expectBindingEmails(m, `["a@b.com","b@b.com"]`)
 	expectAddress(m, 11, "a@b.com", "pending")
@@ -136,6 +137,7 @@ func TestMaintenanceStartsBetweenAddressesAndReleasesOnlyUnsent(t *testing.T) {
 	released = true
 	m.ExpectQuery("GetAlertNotificationEventDispatch").WillReturnRows(dispatchTestRow("firing", "partial_muted", "firing", 1))
 	expectPolicyMediaHit(m, "邮件", "email")
+	expectAlertExploreURL(m, "")
 	m.ExpectExec("MarkAlertNotificationEventSending").WillReturnResult(sqlmock.NewResult(0, 1))
 	expectBindingEmails(m, `["a@b.com","b@b.com"]`)
 	expectAddress(m, 11, "a@b.com", "success")
@@ -163,6 +165,7 @@ func TestMaintenanceRecoveryIntersectsActualAndCurrentRecipients(t *testing.T) {
 	m.ExpectQuery("GetAlertNotificationEventDispatch").WillReturnRows(dispatchTestRow("resolved", "pending", "resolved", 0))
 	expectCount(m, "CountFiringMaintenanceDecisions", 7, 1)
 	expectPolicyMediaHit(m, "邮件", "email")
+	expectAlertExploreURL(m, "")
 	m.ExpectExec("MarkAlertNotificationEventSending").WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectQuery("ListMaintenanceRecoveryRecipients").WithArgs(7).WillReturnRows(sqlmock.NewRows([]string{"user_id", "media_id", "address"}).
 		AddRow(5, 2, "current@b.com").AddRow(5, 2, "removed@b.com").AddRow(7, 2, "other-user@b.com"))
@@ -208,6 +211,7 @@ func TestMaintenanceResolvedWithinWindowNeverReplaysFiring(t *testing.T) {
 	}
 	m.ExpectQuery("GetAlertNotificationEventDispatch").WillReturnRows(dispatchTestRow("resolved", "suppressed", "resolved", 1))
 	expectPolicyMediaHit(m, "邮件", "email")
+	expectAlertExploreURL(m, "")
 	m.ExpectExec("MarkAlertNotificationEventSending").WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectQuery("ListMaintenanceRecoveryRecipients").WithArgs(7).WillReturnRows(sqlmock.NewRows([]string{"user_id", "media_id", "address"}))
 	expectCount(m, "CountSuccessfulEventDeliveries", 2, 0)
@@ -256,6 +260,7 @@ func TestRestartDoesNotResendUnconfirmedSMTP(t *testing.T) {
 	h, m, _ := notificationTestHandler(t)
 	m.ExpectQuery("GetAlertNotificationEventDispatch").WillReturnRows(dispatchTestRow("firing", "sending", "firing", 1))
 	expectPolicyMediaHit(m, "邮件", "email")
+	expectAlertExploreURL(m, "")
 	m.ExpectExec("MarkAlertNotificationEventSending").WillReturnResult(sqlmock.NewResult(0, 1))
 	expectBindingEmails(m, `["a@b.com"]`)
 	expectAddress(m, 11, "a@b.com", "sending")

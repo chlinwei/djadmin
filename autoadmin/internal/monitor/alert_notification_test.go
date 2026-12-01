@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -227,6 +228,7 @@ func TestSendAlertNotificationEventNoBindings(t *testing.T) {
 	}
 	mock.ExpectQuery("FROM monitor_alert_notification_event e JOIN monitor_alert_history").WillReturnRows(eventRow())
 	expectPolicyMediaHit(mock, "公司邮箱", "email")
+	expectAlertExploreURL(mock, "")
 	mock.ExpectExec("SET status='sending', attempt_count=attempt_count\\+1").WillReturnResult(sqlmock.NewResult(0, 1))
 	// 该媒介没有任何 enabled 绑定。
 	mock.ExpectQuery("FROM monitor_user_alert_media_binding b JOIN sys_user u").
@@ -291,7 +293,7 @@ func TestSendAlertNotificationEventDeliverySuccess(t *testing.T) {
 			t.Fatalf("unexpected config: %v", config)
 		}
 		if subject != "生产 HighDiskUsage：磁盘空间不足" ||
-			body != "Firing @ host-1 (production)\n可用空间低于 10%\n"+wantTimes[recipients[0]]+" → — (—)\nhttps://prometheus.example.com/graph?expr=disk" {
+			body != "Firing @ host-1 (production)\n可用空间低于 10%\n"+wantTimes[recipients[0]]+" → — (—)\nhttps://djadmin.example.com/ops/monitor/alerting/explore?alert_id=7" {
 			t.Fatalf("unexpected rendered alert mail: %q / %q", subject, body)
 		}
 		delete(wantTimes, recipients[0])
@@ -302,6 +304,7 @@ func TestSendAlertNotificationEventDeliverySuccess(t *testing.T) {
 	mock.ExpectQuery("SELECT id, name, media_type, config FROM monitor_alert_media").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "media_type", "config"}).
 			AddRow(int64(2), "公司邮箱", "email", []byte(`{"smtpServer":"smtp.x.com","message_templates":{"firing":{"subject":"生产 {{alert_name}}：{{summary}}","body":"{{state}} @ {{instance}} ({{labels.environment}})\n{{description}}\n{{started_at}} → {{resolved_at}} ({{duration}})\n{{generator_url}}"},"resolved":{"subject":"恢复"}}}`)))
+	expectAlertExploreURL(mock, "https://djadmin.example.com/ops/")
 	mock.ExpectExec("SET status='sending', attempt_count=attempt_count\\+1").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("FROM monitor_user_alert_media_binding b JOIN sys_user u").
 		WithArgs(int64(2)).
@@ -343,10 +346,14 @@ func TestSendAlertNotificationEventDeliverySuccess(t *testing.T) {
 func TestSendAlertNotificationEventDeliveryFailureIsRetryable(t *testing.T) {
 	handler, mock, _ := notificationTestHandler(t)
 	handler.smtpSend = func(config map[string]any, subject, body string, recipients []string) (bool, string) {
+		if !strings.Contains(body, "https://prometheus.example.com/graph?expr=disk") {
+			t.Errorf("blank Explore setting must retain the original alert source: %s", body)
+		}
 		return false, "邮件发送失败: connection refused"
 	}
 	mock.ExpectQuery("FROM monitor_alert_notification_event e JOIN monitor_alert_history").WillReturnRows(eventRow())
 	expectPolicyMediaHit(mock, "公司邮箱", "email")
+	expectAlertExploreURL(mock, "")
 	mock.ExpectExec("SET status='sending', attempt_count=attempt_count\\+1").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("FROM monitor_user_alert_media_binding b JOIN sys_user u").
 		WithArgs(int64(2)).
@@ -364,10 +371,16 @@ func TestSendAlertNotificationEventDeliveryFailureIsRetryable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
+
 	if !retryable {
 		t.Fatal("delivery failure must be retryable")
 	}
 	if err = mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
 	}
+}
+
+func expectAlertExploreURL(mock sqlmock.Sqlmock, value string) {
+	mock.ExpectQuery("GetConfigValueByKey").WithArgs("monitor.alert.explore_public_url").
+		WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(value))
 }

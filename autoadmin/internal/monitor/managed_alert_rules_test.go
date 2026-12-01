@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -128,7 +129,7 @@ func TestSaveManagedRuleRequiresDryRun(t *testing.T) {
 				update := mock.ExpectExec("UpdateManagedAlertDraft")
 				if tc.switchOnly {
 					update.WithArgs(managedDraftArgument(func(draft managedAlertDraft) bool {
-						return len(draft.Rules) == 1 && draft.Rules[0] == (managedRule{
+						return len(draft.Rules) == 1 && reflect.DeepEqual(draft.Rules[0], managedRule{
 							ID: "existing", Name: "HostDown", Group: "infra", Expression: "up == 0",
 							Severity: "warning", Description: "keep me", IntervalSeconds: 30,
 						})

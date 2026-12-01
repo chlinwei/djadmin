@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"autoadmin/internal/api/response"
 
@@ -32,6 +33,7 @@ func TestManagedAlertGroupDraftChanges(t *testing.T) {
 		method         string
 		wantCode       int
 		check          managedDraftArgument
+		applicationID  int64
 	}{
 		{name: "create empty group", method: http.MethodPost, body: `{"name":"new","interval_seconds":120}`, wantCode: 200,
 			check: func(draft managedAlertDraft) bool {
@@ -44,6 +46,13 @@ func TestManagedAlertGroupDraftChanges(t *testing.T) {
 				return ok && group.ID == "infra-id" && group.IntervalSeconds == 45 && len(draft.Rules) == 1 &&
 					draft.Rules[0].ID == "rule-id" && draft.Rules[0].Group == "renamed" && !draft.Rules[0].Enabled
 			}},
+		{name: "assign an application without choosing services", id: "infra-id", method: http.MethodPatch,
+			body: `{"name":"infra","interval_seconds":30,"scope":"application","application_id":42}`, wantCode: 200,
+			applicationID: 42, check: func(draft managedAlertDraft) bool {
+				group, ok := draft.groupByName("infra")
+				return ok && group.Scope == alertScopeApplication && group.ApplicationID == 42 &&
+					len(draft.Rules) == 1 && len(draft.Rules[0].ServiceIDs) == 0
+			}},
 		{name: "reject duplicate name", method: http.MethodPost, body: `{"name":"infra","interval_seconds":60}`, wantCode: 400},
 		{name: "reject deleting occupied group even with only disabled rules", body: `{"ids":["infra-id","empty-id"]}`, wantCode: 400},
 		{name: "delete empty group", body: `{"ids":["empty-id"]}`, wantCode: 200,
@@ -53,6 +62,11 @@ func TestManagedAlertGroupDraftChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			handler, mock, _ := notificationTestHandler(t)
+			if tc.applicationID > 0 {
+				mock.ExpectQuery("GetApplication :one").WithArgs(tc.applicationID).
+					WillReturnRows(sqlmock.NewRows(make([]string, 13)).
+						AddRow(tc.applicationID, time.Time{}, time.Time{}, nil, "MySQL", "", "mysql", "", true, "", 0, 0, 0))
+			}
 			mock.ExpectBegin()
 			mock.ExpectQuery("LockManagedAlertDraft").WillReturnRows(sqlmock.NewRows([]string{"rules"}).AddRow(stored))
 			if tc.check != nil {

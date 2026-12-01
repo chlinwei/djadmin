@@ -495,34 +495,39 @@ func (payload prometheusPayload) dataMap() map[string]any {
 
 func (handler *Handler) prometheusGet(requestContext context.Context, path string, query url.Values) (string, prometheusPayload, error) {
 	baseURL := handler.prometheusBaseURL(requestContext)
+	payload, err := handler.prometheusGetAt(requestContext, baseURL, path, query)
+	return baseURL, payload, err
+}
+
+func (handler *Handler) prometheusGetAt(requestContext context.Context, baseURL, path string, query url.Values) (prometheusPayload, error) {
 	endpoint := baseURL + path
 	if len(query) > 0 {
 		endpoint += "?" + query.Encode()
 	}
 	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return baseURL, prometheusPayload{}, err
+		return prometheusPayload{}, err
 	}
 	request.Header.Set("Accept", "application/json")
 	upstream, err := handler.client.Do(request)
 	if err != nil {
-		return baseURL, prometheusPayload{}, fmt.Errorf("prometheus request failed: %w", err)
+		return prometheusPayload{}, fmt.Errorf("prometheus request failed: %w", err)
 	}
 	defer upstream.Body.Close()
 	var payload prometheusPayload
 	if err = json.NewDecoder(upstream.Body).Decode(&payload); err != nil {
-		return baseURL, prometheusPayload{}, fmt.Errorf("prometheus invalid json response: %w", err)
+		return prometheusPayload{}, fmt.Errorf("prometheus invalid json response: %w", err)
 	}
 	if upstream.StatusCode < 200 || upstream.StatusCode >= 300 || !strings.EqualFold(payload.Status, "success") {
 		if payload.Error == "" {
 			payload.Error = upstream.Status
 		}
-		return baseURL, payload, fmt.Errorf("%s", payload.Error)
+		return payload, fmt.Errorf("%s", payload.Error)
 	}
 	if payload.Data == nil {
 		payload.Data = json.RawMessage(`{}`)
 	}
-	return baseURL, payload, nil
+	return payload, nil
 }
 
 func (handler *Handler) prometheusBaseURL(context context.Context) string {

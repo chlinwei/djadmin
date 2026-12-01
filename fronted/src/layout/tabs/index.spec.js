@@ -10,6 +10,8 @@ vi.mock('@/router', async () => {
       { path: '/index', name: '首页', component: { template: '<div />' } },
       { path: '/assets/service-tree/index', name: '服务树', component: { template: '<div />' } },
       { path: '/monitor/logging/center', name: '日志中心', component: { template: '<div />' } },
+      { path: '/monitor/alerts', name: '告警', component: { template: '<div />' } },
+      { path: '/monitor/notification/maintenance', name: '维护窗口', component: { template: '<div />' } },
     ],
   }) }
 })
@@ -98,4 +100,31 @@ describe('service tree tab navigation', () => {
     expect(store.state.tabs.filter((tab) => tab.title === title)).toHaveLength(1)
     expect(wrapper.find('.ant-menu-item-selected').text()).toBe(title)
   })
+})
+
+it('reuses the maintenance tab when an alert prefill is consumed and the list is reopened', async () => {
+  const path = '/monitor/notification/maintenance'
+  const title = '维护窗口'
+  await router.push('/monitor/alerts')
+  wrapper = mount(Tabs, { global: { plugins: [Antd, store, router] } })
+  const expectMaintenanceTab = (key) => {
+    expect(store.state.tabs.filter(tab => tab.title === title)).toEqual([{ title, key }])
+    expect(store.state.activeKey).toBe(key)
+  }
+
+  const prefill = `${path}?alertname=InstanceDown`
+  await router.push(prefill)
+  await flushPromises()
+  expectMaintenanceTab(prefill)
+
+  // The maintenance page clears the one-time prefill with router.replace.
+  await router.replace(path)
+  await flushPromises()
+  expectMaintenanceTab(path)
+
+  await router.push('/monitor/alerts')
+  await router.push(path)
+  await flushPromises()
+  expectMaintenanceTab(path)
+  expect(router.currentRoute.value.query).toEqual({})
 })

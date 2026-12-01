@@ -66,6 +66,16 @@
           </a-col>
           <a-col v-else :span="12"><a-form-item label="应用"><a-input :value="selectedProfile?.application_name || ''" disabled /></a-form-item></a-col>
           <a-col :span="12">
+            <a-form-item name="alert_group_ids" label="告警规则组">
+              <a-select v-model:value="form.alert_group_ids" mode="multiple" show-search allow-clear option-filter-prop="label"
+                :options="alertGroupOptions" :loading="loadingAlertGroups"
+                :disabled="readOnly || !form.application || loading || loadingAlertGroups || alertGroupsFailed"
+                :getPopupContainer="getPopupContainer"
+                :placeholder="form.application ? '可选：选择同应用的告警规则组' : '请先选择应用'" />
+              <a-alert v-if="alertGroupsFailed" type="error" message="告警规则组选项加载失败，请重新打开逻辑服务后重试" show-icon />
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
             <a-form-item name="application_version" label="应用版本">
               <a-select v-model:value="form.application_version" show-search :filter-option="filterOption" :options="versionOptions" :getPopupContainer="getPopupContainer" :virtual="false">
                 <template v-if="!readOnly && canCreate" #notFoundContent>
@@ -282,6 +292,7 @@ import {
   getApplicationDeploymentTemplate,
   getApplicationList,
   getApplicationService,
+  getApplicationServiceAlertGroupOptions,
   getApplicationVersionList,
   getBusinessEnvironmentList,
   getBusinessSystemList,
@@ -317,6 +328,10 @@ const templateDialogOpen = ref(false)
 const selectedDeploymentId = ref(null)
 const businessSystemOptions = ref([])
 const applicationOptions = ref([])
+const linkedAlertGroups = ref([])
+const availableAlertGroups = ref([])
+const loadingAlertGroups = ref(false)
+const alertGroupsFailed = ref(false)
 const profileRecords = ref([])
 const deploymentRecords = ref([])
 const versionRecords = ref([])
@@ -338,12 +353,21 @@ const topologyOptions = [{ label: '单机', value: 'standalone' }, { label: '集
 const initialForm = () => ({
   id: null, business_system: null, application: null, application_version: null, deployment_template: null, cluster_profile: null,
   name: '', code: '', environment: null, topology_type: 'standalone',
+  alert_group_ids: [],
   macro_values: {},
   access_address: '',
   log_collection_enabled: false, log_retention_tier: null,
   enabled: true, remark: '',
 })
 const form = reactive(initialForm())
+const alertGroupOptions = computed(() => {
+  const options = new Map(availableAlertGroups.value.map(({ id, name }) => [id, name]))
+  const linkedNames = new Map(linkedAlertGroups.value.map(({ id, name }) => [id, name]))
+  for (const id of form.alert_group_ids) {
+    if (!options.has(id)) options.set(id, linkedNames.get(id) || id)
+  }
+  return [...options].map(([value, label]) => ({ value, label }))
+})
 // 环境属于业务系统；锁定环境时一并锁定业务系统，避免联动修改绕过服务的固定归属。
 const scopeLocked = computed(() => Boolean(props.serviceId || props.initialEnvironmentId))
 const environmentOptions = computed(() => environmentRecords.value
@@ -636,6 +660,7 @@ let loadGeneration = 0
 async function initialize() {
   const current = ++loadGeneration
   Object.assign(form, initialForm())
+  linkedAlertGroups.value = []
   loadError.value = ''
   loading.value = true
   try {
@@ -651,6 +676,8 @@ async function initialize() {
         if (!['id', 'name', 'code', 'log_collection_enabled', 'macro_values'].includes(key) && Object.hasOwn(data, key)) {
           form[key] = data[key]
         }
+        form.alert_group_ids = [...(data.alert_group_ids || [])]
+        linkedAlertGroups.value = data.alert_groups || []
       }
       form.name = `${data.name}-copy`
       form.code = `${data.code}-copy`
@@ -664,6 +691,8 @@ async function initialize() {
       if (props.readOnly) await loadSelectedOptions(data, current)
       if (current !== loadGeneration) return
       Object.assign(form, formFields(initialForm(), data))
+      form.alert_group_ids = [...(data.alert_group_ids || [])]
+      linkedAlertGroups.value = data.alert_groups || []
       form.macro_values = { ...(data.macro_values || {}) }
       // 后端 member_instances 为部署 ID 数组（无覆盖记录时无 enabled 信息，默认启用）
       selectedDeploymentIds.value = (data.member_instances || [])
@@ -755,6 +784,35 @@ watch([() => props.open, () => props.serviceId, () => props.copyServiceId, () =>
     initialize()
   }
 }, { immediate: true })
+// 初始化保留详情的关联；手动选应用或由集群模型切换应用时，立即清除旧应用的关联。
+watch(() => form.application, () => {
+  if (!props.readOnly && !loading.value) {
+    form.alert_group_ids = []
+    linkedAlertGroups.value = []
+  }
+})
+watch([() => props.open, () => props.readOnly, loading, () => form.application], async ([open, readOnly, initializing, applicationId], _, onCleanup) => {
+  availableAlertGroups.value = []
+  loadingAlertGroups.value = false
+  alertGroupsFailed.value = false
+  if (!open || readOnly || initializing || !applicationId) return
+
+  // 切换应用或重新打开弹窗后，旧请求不得覆盖新应用的候选。
+  let stale = false
+  onCleanup(() => { stale = true })
+  loadingAlertGroups.value = true
+  try {
+    const response = await getApplicationServiceAlertGroupOptions(applicationId)
+    if (stale) return
+    const results = response?.data?.data?.results
+    if (Array.isArray(results)) availableAlertGroups.value = results
+    else alertGroupsFailed.value = true
+  } catch {
+    if (!stale) alertGroupsFailed.value = true
+  } finally {
+    if (!stale) loadingAlertGroups.value = false
+  }
+})
 // 改应用 / 改集群模型时只清理不再适用的版本与模板。
 // **不要**顺手过滤 selectedDeploymentIds：成员属于这个逻辑服务，且可能同时挂在别的应用下的服务上，
 // 按 application_id 过滤会把已绑定的实例静默剔除出成员列表（2026-09-18 yilake nginx 现场：

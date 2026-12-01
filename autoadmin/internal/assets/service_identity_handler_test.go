@@ -51,6 +51,9 @@ func TestSaveServiceReusesCompletedDeletionIdentity(t *testing.T) {
 			}
 			mock.ExpectQuery("SELECT deployment_id FROM assets_application_service_deployment").
 				WithArgs(savedID).WillReturnRows(sqlmock.NewRows([]string{"deployment_id"}))
+			if id > 0 {
+				expectNoServiceAlertGroups(mock, savedID)
+			}
 			mock.ExpectCommit()
 			saved, err := NewRepository(pool).SaveApplicationService(context.Background(), id, ApplicationServiceInput{
 				Name: "service", Code: "old-service", BusinessSystem: 2,

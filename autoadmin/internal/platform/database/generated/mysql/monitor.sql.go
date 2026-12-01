@@ -2660,7 +2660,7 @@ func (q *Queries) GetNotificationPolicyParent(ctx context.Context, id int64) (in
 
 const getOpenFiringAlertForUpdate = `-- name: GetOpenFiringAlertForUpdate :one
 
-SELECT id, rule_group, rule_snapshot FROM monitor_alert_history
+SELECT id, rule_group, rule_snapshot, started_at FROM monitor_alert_history
 WHERE fingerprint = ? AND state = 'firing'
 ORDER BY id DESC LIMIT 1 FOR UPDATE
 `
@@ -2669,6 +2669,7 @@ type GetOpenFiringAlertForUpdateRow struct {
 	ID           int64           `json:"id"`
 	RuleGroup    string          `json:"rule_group"`
 	RuleSnapshot json.RawMessage `json:"rule_snapshot"`
+	StartedAt    time.Time       `json:"started_at"`
 }
 
 // ---- 告警摄取 webhook（monitor_alert_history）----
@@ -2678,7 +2679,12 @@ type GetOpenFiringAlertForUpdateRow struct {
 func (q *Queries) GetOpenFiringAlertForUpdate(ctx context.Context, fingerprint string) (GetOpenFiringAlertForUpdateRow, error) {
 	row := q.db.QueryRowContext(ctx, getOpenFiringAlertForUpdate, fingerprint)
 	var i GetOpenFiringAlertForUpdateRow
-	err := row.Scan(&i.ID, &i.RuleGroup, &i.RuleSnapshot)
+	err := row.Scan(
+		&i.ID,
+		&i.RuleGroup,
+		&i.RuleSnapshot,
+		&i.StartedAt,
+	)
 	return i, err
 }
 

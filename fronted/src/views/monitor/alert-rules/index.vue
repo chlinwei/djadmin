@@ -1,276 +1,446 @@
 <template>
   <div class="alert-rules-page">
-    <a-card title="告警规则" size="small">
-      <a-space style="margin-bottom: 12px" wrap>
-        <a-tooltip title="刷新">
-          <a-button type="primary" ghost :loading="loading" @click="loadRules">刷新</a-button>
-        </a-tooltip>
-        <a-select
-          v-model:value="typeFilter"
-          :options="typeFilterOptions"
-          :getPopupContainer="getPopupContainer"
-          style="width: 140px"
-        />
-        <a-select
-          v-model:value="groupFilter"
-          :options="groupFilterOptions"
-          :getPopupContainer="getPopupContainer"
-          :virtual="false"
-          show-search
-          option-filter-prop="label"
-          style="width: 200px"
-        />
-        <a-select
-          v-model:value="severityFilter"
-          :options="severityFilterOptions"
-          :getPopupContainer="getPopupContainer"
-          style="width: 140px"
-        />
-        <a-select
-          v-model:value="stateFilter"
-          :options="stateFilterOptions"
-          :getPopupContainer="getPopupContainer"
-          style="width: 140px"
-        />
-        <a-input-search
-          v-model:value="keyword"
-          placeholder="按名称/表达式搜索"
-          allow-clear
-          style="width: 260px"
-        />
-      </a-space>
+    <h2 class="page-title">告警规则</h2>
+    <a-alert v-if="loadError" type="error" show-icon :message="loadError" />
+    <div class="rule-layout">
+      <div class="group-pane">
+        <div class="pane-title">规则组</div>
+        <div class="group-search">
+          <a-input-search v-model:value="groupKeyword" size="small" aria-label="搜索规则组" placeholder="搜索规则组" allow-clear />
+        </div>
+        <a-menu class="group-menu" mode="inline" :selected-keys="[selectedGroupId]"
+          @select="({ key }) => (selectedGroupId = key)">
+          <a-menu-item v-for="item in groupMenuItems" :key="item.id">
+            <span class="group-item">
+              <span class="group-label" :title="item.name">{{ item.name }}</span>
+              <a-badge :count="item.count" :number-style="{ backgroundColor: item.count ? '#1677ff' : '#bfbfbf' }" show-zero />
+            </span>
+          </a-menu-item>
+        </a-menu>
+        <div v-if="groupKeyword.trim() && !visibleGroups.length" class="group-empty">没有匹配的规则组，清空筛选回到全部</div>
+        <a-space v-if="canCreate || selectedGroup" class="group-actions" wrap>
+          <a-button v-if="canCreate" size="large" @click="openGroup()">
+            <FontAwesomeIcon :icon="['fas', 'plus-circle']" /><span>&nbsp;新增规则组</span>
+          </a-button>
+          <template v-if="selectedGroup">
+            <a-tooltip v-if="canUpdate" title="编辑" placement="top">
+              <a-button type="primary" size="small" aria-label="编辑规则组" @click="openGroup(selectedGroup)"><FontAwesomeIcon :icon="['fas', 'pen-to-square']" /></a-button>
+            </a-tooltip>
+            <ViewRecordButton v-else aria-label="查看规则组" @click="openGroup(selectedGroup)" />
+            <a-tooltip v-if="canDelete" title="删除" placement="top">
+              <a-button class="delBtn" danger type="primary" size="small" aria-label="删除规则组" :disabled="selectedGroupCount > 0"
+                @click="removeGroup(selectedGroup)"><FontAwesomeIcon :icon="['fas', 'trash-can']" /></a-button>
+            </a-tooltip>
+          </template>
+        </a-space>
+        <div v-if="canDelete && selectedGroupCount" class="group-empty">请先迁移或删除组内规则</div>
+      </div>
+      <div class="rule-pane">
+        <div class="toolbar">
+          <a-button v-if="canCreate" size="large" :disabled="!groups.length" @click="openRule()">
+            <FontAwesomeIcon :icon="['fas', 'plus-circle']" /><span>&nbsp;新增规则</span>
+          </a-button>
+          <a-tooltip title="刷新" placement="top">
+            <a-button size="large" :loading="loading" @click="load()">
+              <FontAwesomeIcon :icon="['fas', 'rotate']" /><span>&nbsp;刷新</span>
+            </a-button>
+          </a-tooltip>
+          <a-button v-if="canOperate" size="large" type="primary" :loading="busy === 'publish'" @click="confirmPublish">发布规则</a-button>
+        </div>
+        <div class="toolbar rule-filters">
+          <a-tag v-if="selectedGroup">{{ selectedGroup.name }} · 每 {{ selectedGroup.interval_seconds }} 秒评估</a-tag>
+          <a-input-search v-model:value="ruleKeyword" class="rule-search" aria-label="搜索规则" placeholder="搜索名称 / PromQL" allow-clear />
+          <a-select v-model:value="ruleSeverity" aria-label="筛选级别" placeholder="全部级别" allow-clear
+            :options="severityOptions" :getPopupContainer="getPopupContainer" style="width: 120px" />
+          <a-select v-model:value="ruleEnabled" aria-label="筛选启停状态" placeholder="全部状态" allow-clear
+            :options="ruleStateOptions" :getPopupContainer="getPopupContainer" style="width: 120px" />
+        </div>
+        <a-table size="small" row-key="id" :columns="visibleColumns" :data-source="visibleRules" :loading="loading"
+          :scroll="{ x: selectedGroup ? 1100 : 1230 }"
+          :locale="{ emptyText: groups.length ? '没有匹配的规则' : '请先新增规则组' }">
+          <template #bodyCell="{ column, record }">
+            <template v-if="column.key === 'enabled'">
+              <EnabledSwitch :checked="record.enabled" :read-only="!canUpdate"
+                :endpoint="`monitor/alert-rules/${record.id}/enabled/`" permission="monitor:update"
+                :aria-label="`${record.name}规则开关`" @changed="load()" />
+            </template>
+            <template v-else-if="column.key === 'publicationStatus'">
+              <a-tag :color="publicationStatuses[record.publication_status]?.color">
+                {{ publicationStatuses[record.publication_status]?.text || '未知' }}
+              </a-tag>
+            </template>
+            <template v-else-if="column.key === 'action'">
+              <a-space :size="6">
+                <a-tooltip v-if="canUpdate" title="编辑" placement="top">
+                  <a-button type="primary" size="small" aria-label="编辑" @click="openRule(record)"><FontAwesomeIcon :icon="['fas', 'pen-to-square']" /></a-button>
+                </a-tooltip>
+                <ViewRecordButton v-else @click="openRule(record)" />
+                <a-tooltip v-if="canDelete" title="删除" placement="top">
+                  <a-button class="delBtn" danger type="primary" size="small" aria-label="删除" @click="removeRule(record)"><FontAwesomeIcon :icon="['fas', 'trash-can']" /></a-button>
+                </a-tooltip>
+              </a-space>
+            </template>
+          </template>
+        </a-table>
+      </div>
+    </div>
 
-      <a-alert v-if="loadError" type="error" show-icon :message="loadError" style="margin-bottom: 12px" />
+    <a-modal :open="groupEditorOpen" :title="groupEditorTitle" :footer="groupReadOnly ? null : undefined"
+      :confirm-loading="busy === 'group'" @ok="saveGroup" @cancel="groupEditorOpen = false">
+      <a-form layout="vertical" :disabled="groupReadOnly">
+        <a-form-item label="规则组名称" required><a-input v-model:value="groupForm.name" /></a-form-item>
+        <a-form-item label="评估间隔（秒）" required>
+          <a-input-number v-model:value="groupForm.interval_seconds" :min="15" :max="3600" :precision="0" />
+        </a-form-item>
+      </a-form>
+    </a-modal>
 
-      <a-table
-        rowKey="rowKey"
-        :columns="columns"
-        :data-source="filteredRows"
-        :loading="loading"
-        size="small"
-        :locale="tableLocale"
-        :scroll="{ x: 1600 }"
-        :pagination="pagination"
-      >
-        <template #bodyCell="{ column, record }">
-          <template v-if="column.key === 'type'">
-            <a-tag :color="record.type === 'alerting' ? 'purple' : 'blue'">
-              {{ record.type === 'alerting' ? '告警规则' : '记录规则' }}
-            </a-tag>
+    <a-modal :open="editorOpen" :title="editorTitle" :width="840" :footer="readOnly ? null : undefined"
+      :confirm-loading="busy === 'save'" @ok="save" @cancel="editorOpen = false">
+      <a-form layout="vertical" :disabled="readOnly">
+        <a-row :gutter="16">
+          <a-col :xs="24" :sm="12">
+            <a-form-item label="名称" required><a-input v-model:value="form.name" /></a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12">
+            <a-form-item label="规则组" required>
+              <a-select v-model:value="form.group" :options="groupOptions" :getPopupContainer="getPopupContainer" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+        <a-form-item label="PromQL" required><a-textarea v-model:value="form.expression" :rows="4" /></a-form-item>
+        <a-form-item v-if="!readOnly">
+          <a-button :loading="validatingRule" :disabled="!form.name.trim() || !form.group.trim() || !form.expression.trim()" @click="validateRule">
+            验证规则
+          </a-button>
+          <a-alert v-if="ruleValidation" :type="ruleValidation.type" :message="ruleValidation.text" show-icon />
+        </a-form-item>
+        <a-row :gutter="16">
+          <a-col :xs="24" :sm="12">
+            <a-form-item label="评估间隔（秒）"><a-input-number :value="formGroupInterval" disabled /></a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12">
+            <a-form-item label="持续时间 for（秒）"><a-input-number v-model:value="form.for_seconds" :min="0" :max="86400" /></a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12">
+            <a-form-item label="级别">
+              <a-select v-model:value="form.severity" :options="severityOptions" :getPopupContainer="getPopupContainer" />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12">
+            <a-form-item label="状态"><EnabledSwitch v-model:checked="form.enabled" :disabled="readOnly" /></a-form-item>
+          </a-col>
+        </a-row>
+        <a-form-item label="摘要（summary）"><a-input v-model:value="form.summary" /></a-form-item>
+        <a-form-item label="描述（description）">
+          <a-textarea v-model:value="form.description" :rows="3" />
+          <template #extra>
+            持续时间无需重复填写，摘要和描述可写 <code v-pre>已持续 {{ $for }}</code>，发布时会替换为规则设置的时长。
+            <br />
+            摘要和描述支持 <code v-pre>{{ $labels.instance }}</code>、<code v-pre>{{ $value }}</code> 或
+            <code v-pre>{{ printf "%.2f" $value }}</code>（保留 0–9 位小数，双引号无需转义）。
           </template>
-          <template v-else-if="column.key === 'severity'">
-            <a-tag v-if="record.severity" :color="severityColor(record.severity)">{{ record.severity }}</a-tag>
-            <span v-else>-</span>
-          </template>
-          <template v-else-if="column.key === 'query'">
-            <a-typography-text :content="record.query" ellipsis style="max-width: 420px" />
-          </template>
-          <template v-else-if="column.key === 'duration'">
-            {{ formatDuration(record.duration) }}
-          </template>
-          <template v-else-if="column.key === 'state'">
-            <a-tag v-if="record.type === 'alerting'" :color="stateColor(record.state)">{{ record.state || 'unknown' }}</a-tag>
-            <span v-else>-</span>
-          </template>
-          <template v-else-if="column.key === 'health'">
-            <a-tag :color="record.health === 'ok' ? 'green' : (record.health ? 'red' : 'default')">{{ record.health || '-' }}</a-tag>
-          </template>
-          <template v-else-if="column.key === 'last_evaluation'">
-            {{ formatLastEvaluation(record.last_evaluation) }}
-          </template>
-        </template>
-
-        <template #expandedRowRender="{ record }">
-          <div class="rule-detail">
-            <p><strong>PromQL：</strong>{{ record.query }}</p>
-            <p v-if="record.labels && Object.keys(record.labels).length"><strong>标签：</strong>{{ formatKeyValues(record.labels) }}</p>
-            <p v-if="record.annotations && record.annotations.summary"><strong>summary：</strong>{{ record.annotations.summary }}</p>
-            <p v-if="record.annotations && record.annotations.description"><strong>description：</strong>{{ record.annotations.description }}</p>
-            <p v-if="record.last_error"><strong>lastError：</strong>{{ record.last_error }}</p>
-          </div>
-        </template>
-      </a-table>
-    </a-card>
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
-import { createPagination, tableLocale } from '@/util/tableStyle'
-import { message } from 'ant-design-vue'
-import { getPrometheusAlertRules } from '@/api/monitor'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { Modal, message } from 'ant-design-vue'
+import EnabledSwitch from '@/components/EnabledSwitch.vue'
+import ViewRecordButton from '@/components/ViewRecordButton.vue'
+import { checkPermission } from '@/directives/permission/permission'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
-import { formatTimeWithTimezone } from '@/util/timezone'
-import store from '@/store'
+import { openDeleteConfirm } from '@/util/deleteConfirm'
+import {
+  deleteManagedAlertGroups, deleteManagedAlertRules, getManagedAlertRules, publishManagedAlertRules,
+  saveManagedAlertGroup, saveManagedAlertRule, validateManagedAlertRule,
+} from '@/api/monitor'
 
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
-
-const loading = ref(false)
-const loadError = ref('')
-const groups = ref([])
-const keyword = ref('')
-const typeFilter = ref('all')
-const groupFilter = ref('all')
-const severityFilter = ref('all')
-const stateFilter = ref('all')
-
-const typeFilterOptions = [
-  { label: '全部类型', value: 'all' },
-  { label: '仅告警规则', value: 'alerting' },
-  { label: '仅记录规则', value: 'recording' },
-]
-
-// 规则组下拉选项：由当前数据里出现过的规则组名称去重生成，随数据刷新自动更新
-const groupFilterOptions = computed(() => {
-  const names = Array.from(new Set(groups.value.map((group) => group.name || '').filter((name) => name !== '')))
-  return [{ label: '全部分组', value: 'all' }, ...names.map((name) => ({ label: name, value: name }))]
-})
-
-// 级别下拉选项：来自告警规则 labels.severity（记录规则没有级别，不参与生成）
-const severityFilterOptions = computed(() => {
-  const values = Array.from(new Set(flatRows.value.map((row) => row.severity).filter((v) => v)))
-  return [{ label: '全部级别', value: 'all' }, ...values.map((v) => ({ label: v, value: v }))]
-})
-
-// 状态下拉选项：来自告警规则的 state（inactive/pending/firing），记录规则没有状态
-const stateFilterOptions = computed(() => {
-  const values = Array.from(new Set(flatRows.value.filter((row) => row.type === 'alerting').map((row) => row.state).filter((v) => v)))
-  return [{ label: '全部状态', value: 'all' }, ...values.map((v) => ({ label: v, value: v }))]
-})
-
-const pagination = reactive(createPagination())
-
+const canCreate = computed(() => checkPermission('monitor:create'))
+const canUpdate = computed(() => checkPermission('monitor:update'))
+const canDelete = computed(() => checkPermission('monitor:delete'))
+const canOperate = computed(() => canUpdate.value && checkPermission('monitor:execute'))
+const severityOptions = ['info', 'warning', 'critical'].map((value) => ({ value, label: value }))
+const ruleStateOptions = [{ value: 'enabled', label: '启用' }, { value: 'disabled', label: '停用' }]
+const publicationStatuses = {
+  unpublished: { text: '未发布', color: 'default' },
+  published: { text: '已发布', color: 'green' },
+  modified: { text: '有未发布修改', color: 'orange' },
+}
 const columns = [
-  { title: '规则组', dataIndex: 'group_name', key: 'group_name', width: 160 },
-  { title: '类型', key: 'type', width: 100 },
-  { title: '名称', dataIndex: 'name', key: 'name', width: 200 },
-  { title: '表达式', key: 'query', width: 420 },
-  { title: 'for', key: 'duration', width: 90 },
-  { title: '级别', key: 'severity', width: 100 },
-  { title: '状态', key: 'state', width: 100 },
-  { title: '健康', key: 'health', width: 90 },
-  { title: '最近执行时间', dataIndex: 'last_evaluation', key: 'last_evaluation', width: 200 },
+  { title: '名称', dataIndex: 'name', width: 180 },
+  { title: '规则组', dataIndex: 'group', width: 130 },
+  { title: '表达式', dataIndex: 'expression', width: 330, ellipsis: true },
+  { title: '级别', dataIndex: 'severity', width: 110 },
+  { title: '持续（秒）', dataIndex: 'for_seconds', width: 110 },
+  { title: '规则开关', key: 'enabled', width: 100 },
+  { title: '发布状态', key: 'publicationStatus', width: 130 },
+  { title: '操作', key: 'action', fixed: 'right', width: 140 },
 ]
-
-function parseApiData(res) {
-  const payload = res?.data || res
-  if (payload && typeof payload === 'object' && payload.data !== undefined) {
-    return payload.data
-  }
-  return payload || {}
-}
-
-function severityColor(severity) {
-  if (severity === 'critical') return 'red'
-  if (severity === 'warning') return 'orange'
-  if (severity === 'info') return 'blue'
-  return 'default'
-}
-
-function stateColor(state) {
-  if (state === 'firing') return 'red'
-  if (state === 'pending') return 'orange'
-  return 'default'
-}
-
-function formatDuration(seconds) {
-  const value = Number(seconds)
-  if (!Number.isFinite(value) || value < 0) return '-'
-  if (value === 0) return '0s'
-  if (value % 3600 === 0) return `${value / 3600}h`
-  if (value % 60 === 0) return `${value / 60}m`
-  return `${value}s`
-}
-
-function formatKeyValues(obj) {
-  return Object.entries(obj || {}).map(([k, v]) => `${k}=${v}`).join(', ')
-}
-
-// 按用户时区显示 Prometheus 返回的 lastEvaluation（UTC RFC3339），与全站时间显示规范保持一致
-function formatLastEvaluation(value) {
-  if (!value) return '-'
-  return formatTimeWithTimezone(value, store.state.user?.timezone || 'Asia/Shanghai')
-}
-
-const flatRows = computed(() => {
-  const rows = []
-  groups.value.forEach((group) => {
-    const groupName = group.name || ''
-    ;(group.rules || []).forEach((rule) => {
-      const labels = rule.labels || {}
-      rows.push({
-        rowKey: `${groupName}-${rule.type}-${rule.name}-${rows.length}`,
-        group_name: groupName,
-        type: rule.type,
-        name: rule.name,
-        query: rule.query,
-        duration: rule.duration,
-        severity: labels.severity || '',
-        state: rule.state,
-        health: rule.health,
-        last_evaluation: rule.last_evaluation,
-        labels,
-        annotations: rule.annotations || {},
-        last_error: rule.last_error,
-      })
-    })
-  })
-  return rows
+const defaults = { id: '', name: '', group: '', expression: '', for_seconds: 300, severity: 'warning', summary: '', description: '', enabled: true }
+const form = reactive({ ...defaults })
+const editorOpen = ref(false)
+const validatingRule = ref(false)
+const ruleValidation = ref(null)
+let validationSequence = 0
+const readOnly = computed(() => form.id ? !canUpdate.value : !canCreate.value)
+const editorTitle = computed(() => form.id ? (readOnly.value ? '查看规则' : '编辑规则') : '新增规则')
+const rules = ref([])
+const groups = ref([])
+const allGroupsId = 'all'
+const selectedGroupId = ref(allGroupsId)
+const selectedGroup = computed(() => groups.value.find(({ id }) => id === selectedGroupId.value))
+const visibleColumns = computed(() => selectedGroup.value ? columns.filter(({ dataIndex }) => dataIndex !== 'group') : columns)
+const groupOptions = computed(() => groups.value.map(({ name }) => ({ label: name, value: name })))
+const formGroupInterval = computed(() => groups.value.find(({ name }) => name === form.group)?.interval_seconds)
+watch([() => ({ ...form }), editorOpen, formGroupInterval], () => {
+  validationSequence++
+  validatingRule.value = false
+  ruleValidation.value = null
 })
-
-const filteredRows = computed(() => {
-  const kw = keyword.value.trim().toLowerCase()
-  return flatRows.value.filter((row) => {
-    if (typeFilter.value !== 'all' && row.type !== typeFilter.value) return false
-    if (groupFilter.value !== 'all' && row.group_name !== groupFilter.value) return false
-    if (severityFilter.value !== 'all' && row.severity !== severityFilter.value) return false
-    if (stateFilter.value !== 'all' && row.state !== stateFilter.value) return false
-    if (kw === '') return true
-    return (
-      String(row.name || '').toLowerCase().includes(kw) ||
-      String(row.query || '').toLowerCase().includes(kw)
-    )
-  })
+const groupKeyword = ref('')
+const ruleKeyword = ref('')
+const ruleSeverity = ref()
+const ruleEnabled = ref()
+const groupCount = (name) => rules.value.filter((rule) => rule.group === name).length
+const selectedGroupCount = computed(() => selectedGroup.value ? groupCount(selectedGroup.value.name) : 0)
+const visibleGroups = computed(() => groups.value.filter(({ name }) => name.toLowerCase().includes(groupKeyword.value.trim().toLowerCase())))
+const groupMenuItems = computed(() => [
+  { id: allGroupsId, name: '全部组', count: rules.value.length },
+  ...visibleGroups.value.map(({ id, name }) => ({ id, name, count: groupCount(name) })),
+])
+const visibleRules = computed(() => {
+  const search = ruleKeyword.value.trim().toLowerCase()
+  return rules.value.filter((rule) => (!selectedGroup.value || rule.group === selectedGroup.value.name)
+    && (!search || rule.name.toLowerCase().includes(search) || rule.expression.toLowerCase().includes(search))
+    && (!ruleSeverity.value || rule.severity === ruleSeverity.value)
+    && (!ruleEnabled.value || rule.enabled === (ruleEnabled.value === 'enabled')))
 })
+const groupEditorOpen = ref(false)
+const groupForm = reactive({ id: '', name: '', interval_seconds: 60 })
+const groupReadOnly = computed(() => groupForm.id ? !canUpdate.value : !canCreate.value)
+const groupEditorTitle = computed(() => groupForm.id ? (groupReadOnly.value ? '查看规则组' : '编辑规则组') : '新增规则组')
+const loadError = ref('')
+const loading = ref(false)
+const busy = ref('')
+let loadSequence = 0
+const errorText = (error) => error?.response?.data?.msg || error?.message || '操作失败'
+const data = (response) => response.data.data
 
-async function loadRules() {
+async function load(preferredGroupId = selectedGroupId.value) {
+  const sequence = ++loadSequence
   loading.value = true
   loadError.value = ''
   try {
-    const res = await getPrometheusAlertRules()
-    const data = parseApiData(res)
-    groups.value = Array.isArray(data.groups) ? data.groups : []
+    const result = await getManagedAlertRules()
+    if (sequence === loadSequence) {
+      const { results, groups: draftGroups } = data(result)
+      groups.value = [...draftGroups].sort((a, b) => a.name.localeCompare(b.name))
+      rules.value = results
+      selectedGroupId.value = groups.value.some(({ id }) => id === preferredGroupId) ? preferredGroupId : allGroupsId
+    }
   } catch (error) {
-    loadError.value = error?.response?.data?.msg || error?.message || '加载告警规则失败'
-    message.warning(loadError.value)
-    groups.value = []
+    if (sequence === loadSequence) loadError.value = errorText(error)
   } finally {
-    loading.value = false
-    // 刷新后原选中的筛选值可能已在 Prometheus 侧不再存在（规则组被删除/改名、告警不再触发等），回退到对应的“全部”避免过滤条件失效导致列表长期为空
-    if (groupFilter.value !== 'all' && !groups.value.some((group) => group.name === groupFilter.value)) {
-      groupFilter.value = 'all'
-    }
-    if (severityFilter.value !== 'all' && !severityFilterOptions.value.some((option) => option.value === severityFilter.value)) {
-      severityFilter.value = 'all'
-    }
-    if (stateFilter.value !== 'all' && !stateFilterOptions.value.some((option) => option.value === stateFilter.value)) {
-      stateFilter.value = 'all'
-    }
+    if (sequence === loadSequence) loading.value = false
   }
 }
 
-onMounted(() => {
-  loadRules()
-})
+function openRule(rule) {
+  Object.assign(form, defaults, { group: selectedGroup.value?.name || '' })
+  if (rule) {
+    for (const key of Object.keys(defaults)) form[key] = rule[key] ?? defaults[key]
+  }
+  editorOpen.value = true
+}
+
+async function validateRule() {
+  if (readOnly.value || !form.name.trim() || !form.group.trim() || !form.expression.trim() || validatingRule.value) return
+  const sequence = ++validationSequence
+  validatingRule.value = true
+  ruleValidation.value = null
+  try {
+    const result = await validateManagedAlertRule({ ...form })
+    if (sequence !== validationSequence) return
+    if (result.data?.code !== 200) throw new Error('未收到规则校验结果')
+    ruleValidation.value = { type: 'success', text: 'vmalert 规则校验通过（未执行实时查询）' }
+  } catch (error) {
+    if (sequence === validationSequence) ruleValidation.value = { type: 'error', text: errorText(error) }
+  } finally {
+    if (sequence === validationSequence) validatingRule.value = false
+  }
+}
+
+async function perform(action, request, onSuccess) {
+  if (busy.value) return
+  busy.value = action
+  try {
+    onSuccess(data(await request()))
+  } catch (error) {
+    message.error(errorText(error))
+  } finally {
+    busy.value = ''
+  }
+}
+
+function save() {
+  if (readOnly.value) return
+  return perform('save', () => saveManagedAlertRule({ ...form }), (rule) => {
+    editorOpen.value = false
+    load(selectedGroup.value ? groups.value.find(({ name }) => name === rule.group)?.id : allGroupsId)
+  })
+}
+
+function openGroup(group) {
+  Object.assign(groupForm, group || { id: '', name: '', interval_seconds: 60 })
+  groupEditorOpen.value = true
+}
+
+function saveGroup() {
+  if (groupReadOnly.value) return
+  return perform('group', () => saveManagedAlertGroup({ ...groupForm }), ({ id }) => {
+    groupEditorOpen.value = false
+    groupKeyword.value = ''
+    load(id)
+  })
+}
+
+function removeGroup(group) {
+  if (!canDelete.value || groupCount(group.name)) return
+  openDeleteConfirm({
+    title: '删除规则组',
+    items: [group.name],
+    summary: '只能删除没有草稿规则的组；已发布配置不受影响。',
+    onConfirm: async () => {
+      const result = await deleteManagedAlertGroups([group.id])
+      await load()
+      return result
+    },
+  })
+}
+
+function removeRule(rule) {
+  if (!canDelete.value) return
+  openDeleteConfirm({
+    title: '删除规则草稿',
+    items: [rule.name],
+    summary: '已运行的规则要在重新发布后才会移除。',
+    onConfirm: async () => {
+      const result = await deleteManagedAlertRules([rule.id])
+      await load()
+      return result
+    },
+  })
+}
+
+function confirmPublish() {
+  if (!canOperate.value || busy.value) return
+  Modal.confirm({
+    centered: true,
+    title: '发布当前草稿供 vmalert 加载？',
+    okText: '确认发布',
+    cancelText: '取消',
+    onOk: () => canOperate.value && perform('publish', publishManagedAlertRules, () => {
+      message.success('规则已发布，等待评估器加载')
+      load()
+    }),
+  })
+}
+
+onMounted(() => load())
 </script>
 
 <style scoped>
 .alert-rules-page {
-  padding: 12px;
+  padding: 16px;
+}
+.page-title {
+  margin: 0 0 16px;
+  font-size: 20px;
+}
+.alert-rules-page > .ant-alert {
+  margin-bottom: 12px;
+}
+.rule-layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+.group-pane {
+  flex: 0 0 240px;
+  width: 240px;
+  background: #fff;
+  border: 1px solid #f0f0f0;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.pane-title {
+  padding: 10px 16px;
+  font-weight: 600;
+  border-bottom: 1px solid #f0f0f0;
+}
+.group-search {
+  padding: 8px 8px 0;
+}
+.group-menu {
+  border-inline-end: none;
+  max-height: calc(100vh - 340px);
+  overflow: auto;
+}
+.group-empty {
+  padding: 12px 16px;
+  color: #8c8c8c;
+  font-size: 12px;
+  line-height: 18px;
+}
+.group-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.group-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.group-actions {
+  padding: 8px;
+}
+.rule-pane {
+  flex: 1;
+  min-width: 0;
+}
+.toolbar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.toolbar .ant-btn {
+  display: inline-flex;
+  align-items: center;
+}
+.rule-filters {
+  align-items: center;
+}
+.rule-search {
+  width: 230px;
+  max-width: 100%;
 }
 
-.rule-detail p {
-  margin: 4px 0;
-  word-break: break-all;
+@media (max-width: 720px) {
+  .rule-layout {
+    flex-direction: column;
+  }
+  .group-pane,
+  .rule-pane {
+    flex: auto;
+    width: 100%;
+  }
 }
 </style>

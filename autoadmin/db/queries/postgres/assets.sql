@@ -448,6 +448,22 @@ SET update_time = sqlc.arg(update_time), runtime_status = sqlc.arg(runtime_statu
     runtime_status_output = sqlc.arg(runtime_status_output), last_status_check_time = sqlc.arg(last_status_check_time)
 WHERE id = sqlc.arg(id);
 
+-- name: ListScheduledDeploymentChecks :many
+SELECT d.id, d.host_id
+FROM assets_application_deployment d
+WHERE d.enabled = TRUE AND EXISTS (
+    SELECT 1 FROM assets_application_service_deployment l
+    JOIN assets_application_service s ON s.id = l.service_id
+    WHERE l.deployment_id = d.id AND l.enabled = TRUE AND s.enabled = TRUE
+)
+ORDER BY CASE WHEN d.last_status_check_time IS NULL THEN 0 ELSE 1 END, d.last_status_check_time, d.id;
+
+-- name: ListDeploymentRuntimeSnapshots :many
+SELECT id, runtime_status, runtime_status_output, last_status_check_time
+FROM assets_application_deployment
+WHERE id = ANY(sqlc.arg(deployment_ids)::bigint[])
+ORDER BY id;
+
 -- 单槽位 Agent 安装包：列表接口返回"当前激活包"，下载返回它的文件路径。
 -- name: GetActiveAgentPackage :one
 SELECT id,file,sha256,size_bytes,is_active,create_time FROM agent_package

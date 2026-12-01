@@ -34,10 +34,11 @@ make derive                   # db/queries/mysql -> db/queries/postgres (never e
 make generate SQLC=~/go/bin/sqlc   # both sqlc artifacts; requires sqlc v1.30.0
 make facade                   # rebuild the dialect facade (must run after make generate)
 
-# ---- run (one binary, four roles) ----
+# ---- run (one binary, five roles) ----
 ./bin/autoadmin api           # HTTP :9000 + agent gRPC :9001 + 日志采集批量作业队列
 ./bin/autoadmin scheduler     # 数据库持久化调度 + 有界执行池直接清理，无需 RabbitMQ
 ./bin/autoadmin worker        # 自动化失联作业对账维护，无需 RabbitMQ
+./bin/autoadmin vmalert       # 独立规则评估器托管，无需数据库或 RabbitMQ
 ./bin/autoadmin migrate       # applies db/migrations/<dialect> up migrations
 ./bin/autoadmin migrate force 34   # 迁移失败后清脏标记（只改版本表，不动 schema）
 ./bin/autoadmin --version     # or -v
@@ -64,6 +65,35 @@ Note: `db/migrations/postgres/` holds the PostgreSQL translation of every MySQL 
 
 **Both tags must be built and tested in CI**: the PostgreSQL adapters are hand-written, so a new divergence between the two artifacts only surfaces when the `postgres` tag is compiled (see SQL_DESIGN §4.8).
 
+## vmalert
+
+1. 应用当前数据库迁移（含 `000075`）。API 与评估器从同一个 `autoadmin` 工作目录启动时，默认使用与 `media` 同级的
+   `./vmalert`。首次上传或启动托管进程时自动创建目录，前提是服务账号能写入父目录。两个进程应使用同一非 root 服务账号。
+   若工作目录不同、不可写或需要固定挂载，给两个进程配置同一个 `VMALERT_STORE_DIR` 绝对路径。不要将目录放在公开静态路径下。
+   页面显示 API 实际使用的路径；已有显式配置不会被默认值覆盖。
+2. 给 API 和评估器配置相同的 `VMALERT_NOTIFIER_TOKEN_FILE`。token 文件至少 32 字节，
+   不提交到仓库。机器路由跨主机时使用可信的 HTTPS；vmalert 读端口仅在私网开放。
+3. API 配置 `VMALERT_READ_URL`；评估器配置 `VMALERT_LISTEN_ADDR`、完整的 `VMALERT_RULE_URL` 和 `VMALERT_NOTIFIER_URL`。
+   Prometheus 地址统一在「参数设置」维护（`monitor.prometheus.base_url`）。托管进程启动时通过鉴权规则源读取地址；
+   修改地址后重启托管进程生效，无需重新发布。更新部署时先更新并重启 API，再更新并重启托管进程；旧的 `VMALERT_DATASOURCE_URL` 不再使用。
+   通知地址以 `/monitor/vmalert` 结尾，vmalert 自动追加 `/api/v2/alerts`。参见
+   [环境变量示例](config.example.env)。
+4. 启动 API 和单实例 `./bin/autoadmin vmalert`。从「智能监控 → vmalert 评估器」上传官方 `vmutils` 归档并显式启用，
+   等评估器运行后到「告警规则」发布已保存的规则；评估器规则接口不可用时，API 会拒绝发布且不创建新版本。
+   压缩包上限为 192 MiB，解包上限为 512 MiB，单个 `vmalert-prod` 上限为 64 MiB。
+   SHA-256 用于标识二进制和检查存储完整性，不验证来源。只上传从可信官方渠道取得的安装包，只向可信运维人员授予上传及启用权限。
+   如果 API 前有反向代理，上传路由需允许 193 MiB 的 multipart 请求（含表单开销）。
+   若提示存储配置或写入失败，检查 API 进程实际加载的 `VMALERT_STORE_DIR`、目录权限及可用空间；
+   API 日志保留底层错误。
+   编辑规则时的 `-dryRun` 校验通过存储目录下的私有 `validate.sock` 发送给托管角色；
+   API 与托管角色需在同一主机、可访问同一个 socket（默认仅托管服务用户可访问）。此校验不执行实时指标查询。
+   重载不是同步操作：托管角色轮询规则源并原子替换本地 YAML，
+   vmalert 周期检查文件；刷新页面核对「运行中」和规则「已加载」，再验证当前告警和历史记录。
+
+关闭托管角色会终止 vmalert；重启时使用持久化选择的二进制。选配兼容的 `VMALERT_REMOTE_WRITE_URL`
+和 `VMALERT_REMOTE_READ_URL` 可以存取评估状态；默认不保证重启恢复 `for` 状态，也不补算停机期间的评估。
+停止评估不等于告警恢复。Prometheus 仍提供指标，不需要 Alertmanager 进程。
+
 ## Version
 
 `internal/buildinfo` 定义 `Version`（源码默认 `dev`），构建时由 Makefile 经 `-ldflags -X` 注入。`VERSION` 缺省用 `git describe --tags --always --dirty`（git 不可用则 `dev`），也可显式指定：
@@ -72,7 +102,7 @@ Note: `db/migrations/postgres/` holds the PostgreSQL translation of every MySQL 
 make build VERSION=v1.2.3
 ```
 
-版本出现在 `--version` 输出及各角色（api/scheduler/worker/migrate）启动日志中。裸 `make build` 时的取值规则与 dj-agent 一致：标签干净 → `v1.0.0`；有未提交改动追加 `-dirty`；无标签 → 短 commit。
+版本出现在 `--version` 输出及各角色启动日志中。裸 `make build` 时的取值规则与 dj-agent 一致：标签干净 → `v1.0.0`；有未提交改动追加 `-dirty`；无标签 → 短 commit。
 
 Only the API bootstrap and infrastructure adapters are wired in the initial skeleton. Scheduler definitions, worker dispatch and migrations are intentionally enabled domain by domain after the schema baseline is generated.
 

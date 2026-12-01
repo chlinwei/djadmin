@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import requestUtil from '@/util/request'
-import { getApplicationServiceLogStatusSummary, refreshApplicationDeploymentRuntimeStatus, saveApplicationService, saveApplicationDeploymentTemplate } from './index'
+import { getApplicationServiceLogStatusSummary, getDeploymentRuntimeSnapshots, refreshApplicationDeploymentRuntimeStatus, saveApplicationService, saveApplicationDeploymentTemplate } from './index'
 
 vi.mock('@/util/request', () => ({
     default: { get: vi.fn(), post: vi.fn(), patch: vi.fn() },
@@ -25,6 +25,15 @@ describe('当前范围实例状态检查', () => {
             'assets/application-deployments/refresh-runtime-status/',
             { ids: '60' }, 150000, {},
         )
+    })
+
+    it('轮询快照调用只读 GET，不使用即时检查接口', async () => {
+        await getDeploymentRuntimeSnapshots([60, 61])
+        expect(requestUtil.get.mock.calls).toEqual([[
+            'assets/application-deployments/runtime-status/',
+            { ids: '60,61' }, null, { suppressBusinessErrorMessage: true },
+        ]])
+        expect(requestUtil.post).not.toHaveBeenCalled()
     })
 })
 

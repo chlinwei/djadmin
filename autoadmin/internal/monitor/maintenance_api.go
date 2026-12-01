@@ -455,9 +455,9 @@ func (h *Handler) PreviewMaintenanceWindow(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	_, payload, err := h.prometheusGet(ctx, "/api/v1/alerts", nil)
+	payload, err := h.vmalertGet(ctx, "/api/v1/alerts")
 	if err != nil {
-		prometheusReadError(c, payload, err)
+		vmalertReadError(c, err)
 		return
 	}
 	var upstream struct {
@@ -468,13 +468,13 @@ func (h *Handler) PreviewMaintenanceWindow(c *gin.Context) {
 		} `json:"alerts"`
 	}
 	if err = json.Unmarshal(payload.Data, &upstream); err != nil || upstream.Alerts == nil {
-		response.BusinessError(c, 502, "Prometheus 当前告警响应无效", nil)
+		response.BusinessError(c, 502, "vmalert 当前告警响应无效", nil)
 		return
 	}
 	results := []gin.H{}
 	for _, a := range *upstream.Alerts {
 		if a.Labels == nil {
-			response.BusinessError(c, 502, "Prometheus 告警缺少 labels", nil)
+			response.BusinessError(c, 502, "vmalert 告警缺少 labels", nil)
 			return
 		}
 		t := alertNotificationTarget{labels: a.Labels, alertname: mapString(a.Labels, "alertname"), instance: mapString(a.Labels, "instance"), severity: mapString(a.Labels, "severity")}

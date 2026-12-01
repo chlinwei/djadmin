@@ -1,11 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import Antd from 'ant-design-vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { checkPermission } from '@/directives/permission/permission'
 import request from '@/util/request'
 import Monitor from './index.vue'
 
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 vi.mock('@/util/keepAliveRefresh', () => ({ useKeepAliveRefreshLifecycle: vi.fn() }))
 vi.mock('@/util/request', () => ({
   default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), del: vi.fn(), fileUpload: vi.fn() },
@@ -19,6 +19,7 @@ const originalGetComputedStyle = window.getComputedStyle.bind(window)
 window.getComputedStyle = (element) => originalGetComputedStyle(element)
 
 let wrapper
+let router
 let installStatus
 let serviceStatus
 let promTargets
@@ -38,6 +39,10 @@ beforeEach(() => {
   request.get.mockImplementation((url, params) => {
     if (url === 'monitor/targets/exporter-options/') return Promise.resolve(response([{ name: 'node_exporter', default_port: 9100 }]))
     if (url === 'monitor/targets/prometheus/targets/') return Promise.resolve(response({ results: promTargets }))
+    if (url === 'monitor/vmalert/status/') return Promise.resolve(response({
+      process: { requested: 'evaluator-version', running: 'evaluator-version', healthy: true, store_dir: '/var/lib/evaluator' },
+      published_version: 'release-1', loaded: true,
+    }))
     if (url === 'monitor/targets/host-overview/') {
       return Promise.resolve(response({ count: 1 + additionalHosts.length, results: [{
         host_id: 7, host_name: 'host-129', host_ip: '10.25.66.129', host_agent_online: true,
@@ -58,15 +63,44 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-async function mountPage(tab = 'managed-targets') {
+const dashboardPath = '/monitor/alerting/dashboard'
+
+async function mountPage(tab = 'managed-targets', query = {}) {
+  router = createRouter({ history: createMemoryHistory(), routes: [{ path: dashboardPath, component: Monitor }] })
+  await router.push({ path: dashboardPath, query: { ...query, ...(tab ? { tab } : {}) } })
   wrapper = mount(Monitor, {
     attachTo: document.body,
-    global: { plugins: [Antd], stubs: { FontAwesomeIcon: true, RouterLink: true } },
+    global: { plugins: [Antd, router], stubs: { FontAwesomeIcon: true, RouterLink: true } },
   })
-  wrapper.vm.activeTabKey = tab
   await flushPromises()
   return wrapper
 }
+
+describe('智能监控标签页链接', () => {
+  it('直接打开 vmalert 链接显示加载状态，切换标签保留其他参数并可后退', async () => {
+    await mountPage('vmalert', { from: 'rules' })
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('vmalert 评估器')
+    expect(wrapper.get('[role="tabpanel"]:not([aria-hidden="true"])').text()).toContain('已加载')
+    expect(wrapper.text()).toContain('release-1')
+    expect(wrapper.findAll('button').some((button) => button.text().includes('上传 vmalert'))).toBe(false)
+
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '软件仓库').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ tab: 'packages', from: 'rules' })
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('软件仓库')
+
+    router.back()
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('vmalert')
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('vmalert 评估器')
+  })
+
+  it.each(['', 'unknown'])('未指定有效标签（%s）时打开 Prometheus 采集目标', async (tab) => {
+    await mountPage(tab)
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('Prometheus 采集目标')
+    expect(request.get.mock.calls.some(([url]) => url === 'monitor/vmalert/status/')).toBe(false)
+  })
+})
 
 function deferred() {
   let resolve

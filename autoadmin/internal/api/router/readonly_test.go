@@ -79,7 +79,7 @@ func TestReadonlyCannotMutateAnyBusinessRoute(t *testing.T) {
 		"POST /sys/automation/playbooks/validate/":                    "content validation, not remote execution",
 		"POST /monitor/elasticsearch-clusters/:id/pipeline-simulate/": "pipeline simulation without publishing",
 		"POST /monitor/media/template-preview/":                       "pure template rendering without saving or sending",
-		"POST /monitor/alert-webhook/api/v2/alerts":                   "separate machine authentication",
+		"POST /monitor/vmalert/api/v2/alerts":                         "separate machine authentication",
 	}
 	parameters := regexp.MustCompile(`[:*][^/]+`)
 	checked := 0
@@ -130,6 +130,7 @@ func TestActionPermissionsReachHandlersWithoutAdmin(t *testing.T) {
 		{http.MethodGet, "/assets/hosts/refresh-info/", []string{"assets:hosts:view"}},
 		{http.MethodGet, "/assets/application-services/invalid/refresh-runtime-status/", []string{"assets:applications:update"}},
 		{http.MethodGet, "/assets/application-deployments/refresh-runtime-status/", []string{"assets:applications:update"}},
+		{http.MethodGet, "/assets/application-deployments/runtime-status/", []string{"assets:applications:view"}},
 		{http.MethodGet, "/assets/hosts/invalid/webssh/", []string{"assets:hosts:execute"}},
 		{http.MethodGet, "/ws/assets/hosts/invalid/webssh/", []string{"assets:hosts:execute"}},
 		{http.MethodPatch, "/sys/scheduler/tasks/invalid/", []string{"system:scheduler:update"}},
@@ -150,6 +151,17 @@ func TestActionPermissionsReachHandlersWithoutAdmin(t *testing.T) {
 		{http.MethodPost, "/monitor/targets/batch-create/", []string{"monitor:view", "monitor:create", "monitor:execute"}},
 		{http.MethodPost, "/monitor/targets/batch-delete/", []string{"monitor:view", "monitor:delete", "monitor:execute"}},
 		{http.MethodPost, "/monitor/targets/batch-uninstall/", []string{"monitor:view", "monitor:update", "monitor:execute"}},
+		{http.MethodPost, "/monitor/alert-rules/", []string{"monitor:view", "monitor:create"}},
+		{http.MethodPost, "/monitor/alert-rule-groups/", []string{"monitor:view", "monitor:create"}},
+		{http.MethodPatch, "/monitor/alert-rule-groups/test/", []string{"monitor:view", "monitor:update"}},
+		{http.MethodPost, "/monitor/alert-rule-groups/batch-delete/", []string{"monitor:view", "monitor:delete"}},
+		{http.MethodPatch, "/monitor/alert-rules/invalid/", []string{"monitor:view", "monitor:update"}},
+		{http.MethodPatch, "/monitor/alert-rules/test/enabled/", []string{"monitor:view", "monitor:update"}},
+		{http.MethodPost, "/monitor/alert-rules/validate/", []string{"monitor:view", "monitor:create"}},
+		{http.MethodPost, "/monitor/alert-rules/test/validate/", []string{"monitor:view", "monitor:update"}},
+		{http.MethodPost, "/monitor/alert-rules/batch-delete/", []string{"monitor:view", "monitor:delete"}},
+		{http.MethodPost, "/monitor/alert-rules/publish/", []string{"monitor:view", "monitor:update", "monitor:execute"}},
+		{http.MethodPost, "/monitor/vmalert/activate/", []string{"monitor:view", "monitor:update", "monitor:execute"}},
 		{http.MethodPost, "/monitor/log-targets/batch-create/", []string{"monitor:view", "monitor:log_collect:view", "monitor:log_collect:create", "monitor:log_collect:execute"}},
 		{http.MethodPost, "/monitor/log-targets/batch-delete/", []string{"monitor:view", "monitor:log_collect:view", "monitor:log_collect:delete", "monitor:log_collect:execute"}},
 		{http.MethodPost, "/monitor/log-targets/batch-jobs/", []string{"monitor:view", "monitor:log_collect:view", "monitor:log_collect:execute"}},
@@ -188,6 +200,10 @@ func TestActionPermissionsReachHandlersWithoutAdmin(t *testing.T) {
 				rawToken, err := tokens.Issue(7, "operator", permissions)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if index == -1 && test.path == "/monitor/alert-rules/publish/" {
+					mock.ExpectQuery("GetManagedAlertDraft").WillReturnRows(sqlmock.NewRows([]string{"rules"}).
+						AddRow([]byte(`{"groups":[{"id":"g","name":"infra","interval_seconds":30}],"rules":[{"group":"infra","enabled":true}]}`)))
 				}
 				if test.method != http.MethodGet {
 					mock.ExpectExec("INSERT INTO audit_operation_log").WillReturnResult(sqlmock.NewResult(1, 1))

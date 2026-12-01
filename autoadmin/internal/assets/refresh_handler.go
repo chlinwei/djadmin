@@ -19,6 +19,28 @@ type deploymentRuntimeOutcome struct {
 	Error               string  `json:"error,omitempty"`
 }
 
+func (handler *Handler) ListDeploymentRuntimeSnapshots(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	ids, err := requiredIDListQuery(c, "ids")
+	if err != nil || len(ids) > 200 {
+		response.Error(c, ErrInvalid)
+		return
+	}
+	rows, err := handler.service.repository.queries.ListDeploymentRuntimeSnapshots(c.Request.Context(), ids)
+	if err != nil {
+		respond(c, nil, err)
+		return
+	}
+	results := make([]deploymentRuntimeOutcome, 0, len(rows))
+	for _, row := range rows {
+		results = append(results, deploymentRuntimeOutcome{
+			ID: row.ID, RuntimeStatus: row.RuntimeStatus, RuntimeStatusOutput: row.RuntimeStatusOutput,
+			LastStatusCheckTime: nullableTime(row.LastStatusCheckTime),
+		})
+	}
+	response.Success(c, gin.H{"results": results})
+}
+
 // Each visible scope sends explicit deployment IDs, so shared instances are checked once
 // without expanding a single-instance observation to its sibling deployments.
 func (handler *Handler) RefreshApplicationDeploymentRuntimeStatus(c *gin.Context) {

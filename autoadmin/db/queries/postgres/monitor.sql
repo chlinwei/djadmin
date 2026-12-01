@@ -866,7 +866,7 @@ DELETE FROM monitor_notification_policy WHERE id=sqlc.arg(id);
 -- （原实现在 UPDATE 里用 IF(rule_group='',?,rule_group) 与
 -- IF(IFNULL(JSON_LENGTH(rule_snapshot),0)=0,?,rule_snapshot) 表达"已有值优先"，是 MySQL 方言函数）。
 -- name: GetOpenFiringAlertForUpdate :one
-SELECT id, rule_group, rule_snapshot FROM monitor_alert_history
+SELECT id, rule_group, rule_snapshot, started_at FROM monitor_alert_history
 WHERE fingerprint = sqlc.arg(fingerprint) AND state = 'firing'
 ORDER BY id DESC LIMIT 1 FOR UPDATE;
 

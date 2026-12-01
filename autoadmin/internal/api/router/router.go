@@ -411,6 +411,7 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	deployments.GET("/", middleware.RequirePermission("assets:applications:view"), assetsHandler.ListApplicationDeployments)
 	// Status observation executes on hosts and persists results; viewing assets alone is insufficient.
 	deployments.GET("/refresh-runtime-status/", middleware.RequirePermission("assets:applications:update"), assetsHandler.RefreshApplicationDeploymentRuntimeStatus)
+	deployments.GET("/runtime-status/", middleware.RequirePermission("assets:applications:view"), assetsHandler.ListDeploymentRuntimeSnapshots)
 	deployments.GET("/:id/", middleware.RequirePermission("assets:applications:view"), assetsHandler.GetApplicationDeployment)
 	deployments.POST("/:id/control/", middleware.RequirePermission("assets:applications:update"), assetsHandler.ControlApplicationDeployment)
 	deployments.POST("/", middleware.RequirePermission("assets:applications:create"), assetsHandler.CreateApplicationDeployment)
@@ -631,8 +632,21 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	monitorRoutes.GET("/targets/summary/", monitorHandler.Summary)
 	monitorRoutes.GET("/targets/prometheus/overview/", monitorHandler.PrometheusOverview)
 	monitorRoutes.GET("/targets/prometheus/targets/", monitorHandler.PrometheusTargets)
-	monitorRoutes.GET("/targets/prometheus/alerts/", monitorHandler.PrometheusAlerts)
-	monitorRoutes.GET("/targets/prometheus/rules/", monitorHandler.PrometheusRules)
+	monitorRoutes.GET("/current-alerts/", monitorHandler.VmalertAlerts)
+	monitorRoutes.GET("/alert-rules/", monitorHandler.ManagedAlertRules)
+	monitorRoutes.POST("/alert-rule-groups/", middleware.RequirePermission("monitor:create"), monitorHandler.SaveManagedAlertGroup)
+	monitorRoutes.PATCH("/alert-rule-groups/:id/", middleware.RequirePermission("monitor:update"), monitorHandler.SaveManagedAlertGroup)
+	monitorRoutes.POST("/alert-rule-groups/batch-delete/", middleware.RequirePermission("monitor:delete"), monitorHandler.DeleteManagedAlertGroups)
+	monitorRoutes.POST("/alert-rules/", middleware.RequirePermission("monitor:create"), monitorHandler.SaveManagedAlertRule)
+	monitorRoutes.PATCH("/alert-rules/:id/", middleware.RequirePermission("monitor:update"), monitorHandler.SaveManagedAlertRule)
+	monitorRoutes.PATCH("/alert-rules/:id/enabled/", middleware.RequirePermission("monitor:update"), monitorHandler.SetManagedAlertRuleEnabled)
+	monitorRoutes.POST("/alert-rules/validate/", middleware.RequirePermission("monitor:create"), monitorHandler.ValidateManagedAlertRule)
+	monitorRoutes.POST("/alert-rules/:id/validate/", middleware.RequirePermission("monitor:update"), monitorHandler.ValidateManagedAlertRule)
+	monitorRoutes.POST("/alert-rules/batch-delete/", middleware.RequirePermission("monitor:delete"), monitorHandler.DeleteManagedAlertRules)
+	monitorRoutes.POST("/alert-rules/publish/", middleware.RequirePermission("monitor:update"), middleware.RequirePermission("monitor:execute"), monitorHandler.PublishManagedAlertRules)
+	monitorRoutes.GET("/vmalert/status/", monitorHandler.ManagedAlertRuntime)
+	monitorRoutes.POST("/vmalert/upload/", middleware.RequirePermission("monitor:update"), middleware.RequirePermission("monitor:execute"), monitorHandler.UploadVmalert)
+	monitorRoutes.POST("/vmalert/activate/", middleware.RequirePermission("monitor:update"), middleware.RequirePermission("monitor:execute"), monitorHandler.ActivateVmalert)
 	monitorRoutes.GET("/targets/prometheus/tsdb-status/", monitorHandler.PrometheusTSDBStatus)
 	monitorRoutes.GET("/targets/prometheus/config/", monitorHandler.PrometheusConfig)
 	monitorRoutes.GET("/targets/prometheus/flags/", monitorHandler.PrometheusFlags)
@@ -641,13 +655,14 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	monitorRoutes.GET("/targets/prometheus/proxy/*apiPath", monitorHandler.PrometheusProxy)
 	engine.GET("/monitor/prometheus/http-sd/", monitorHandler.MachineAuthenticate(), monitorHandler.PrometheusHTTPServiceDiscovery)
 	engine.GET("/monitor/targets/prometheus/http-sd/", monitorHandler.MachineAuthenticate(), monitorHandler.PrometheusHTTPServiceDiscovery)
-	engine.POST("/monitor/alert-webhook/api/v2/alerts", monitorHandler.MachineAuthenticate(), monitorHandler.AlertWebhook)
+	engine.GET("/monitor/vmalert/rules.yaml", monitorHandler.AuthenticateVmalert, monitorHandler.ManagedAlertRuleFeed)
+	engine.POST("/monitor/vmalert/api/v2/alerts", monitorHandler.AuthenticateVmalert, monitorHandler.VmalertWebhook)
 
 	// Preserve Django's public route boundaries while handlers are migrated domain by domain.
 	for _, prefix := range []string{"/sys", "/sys/scheduler", "/sys/automation", "/sys/inspection", "/sys/audit", "/assets", "/monitor", "/api/agent"} {
 		engine.Group(prefix)
 	}
-	return engine, batchRunner, &AgentJobs{baseline: baselineHandler, inspection: inspectionHandler, scope: agentScope, monitor: monitorHandler}, nil
+	return engine, batchRunner, &AgentJobs{baseline: baselineHandler, inspection: inspectionHandler, scope: agentScope, monitor: monitorHandler, assets: assetsService, gateway: gateway}, nil
 }
 
 func readiness(database *sql.DB) gin.HandlerFunc {

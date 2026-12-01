@@ -24,6 +24,7 @@ import (
 	"autoadmin/internal/platform/database"
 	"autoadmin/internal/platform/migration"
 	"autoadmin/internal/scheduler"
+	"autoadmin/internal/vmalert"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
@@ -34,6 +35,7 @@ var supportedCommands = map[string]struct{}{
 	"migrate":   {},
 	"scheduler": {},
 	"worker":    {},
+	"vmalert":   {},
 }
 
 // Run dispatches independently deployable process roles from one binary.
@@ -53,7 +55,7 @@ func Run(args []string) error {
 		}
 		forced, forceVersion = true, parsed
 	default:
-		return fmt.Errorf("usage: autoadmin <api|scheduler|worker|migrate> 或 autoadmin migrate force <version> 或 autoadmin migrate avatars")
+		return fmt.Errorf("usage: autoadmin <api|scheduler|worker|vmalert|migrate> 或 autoadmin migrate force <version> 或 autoadmin migrate avatars")
 	}
 	if _, ok := supportedCommands[args[0]]; !ok {
 		return fmt.Errorf("unknown command %q", args[0])
@@ -73,6 +75,10 @@ func Run(args []string) error {
 	}
 
 	switch args[0] {
+	case "vmalert":
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return vmalert.Run(ctx)
 	case "api":
 		return runAPI(configuration)
 	case "migrate":

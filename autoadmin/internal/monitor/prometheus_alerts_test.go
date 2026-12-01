@@ -24,7 +24,7 @@ func TestPrometheusAlertsIncludeRuleDetails(t *testing.T) {
 		writer.Header().Set("Content-Type", "application/json")
 		switch request.URL.Path {
 		case "/api/v1/alerts":
-			_, _ = writer.Write([]byte(`{"status":"success","data":{"alerts":[{"labels":{"alertname":"HighDiskUsage","severity":"warning","instance":"h:9100"},"annotations":{"summary":"磁盘空间不足"},"state":"firing","activeAt":"2026-09-17T00:00:00Z","value":"1"}]}}`))
+			_, _ = writer.Write([]byte(`{"status":"success","data":{"alerts":[{"labels":{"alertname":"HighDiskUsage","severity":"warning","instance":"h:9100"},"annotations":{"summary":"磁盘空间不足","description":"h:9100 磁盘空间不足"},"state":"firing","activeAt":"2026-09-17T00:00:00Z","value":"1"}]}}`))
 		case "/api/v1/rules":
 			_, _ = writer.Write([]byte(`{"status":"success","data":{"groups":[{"name":"disk","file":"rules.yml","rules":[{"name":"HighDiskUsage","query":"node_filesystem_avail_bytes < 10","duration":600,"labels":{"severity":"warning"},"annotations":{"summary":"磁盘空间不足"},"alerts":[]}]}]}}`))
 		default:
@@ -67,10 +67,11 @@ func TestPrometheusAlertsIncludeRuleDetails(t *testing.T) {
 	}
 	var payload struct {
 		Results []struct {
-			RuleGroup          string `json:"rule_group"`
-			HistoryID          int64  `json:"history_id"`
-			NotificationCount  int64  `json:"notification_count"`
-			NotificationStatus string `json:"notification_status"`
+			Annotations        map[string]string `json:"annotations"`
+			RuleGroup          string            `json:"rule_group"`
+			HistoryID          int64             `json:"history_id"`
+			NotificationCount  int64             `json:"notification_count"`
+			NotificationStatus string            `json:"notification_status"`
 			RuleDetails        *struct {
 				Query string `json:"query"`
 			} `json:"rule_details"`
@@ -84,6 +85,9 @@ func TestPrometheusAlertsIncludeRuleDetails(t *testing.T) {
 	}
 	if payload.Results[0].RuleGroup != "disk" {
 		t.Fatalf("rule_group = %q, want disk", payload.Results[0].RuleGroup)
+	}
+	if got := payload.Results[0].Annotations["description"]; got != "h:9100 磁盘空间不足" {
+		t.Fatalf("description = %q, want the rendered annotation", got)
 	}
 	if payload.Results[0].RuleDetails == nil || payload.Results[0].RuleDetails.Query == "" {
 		t.Fatalf("rule_details.query 为空：%+v（当前告警必须补齐 PromQL）", payload.Results[0].RuleDetails)

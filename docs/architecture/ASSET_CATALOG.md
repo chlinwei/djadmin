@@ -898,7 +898,7 @@ assets 域的内联 SQL 正在按 [SQL_DESIGN.md](SQL_DESIGN.md) 的约定收敛
   为 Agent 超时响应预留 5 秒传输时间。超时明确返回检查失败，并使用未过期的请求上下文保存失败诊断，
   不把“会话仍在线”当作可以无限等待的理由；start/stop 不增加状态检查的等待期限。
 - **逻辑服务批量**：`GET /assets/application-services/{id}/refresh-runtime-status/`，对服务名下**所有启用**部署实例并发（最多 8）执行一次 `status` 检查，逐实例写回状态，返回 `{summary:{running,stopped,error,unknown}, total}`。
-- **当前界面范围检查**：服务树统一使用 `GET /assets/application-deployments/refresh-runtime-status/?ids=...`，
+- **显式批量检查**：`GET /assets/application-deployments/refresh-runtime-status/?ids=...`，
   要求 `assets:applications:update`，响应禁止缓存。ID 只从 URL 读取，缺失或非法时拒绝，不扩大为全部实例；
   去重后最多 8 并发检查启用实例，停用实例只返回既有状态。返回
   `{results:[{id,runtime_status,runtime_status_output,last_status_check_time,error?}],summary,total}`，
@@ -909,22 +909,15 @@ assets 域的内联 SQL 正在按 [SQL_DESIGN.md](SQL_DESIGN.md) 的约定收敛
   `executeDeploymentControl` 写入 `error` 与原始原因；正常结果写库失败直接返回错误，
   失败状态也无法落库时记录带部署 ID 的服务端错误日志。服务树在所有状态下均可通过
   tooltip 查看保存的诊断，`ApplicationWorkspace` 保留错误状态诊断提示。
-- **服务树页面加载**：切换节点或手动刷新时，先读取数据库中的服务详情、日志配置与部署实例快照；
-  页面加载结束后独立发起运行状态检查，不等待 Agent 才显示页面。顶部刷新按钮只等待页面数据，
-  慢状态检查以「状态检查中」标签提示，不遮罩页面，也不阻止切换节点。
-- **状态轮询与局部更新**：根、项目、业务系统、环境、服务和部署节点均在进入后检查当前范围，
-  并每 15 秒尝试刷新。根节点遵循项目/环境筛选；部署节点只检查自身。
-  前端按实例 ID 复用跨节点在途检查，共享实例只发起一次检查；按后端并发数每批最多 8 个实例，
-  串行派发，单批 HTTP 超时 150 秒，长于 Agent 执行与后端回包期限；不把多轮排队塞进同一个请求，
-  也不丢弃超出首批的实例。每批完成立即合并响应中的
-  `runtime_status`、`runtime_status_output`、`last_status_check_time` 并更新派生统计；
-  不清空表格、不重新请求详情或日志配置、不覆盖实例其他字段。手动刷新完成检查后按
-  当前范围结果提示汇总，逐实例失败合并为检查失败并显示原因；后续批次失败保留已完成批次的新状态，
-  未完成实例保留已有快照并明确显示「状态刷新失败」。
-- **切换与缓存生命周期**：状态结果使用页面加载代次校验；
-  旧节点响应不能覆盖新节点，切换节点或页面失活后停止派发旧范围未发出的批次，
-  新范围不等待旧范围尚未派发的批次。keep-alive 页面失活时停止轮询、
-  失效未完成的页面更新，恢复时重新加载快照并恢复检查。已经下发的检查可继续落库，但不更新隐藏页面。
-  状态接口自身仍在 HTTP 请求内等待 Agent，并非新增后台任务；等待已从页面主加载链路移除。
+- **定时执行**：`autoadmin api` 启动后每分钟选择启用且至少存在一个有效服务成员关系的实例，
+  不随页面范围变化。按主机分组，同一主机串行，最多 8 台主机并发；轮次不重叠，
+  停机不派发新检查，已开始的检查使用 API 的统一停机预算。复用现有 Agent `status` 动作与状态落库逻辑，无新增表或协议。
+- **服务树只读快照**：进入页面、切换节点或手动刷新读取已有详情和实例快照，不执行 Agent 动作。
+  可见时每分钟用 `GET /assets/application-deployments/runtime-status/?ids=...` 读取当前范围，
+  要求 `assets:applications:view`，禁止缓存，URL 每次最多 200 个 ID。响应只包含存在的记录，
+  每条返回 `id`、`runtime_status`、`runtime_status_output`、`last_status_check_time`。
+  已完成批次立即更新状态，不清空表格或重读详情；读取失败保留快照并显示失败，
+  未返回的实例标为未知。超过三分钟的启用实例标为状态过期，不再按当前运行中展示。
+  切换节点或失活时旧响应不能更新页面；恢复激活重新读快照。显式检查 API 不参与页面轮询。
 
 > 迁移进度与剩余清单见 `docs/plans/SQL_DUAL_DIALECT_AND_SQLC_MIGRATION.md` 的 P2-3（`assets` 已清零，`monitor` 待迁）。

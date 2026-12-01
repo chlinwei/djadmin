@@ -1,0 +1,2 @@
+DROP TABLE monitor_managed_alert_release;
+DROP TABLE monitor_managed_alert_draft;

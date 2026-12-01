@@ -59,7 +59,7 @@
 
         <a-tab-pane key="managed-targets" tab="Exporter 目标">
           <div class="managed-target-toolbar">
-            <span class="managed-target-toolbar__title">Exporter 纳管总览</span>
+            <span class="managed-target-toolbar__title">Node Exporter 纳管总览</span>
             <a-tooltip title="刷新">
               <a-button size="large" :loading="overviewLoading" @click="reloadOverviewHosts">
                 <FontAwesomeIcon :icon="['fas', 'rotate']" />
@@ -592,6 +592,9 @@
             </a-form-item>
           </a-form>
         </a-tab-pane>
+        <a-tab-pane key="vmalert" tab="vmalert 评估器">
+          <VmalertEvaluator :active="activeTabKey === 'vmalert'" />
+        </a-tab-pane>
       </a-tabs>
     </a-card>
 
@@ -892,7 +895,7 @@ import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import EnabledSwitch from '@/components/EnabledSwitch.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { createPagination, tableLocale } from '@/util/tableStyle'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import {
   batchCreateMonitorTargets,
@@ -923,6 +926,7 @@ import {
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { useHostTargetTable } from '@/util/hostTargetTable'
 import HostTargetPanel from './components/HostTargetPanel.vue'
+import VmalertEvaluator from './components/VmalertEvaluator.vue'
 import { reportTargetBatch } from './targetBatch'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { useKeepAliveRefreshLifecycle } from '@/util/keepAliveRefresh'
@@ -942,12 +946,18 @@ defineOptions({
 })
 
 const router = useRouter()
+const route = useRoute()
 // a-select 弹层挂载容器统一复用公共工具，避免每个页面自行处理导致弹层时有时无法正常弹出。
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
 
 const loading = ref(false)
 const errorMessage = ref('')
-const activeTabKey = ref('prom-targets')
+const dashboardTabs = new Set(['prom-targets', 'managed-targets', 'packages', 'tsdb-status', 'prom-config', 'prom-flags', 'alert-settings', 'vmalert'])
+// Use the URL as the source of truth so cached views, reloads and history agree on the active tab.
+const activeTabKey = computed({
+  get: () => dashboardTabs.has(route.query.tab) ? route.query.tab : 'prom-targets',
+  set: (tab) => router.push({ query: { ...route.query, tab }, hash: route.hash }).catch(() => message.error('切换智能监控标签页失败')),
+})
 const alertHistoryRetentionDays = ref(90)
 const alertSettingsLoading = ref(false)
 const alertSettingsSaving = ref(false)

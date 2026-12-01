@@ -370,7 +370,7 @@ List endpoints accept `page` and `page_size`. The compatibility default is 10 an
 
 - Preserve existing route prefixes and JSON field names until a coordinated frontend change is approved.
 - Preserve JWT permission strings in `module:resource:action` form.
-- Keep `/monitor/prometheus/http-sd/` and `/monitor/alert-webhook/api/v2/alerts` as explicitly authenticated machine endpoints according to their current behavior.
+- Keep `/monitor/prometheus/http-sd/` (service discovery), `GET /monitor/vmalert/rules.yaml` (published rules), and `POST /monitor/vmalert/api/v2/alerts` (alert ingestion) as explicitly authenticated machine endpoints. The vmalert endpoints use the deployment-configured machine bearer token, not a user session.
 - Contract tests pin the frontend-visible response envelope; the authoritative response rules are [API_RULES.md](../../.github/API_RULES.md).
 
 

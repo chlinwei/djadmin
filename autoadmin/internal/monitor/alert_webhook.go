@@ -6,6 +6,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -23,15 +26,54 @@ type webhookAlert struct {
 	GeneratorURL string         `json:"generatorURL"`
 }
 
-func (handler *Handler) AlertWebhook(context *gin.Context) {
+func (handler *Handler) VmalertWebhook(context *gin.Context) {
+	context.Request.Body = http.MaxBytesReader(context.Writer, context.Request.Body, 4<<20)
 	var alerts []webhookAlert
-	if err := context.ShouldBindJSON(&alerts); err != nil {
-		context.JSON(200, gin.H{"status": "success", "created": 0, "resolved": 0, "heartbeats": 0, "notifications": 0})
+	if err := context.ShouldBindJSON(&alerts); err != nil || len(alerts) > 5000 {
+		context.JSON(400, gin.H{"error": "invalid vmalert event batch"})
 		return
 	}
-	// 与 Django 版 ingest_alert_webhook_alerts 对齐：webhook 载荷不含规则定义，
-	// 查一次 /api/v1/rules 建 fingerprint/alertname 索引，解析 rule_group 与含 query 的规则快照。
-	ruleIndexes := handler.prometheusAlertRuleIndexes(context.Request.Context())
+	releases := make(map[string]map[string]managedRule)
+	rules := make([]managedRule, len(alerts))
+	for i, alert := range alerts {
+		version := mapString(alert.Annotations, managedVersion)
+		id := mapString(alert.Labels, managedRuleID)
+		if len(version) != 36 || len(id) != 36 || parseAlertTime(alert.StartsAt, time.Time{}).IsZero() {
+			context.JSON(400, gin.H{"error": "missing managed rule identity"})
+			return
+		}
+		if releases[version] == nil {
+			raw, err := db.New(handler.db).GetManagedAlertReleaseRules(context, version)
+			if errors.Is(err, sql.ErrNoRows) {
+				context.JSON(400, gin.H{"error": "unknown managed rule release"})
+				return
+			}
+			if err != nil {
+				slog.ErrorContext(context, "read event rule release", "error", err)
+				context.JSON(500, gin.H{"error": "cannot read rule release"})
+				return
+			}
+			published, err := decodeManagedRules(raw)
+			if err != nil {
+				slog.ErrorContext(context, "decode event rule release", "error", err)
+				context.JSON(500, gin.H{"error": "cannot decode rule release"})
+				return
+			}
+			index := make(map[string]managedRule, len(published))
+			for _, rule := range published {
+				if rule.Enabled {
+					index[rule.ID] = rule
+				}
+			}
+			releases[version] = index
+		}
+		rule, ok := releases[version][id]
+		if !ok || rule.Name != mapString(alert.Labels, "alertname") {
+			context.JSON(400, gin.H{"error": "unknown managed alert rule"})
+			return
+		}
+		rules[i] = rule
+	}
 	tx, err := handler.db.BeginTx(context, nil)
 	if err != nil {
 		context.JSON(500, gin.H{"error": "persist alerts failed"})
@@ -43,22 +85,14 @@ func (handler *Handler) AlertWebhook(context *gin.Context) {
 	queries := db.New(tx)
 	// 通知事件在事务提交后入队（对齐 Django transaction.on_commit），避免读连接看到未提交数据。
 	notificationTargets := make([]alertNotificationTarget, 0)
-	for _, alert := range alerts {
+	for i, alert := range alerts {
 		labelsJSON, _ := json.Marshal(nonNilMap(alert.Labels))
 		annotationsJSON, _ := json.Marshal(nonNilMap(alert.Annotations))
 		fingerprint := alertFingerprint(alert.Labels)
 		alertname := mapString(alert.Labels, "alertname")
-		ruleGroup := ruleIndexes.byFingerprint[fingerprint]
-		ruleDetails, hasRuleDetails := ruleIndexes.byAlertname[strings.TrimSpace(alertname)]
-		if ruleGroup == "" {
-			ruleGroup = ruleDetails.GroupName
-		}
-		ruleSnapshotJSON := []byte(`{}`)
-		if hasRuleDetails {
-			if encoded, marshalErr := json.Marshal(ruleDetails); marshalErr == nil {
-				ruleSnapshotJSON = encoded
-			}
-		}
+		rule := rules[i]
+		ruleGroup := rule.Group
+		ruleSnapshotJSON, _ := json.Marshal(rule.snapshot())
 		resolvedAt, isResolved := resolvedTime(alert.EndsAt, now)
 
 		// 同 fingerprint 的未恢复告警行：加锁读，顺带取回 rule_group/rule_snapshot。
@@ -78,7 +112,8 @@ func (handler *Handler) AlertWebhook(context *gin.Context) {
 			}
 		}
 		if isResolved {
-			if selectErr == nil {
+			// A delayed recovery must not close a newer occurrence with identical labels.
+			if selectErr == nil && !resolvedAt.Before(open.StartedAt) {
 				err = queries.ResolveAlertHistoryFromWebhook(context, db.ResolveAlertHistoryFromWebhookParams{
 					ResolvedAt: sql.NullTime{Time: resolvedAt, Valid: true}, LastSeenAt: now,
 					Annotations: annotationsJSON, UpdateTime: now, RuleGroup: ruleGroup,
@@ -110,7 +145,7 @@ func (handler *Handler) AlertWebhook(context *gin.Context) {
 		// 新告警行：主键由插入语句取回（MySQL 的 LastInsertId / PG 的 RETURNING，见 derive），
 		// 供通知事件 deduplication_key={alert_id}:{event_type} 使用。
 		newAlertID, err := queries.CreateAlertHistory(context, db.CreateAlertHistoryParams{
-			CreateTime: now, UpdateTime: now, Source: "prometheus", Fingerprint: fingerprint,
+			CreateTime: now, UpdateTime: now, Source: "vmalert", Fingerprint: fingerprint,
 			Alertname: mapString(alert.Labels, "alertname"), RuleGroup: ruleGroup,
 			RuleSnapshot: ruleSnapshotJSON, Severity: mapString(alert.Labels, "severity"),
 			Instance: mapString(alert.Labels, "instance"), Labels: labelsJSON, Annotations: annotationsJSON,

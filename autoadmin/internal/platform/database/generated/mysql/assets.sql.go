@@ -3764,6 +3764,58 @@ func (q *Queries) ListDeploymentControlContexts(ctx context.Context, id int64) (
 	return items, nil
 }
 
+const listDeploymentRuntimeSnapshots = `-- name: ListDeploymentRuntimeSnapshots :many
+SELECT id, runtime_status, runtime_status_output, last_status_check_time
+FROM assets_application_deployment
+WHERE id IN (/*SLICE:deployment_ids*/?)
+ORDER BY id
+`
+
+type ListDeploymentRuntimeSnapshotsRow struct {
+	ID                  int64        `json:"id"`
+	RuntimeStatus       string       `json:"runtime_status"`
+	RuntimeStatusOutput string       `json:"runtime_status_output"`
+	LastStatusCheckTime sql.NullTime `json:"last_status_check_time"`
+}
+
+func (q *Queries) ListDeploymentRuntimeSnapshots(ctx context.Context, deploymentIds []int64) ([]ListDeploymentRuntimeSnapshotsRow, error) {
+	query := listDeploymentRuntimeSnapshots
+	var queryParams []interface{}
+	if len(deploymentIds) > 0 {
+		for _, v := range deploymentIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:deployment_ids*/?", strings.Repeat(",?", len(deploymentIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:deployment_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDeploymentRuntimeSnapshotsRow{}
+	for rows.Next() {
+		var i ListDeploymentRuntimeSnapshotsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RuntimeStatus,
+			&i.RuntimeStatusOutput,
+			&i.LastStatusCheckTime,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDeploymentTemplates = `-- name: ListDeploymentTemplates :many
 SELECT t.id, t.create_time, t.update_time, t.remark, t.name, t.control_type, t.run_user, t.run_group, t.app_home, t.work_directory, t.service_name, t.ha_system_name, t.ha_cluster_name, t.ha_resource_name, t.enabled, t.application_id, t.systemd_scope, t.macro_definitions, a.name AS application_name,
   (SELECT COUNT(*) FROM assets_application_port p WHERE p.deployment_template_id=t.id) AS port_count,
@@ -4211,6 +4263,45 @@ func (q *Queries) ListProjects(ctx context.Context, arg ListProjectsParams) ([]L
 			&i.BusinessSystemNames,
 			&i.BusinessSystemIds,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listScheduledDeploymentChecks = `-- name: ListScheduledDeploymentChecks :many
+SELECT d.id, d.host_id
+FROM assets_application_deployment d
+WHERE d.enabled = TRUE AND EXISTS (
+    SELECT 1 FROM assets_application_service_deployment l
+    JOIN assets_application_service s ON s.id = l.service_id
+    WHERE l.deployment_id = d.id AND l.enabled = TRUE AND s.enabled = TRUE
+)
+ORDER BY CASE WHEN d.last_status_check_time IS NULL THEN 0 ELSE 1 END, d.last_status_check_time, d.id
+`
+
+type ListScheduledDeploymentChecksRow struct {
+	ID     int64 `json:"id"`
+	HostID int64 `json:"host_id"`
+}
+
+func (q *Queries) ListScheduledDeploymentChecks(ctx context.Context) ([]ListScheduledDeploymentChecksRow, error) {
+	rows, err := q.db.QueryContext(ctx, listScheduledDeploymentChecks)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListScheduledDeploymentChecksRow{}
+	for rows.Next() {
+		var i ListScheduledDeploymentChecksRow
+		if err := rows.Scan(&i.ID, &i.HostID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

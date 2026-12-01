@@ -134,17 +134,71 @@ func alertSummaryText(annotations map[string]any) string {
 }
 
 func (handler *Handler) PrometheusAlerts(context *gin.Context) {
-	baseURL, payload, err := handler.prometheusGet(context, "/api/v1/alerts", nil)
+	_, payload, err := handler.prometheusGet(context, "/api/v1/alerts", nil)
 	if err != nil {
 		prometheusReadError(context, payload, err)
 		return
 	}
-	alerts, _ := payload.dataMap()["alerts"].([]any)
+	indexes := handler.prometheusAlertRuleIndexes(context.Request.Context())
+	handler.writeCurrentAlerts(context, payload, func(alert map[string]any, labels map[string]any) (prometheusAlertRule, bool) {
+		rule, ok := indexes.byAlertname[strings.TrimSpace(stringValue(labels["alertname"]))]
+		return rule, ok
+	})
+}
+
+func (handler *Handler) VmalertAlerts(c *gin.Context) {
+	payload, err := handler.vmalertGet(c, "/api/v1/alerts")
+	if err != nil {
+		vmalertReadError(c, err)
+		return
+	}
+	release, err := db.New(handler.db).GetActiveManagedAlertRelease(c)
+	if err != nil && err != sql.ErrNoRows {
+		response.Error(c, err)
+		return
+	}
+	releases := make(map[string]map[string]managedRule)
+	if release.Version != "" {
+		rules, err := decodeManagedRules(release.Rules)
+		if err != nil {
+			response.Error(c, err)
+			return
+		}
+		index := make(map[string]managedRule, len(rules))
+		for _, rule := range rules {
+			index[rule.ID] = rule
+		}
+		releases[release.Version] = index
+	}
+	handler.writeCurrentAlerts(c, payload, func(alert map[string]any, labels map[string]any) (prometheusAlertRule, bool) {
+		annotations, _ := alert["annotations"].(map[string]any)
+		version := mapString(annotations, managedVersion)
+		if _, ok := releases[version]; !ok && version != "" {
+			raw, err := db.New(handler.db).GetManagedAlertReleaseRules(c, version)
+			if err != nil {
+				slog.WarnContext(c, "read release for live alert", "error", err)
+			} else if rules, err := decodeManagedRules(raw); err != nil {
+				slog.WarnContext(c, "decode release for live alert", "error", err)
+			} else {
+				index := make(map[string]managedRule, len(rules))
+				for _, rule := range rules {
+					index[rule.ID] = rule
+				}
+				releases[version] = index
+			}
+		}
+		rule, ok := releases[version][mapString(labels, managedRuleID)]
+		return rule.snapshot(), ok
+	})
+}
+
+func (handler *Handler) writeCurrentAlerts(context *gin.Context, payload prometheusPayload, lookup func(map[string]any, map[string]any) (prometheusAlertRule, bool)) {
+	alerts, ok := payload.dataMap()["alerts"].([]any)
+	if !ok {
+		response.BusinessError(context, 502, "当前告警响应无效", nil)
+		return
+	}
 	observedAt := time.Now().UTC().Truncate(time.Microsecond)
-	// `/api/v1/alerts` 不含规则表达式（PromQL 只在 `/api/v1/rules`），这里按 alertname
-	// 关联规则索引，补上 rule_group / rule_details（query、labels、annotations）。
-	// 否则前端"当前告警"的规则组与展开行的 PromQL 恒为空（历史告警读的是落库快照，所以正常）。
-	ruleIndexes := handler.prometheusAlertRuleIndexes(context.Request.Context())
 	results := make([]gin.H, 0, len(alerts))
 	occurrences := make(map[int]currentAlertOccurrence)
 	firingCount, resolvedCount := 0, 0
@@ -161,19 +215,19 @@ func (handler *Handler) PrometheusAlerts(context *gin.Context) {
 		} else if state == "resolved" {
 			resolvedCount++
 		}
-		ruleDetails, hasRuleDetails := ruleIndexes.byAlertname[strings.TrimSpace(stringValue(labels["alertname"]))]
+		ruleDetails, hasRuleDetails := lookup(alert, labels)
 		ruleGroup, ruleDetailsValue := "", any(nil)
 		if hasRuleDetails {
 			ruleGroup = ruleDetails.GroupName
 			ruleDetailsValue = ruleDetails
 		}
-		results = append(results, gin.H{"name": stringValue(labels["alertname"]), "severity": stringValue(labels["severity"]), "state": defaultString(state, "unknown"), "instance": stringValue(labels["instance"]), "labels": labels, "summary": alertSummaryText(annotations), "active_at": stringValue(alert["activeAt"]), "value": stringValue(alert["value"]), "rule_group": ruleGroup, "rule_details": ruleDetailsValue, "history_id": nil, "notification_count": 0, "notification_delivery_count": 0, "notification_status": "none"})
+		results = append(results, gin.H{"name": stringValue(labels["alertname"]), "severity": stringValue(labels["severity"]), "state": defaultString(state, "unknown"), "instance": stringValue(labels["instance"]), "labels": labels, "annotations": nonNilMap(annotations), "summary": alertSummaryText(annotations), "active_at": stringValue(alert["activeAt"]), "value": stringValue(alert["value"]), "rule_group": ruleGroup, "rule_details": ruleDetailsValue, "history_id": nil, "notification_count": 0, "notification_delivery_count": 0, "notification_status": "none"})
 	}
 	notificationErr := handler.attachCurrentAlertNotifications(context.Request.Context(), occurrences, observedAt, results)
 	if notificationErr != nil {
 		slog.WarnContext(context.Request.Context(), "load current alert notification summaries", "error", notificationErr)
 	}
-	response.Success(context, gin.H{"status": "success", "prometheus_base_url": baseURL, "count": len(results), "firing_count": firingCount, "resolved_count": resolvedCount, "results": results, "warnings": payload.Warnings, "notification_lookup_failed": notificationErr != nil})
+	response.Success(context, gin.H{"status": "success", "count": len(results), "firing_count": firingCount, "resolved_count": resolvedCount, "results": results, "warnings": payload.Warnings, "notification_lookup_failed": notificationErr != nil})
 }
 
 type currentAlertOccurrence struct {
@@ -472,9 +526,21 @@ func (handler *Handler) prometheusGet(requestContext context.Context, path strin
 }
 
 func (handler *Handler) prometheusBaseURL(context context.Context) string {
-	value, err := db.New(handler.db).GetConfigValueByKey(context, "monitor.prometheus.base_url")
-	if err == nil && strings.TrimSpace(value) != "" {
-		return strings.TrimRight(strings.TrimSpace(value), "/")
+	value, err := handler.readPrometheusBaseURL(context)
+	if err != nil {
+		slog.WarnContext(context, "read Prometheus base URL; use default", "error", err)
+		return defaultPrometheusBaseURL
 	}
-	return defaultPrometheusBaseURL
+	return value
+}
+
+func (handler *Handler) readPrometheusBaseURL(ctx context.Context) (string, error) {
+	value, err := db.New(handler.db).GetConfigValueByKey(ctx, "monitor.prometheus.base_url")
+	if err != nil && err != sql.ErrNoRows {
+		return "", err
+	}
+	if strings.TrimSpace(value) == "" {
+		return defaultPrometheusBaseURL, nil
+	}
+	return strings.TrimRight(strings.TrimSpace(value), "/"), nil
 }

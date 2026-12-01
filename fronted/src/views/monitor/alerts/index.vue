@@ -121,8 +121,8 @@
                   <router-link v-if="canCreateWindow && (record.record.name || record.record.labels?.alertname)" :to="windowLink(record.record)">创建维护窗口</router-link>
                   <p><strong>PromQL：</strong>{{ record.record.rule_details?.query || '-' }}</p>
                   <p v-if="Object.keys(record.record.rule_details?.labels || {}).length"><strong>标签：</strong>{{ formatKeyValues(record.record.rule_details.labels) }}</p>
-                  <p v-if="record.record.rule_details?.annotations?.summary"><strong>summary：</strong>{{ record.record.rule_details.annotations.summary }}</p>
-                  <p v-if="record.record.rule_details?.annotations?.description"><strong>description：</strong>{{ record.record.rule_details.annotations.description }}</p>
+                  <p v-if="record.record.annotations?.summary"><strong>summary：</strong>{{ record.record.annotations.summary }}</p>
+                  <p v-if="record.record.annotations?.description"><strong>description：</strong>{{ record.record.annotations.description }}</p>
                 </div>
               </template>
             </a-table>
@@ -260,8 +260,8 @@
                     <router-link v-if="canCreateWindow && record.record.alertname" :to="windowLink(record.record)">创建维护窗口</router-link>
                     <p><strong>PromQL：</strong>{{ record.record.rule_details?.query || '-' }}</p>
                     <p v-if="Object.keys(record.record.rule_details?.labels || {}).length"><strong>标签：</strong>{{ formatKeyValues(record.record.rule_details.labels) }}</p>
-                    <p v-if="record.record.rule_details?.annotations?.summary"><strong>summary：</strong>{{ record.record.rule_details.annotations.summary }}</p>
-                    <p v-if="record.record.rule_details?.annotations?.description"><strong>description：</strong>{{ record.record.rule_details.annotations.description }}</p>
+                    <p v-if="record.record.annotations?.summary"><strong>summary：</strong>{{ record.record.annotations.summary }}</p>
+                    <p v-if="record.record.annotations?.description"><strong>description：</strong>{{ record.record.annotations.description }}</p>
                   </div>
                 </template>
               </a-table>

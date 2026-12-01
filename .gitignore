@@ -17,6 +17,7 @@ autoadmin/bin/
 autoadmin/bin/autoadmin
 # 监控安装包缓存
 autoadmin/media/monitor_packages/
+/autoadmin/vmalert/
 
 # 自动生成的测试报告（由CI/CD生成）
 TEST_REPORT.md

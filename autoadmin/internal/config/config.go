@@ -50,7 +50,7 @@ func (configuration Config) Validate(command string) error {
 	}
 	// 具体用哪个 DSN 由构建期方言决定：默认构建要 MYSQL_DSN，-tags postgres 要 POSTGRES_DSN。
 	// 这里只保证至少配了一个，缺哪个由 dialect 的 Open 报错并指明变量名。
-	if command != "migrate" && configuration.MySQLDSN == "" && configuration.PostgresDSN == "" {
+	if command != "migrate" && command != "vmalert" && configuration.MySQLDSN == "" && configuration.PostgresDSN == "" {
 		return fmt.Errorf("MYSQL_DSN or POSTGRES_DSN is required for %s", command)
 	}
 	if command == "api" && configuration.JWTSecret == "" {

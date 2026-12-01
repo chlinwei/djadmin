@@ -234,7 +234,7 @@ func TestMaintenancePreviewResolvesInstanceHost(t *testing.T) {
 	}
 	defer pool.Close()
 	mock.ExpectQuery("GetMaintenanceHost").WithArgs(int64(222)).WillReturnRows(sqlmock.NewRows([]string{"id", "name"}).AddRow(222, "177"))
-	mock.ExpectQuery("SELECT value FROM sys_config").WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(server.URL))
+	t.Setenv("VMALERT_READ_URL", server.URL)
 	mock.ExpectQuery("ListMaintenanceHostsByIP").WithArgs("10.25.66.177").WillReturnRows(sqlmock.NewRows([]string{"id", "name"}).AddRow(222, "177"))
 	mock.ExpectQuery("ListHostAlertScopeNodes").WithArgs(int64(222)).WillReturnRows(sqlmock.NewRows([]string{"service_id", "business_system_id", "environment_id", "project_id"}))
 	router := gin.New()
@@ -514,7 +514,7 @@ func TestMaintenancePreview(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer pool.Close()
-			m.ExpectQuery("SELECT value FROM sys_config").WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(server.URL))
+			t.Setenv("VMALERT_READ_URL", server.URL)
 			r := gin.New()
 			r.GET("/", (&Handler{db: pool, client: server.Client()}).PreviewMaintenanceWindow)
 			w := httptest.NewRecorder()

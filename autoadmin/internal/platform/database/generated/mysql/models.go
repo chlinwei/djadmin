@@ -1028,6 +1028,18 @@ type MonitorMaintenanceWindowAudit struct {
 	Snapshot  json.RawMessage `json:"snapshot"`
 }
 
+type MonitorManagedAlertDraft struct {
+	ID    int64           `json:"id"`
+	Rules json.RawMessage `json:"rules"`
+}
+
+type MonitorManagedAlertRelease struct {
+	ID        int64           `json:"id"`
+	Version   string          `json:"version"`
+	Rules     json.RawMessage `json:"rules"`
+	RulesYaml string          `json:"rules_yaml"`
+}
+
 type MonitorNotificationIntent struct {
 	AlertID   int64  `json:"alert_id"`
 	EventType string `json:"event_type"`

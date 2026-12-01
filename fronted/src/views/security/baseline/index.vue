@@ -111,6 +111,7 @@
               :loading="itemsLoading"
               :scroll="{ x: 840 }"
               :pagination="itemPagination"
+              @change="handleItemTableChange"
               size="small"
               :locale="{ emptyText: selectedCategory ? '该类目暂无策略，点击右上角「添加策略」' : (selectedBaseline ? '左侧选择一个类目查看策略' : '左侧选择一个基线标准') }"
             >
@@ -417,7 +418,7 @@ onBeforeUnmount(() => {
   stopScanRefresh()
 })
 const scanPagination = reactive(createPagination())
-const itemPagination = createPagination()
+const itemPagination = reactive(createPagination())
 const baselineModalOpen = ref(false)
 const selectedBaseline = ref(null)
 const selectedCategoryId = ref(null)
@@ -660,6 +661,18 @@ function mapBaselineItems(items) {
 const categoryRows = computed(() => itemForm.value
   .map((item, index) => ({ ...item, sourceIndex: index }))
   .filter((item) => item.category_id === selectedCategoryId.value))
+watch(categoryRows, (rows) => {
+  itemPagination.total = rows.length
+  const maxPage = Math.max(1, Math.ceil(rows.length / itemPagination.pageSize))
+  if (itemPagination.current > maxPage) itemPagination.current = maxPage
+})
+watch(selectedCategoryId, () => {
+  itemPagination.current = 1
+})
+function handleItemTableChange(pagination) {
+  itemPagination.current = pagination.current
+  itemPagination.pageSize = pagination.pageSize
+}
 const canView = computed(() => checkPermission('baseline:view'))
 const canManage = computed(() => checkPermission('baseline:manage'))
 const itemContext = ref({})

@@ -54,8 +54,8 @@ export function getPrometheusFlags() {
   return requestUtil.get(prefix + 'targets/prometheus/flags/')
 }
 
-export function queryPrometheusInstant(params) {
-  return requestUtil.get(prefix + 'targets/prometheus/query/', params)
+export function queryPrometheusInstant(params, options) {
+  return requestUtil.get(prefix + 'targets/prometheus/query/', params, null, options)
 }
 
 export function queryPrometheusRange(params) {
@@ -63,14 +63,32 @@ export function queryPrometheusRange(params) {
 }
 
 export function getPrometheusAlerts() {
-  return requestUtil.get(prefix + 'targets/prometheus/alerts/')
+  return requestUtil.get(prefix + 'current-alerts/')
 }
 
-// 告警规则改为只读展示 Prometheus 侧当前生效的规则，不再支持本地增删改/导出/部署，
-// 详见 monitor.views.MonitorViewSet.prometheus_rules。
-export function getPrometheusAlertRules() {
-  return requestUtil.get(prefix + 'targets/prometheus/rules/')
+export const getManagedAlertRules = () => requestUtil.get(prefix + 'alert-rules/')
+export const saveManagedAlertGroup = ({ id, ...group }) => id
+  ? requestUtil.patch(prefix + `alert-rule-groups/${id}/`, group)
+  : requestUtil.post(prefix + 'alert-rule-groups/', group)
+export const deleteManagedAlertGroups = (ids) => requestUtil.post(prefix + 'alert-rule-groups/batch-delete/', { ids })
+export const getVmalertStatus = () => requestUtil.get(prefix + 'vmalert/status/', {}, null, { suppressBusinessErrorMessage: true })
+export const saveManagedAlertRule = (rule) => rule.id
+  ? requestUtil.patch(prefix + `alert-rules/${rule.id}/`, rule)
+  : requestUtil.post(prefix + 'alert-rules/', rule)
+export const deleteManagedAlertRules = (ids) => requestUtil.post(prefix + 'alert-rules/batch-delete/', { ids })
+export const validateManagedAlertRule = ({ id, ...rule }) => requestUtil.post(
+  prefix + (id ? `alert-rules/${id}/validate/` : 'alert-rules/validate/'),
+  rule,
+  null,
+  { suppressBusinessErrorMessage: true },
+)
+export const publishManagedAlertRules = () => requestUtil.post(prefix + 'alert-rules/publish/', {}, 50000)
+export function uploadVmalertPackage(file, onUploadProgress) {
+  const form = new FormData()
+  form.append('file', file)
+  return requestUtil.fileUpload(prefix + 'vmalert/upload/', form, { timeout: 120000, onUploadProgress })
 }
+export const activateVmalertPackage = (digest) => requestUtil.post(prefix + 'vmalert/activate/', { digest })
 
 // 历史告警：backend 替代 Alertmanager 接收 Prometheus 推送后落库的历史记录（只读查询）。
 export function getAlertHistories(params) {

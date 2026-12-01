@@ -12,11 +12,10 @@
         <h2>{{ scope.nodeTitle || '全部业务' }}</h2>
       </div>
       <a-space>
-        <!-- 状态切换不改变 Space 的子项位置，避免提示与操作按钮的组件实例错位复用。 -->
-        <span v-show="runtimeRefreshing || runtimeRefreshError" key="runtime-feedback">
-          <a-tag v-if="runtimeRefreshing" color="processing">状态检查中</a-tag>
-          <a-tooltip v-else-if="runtimeRefreshError" :title="runtimeRefreshError" placement="top">
-            <a-tag color="warning">状态刷新失败</a-tag>
+        <!-- 保留 Space 子项位置，避免提示切换时复用到操作按钮。 -->
+        <span v-show="runtimeRefreshError" key="runtime-feedback">
+          <a-tooltip v-if="runtimeRefreshError" :title="runtimeRefreshError" placement="top">
+            <a-tag color="warning">状态读取失败</a-tag>
           </a-tooltip>
         </span>
         <template v-if="scope.nodeType === 'businessSystem' && entity">
@@ -50,7 +49,8 @@
             </a-button>
           </a-tooltip>
         </template>
-        <a-tag v-if="abnormalCount === 0" :color="summaryStatus.color">{{ summaryStatus.label }}</a-tag>
+        <a-tag v-if="staleCount" color="warning">状态过期（{{ staleCount }}）</a-tag>
+        <a-tag v-else-if="abnormalCount === 0" :color="summaryStatus.color">{{ summaryStatus.label }}</a-tag>
       </a-space>
     </header>
 
@@ -89,10 +89,11 @@
         <a-descriptions-item label="主机">{{ deploymentHostName(detail) }}（{{ detail.host_ip || '-' }}）</a-descriptions-item>
         <a-descriptions-item label="运行状态">
           <a-tooltip v-if="detail.runtime_status_output" :title="detail.runtime_status_output" placement="top">
-            <a-badge :status="runtimeStatus[detail.runtime_status]?.status || 'default'" :text="runtimeStatus[detail.runtime_status]?.label || '未知'" />
+            <a-badge :status="displayRuntimeStatus(detail).status" :text="displayRuntimeStatus(detail).label" />
           </a-tooltip>
-          <a-badge v-else :status="runtimeStatus[detail.runtime_status]?.status || 'default'" :text="runtimeStatus[detail.runtime_status]?.label || '未知'" />
+          <a-badge v-else :status="displayRuntimeStatus(detail).status" :text="displayRuntimeStatus(detail).label" />
         </a-descriptions-item>
+        <a-descriptions-item label="上次检查时间">{{ formatStatusCheckTime(detail.last_status_check_time) }}</a-descriptions-item>
         <a-descriptions-item v-if="detail.cluster_type === 'ha'" label="主备状态">{{ haRoleLabels[detail.ha_role] || '未知' }}</a-descriptions-item>
         <a-descriptions-item label="备注">{{ detail.remark || '-' }}</a-descriptions-item>
       </a-descriptions>
@@ -196,9 +197,9 @@
             </template>
             <template v-else-if="column.key === 'runtime_status'">
               <a-tooltip v-if="record.runtime_status_output" :title="record.runtime_status_output" placement="top">
-                <a-badge :status="runtimeStatus[record.runtime_status]?.status || 'default'" :text="runtimeStatus[record.runtime_status]?.label || '未知'" />
+                <a-badge :status="displayRuntimeStatus(record).status" :text="displayRuntimeStatus(record).label" />
               </a-tooltip>
-              <a-badge v-else :status="runtimeStatus[record.runtime_status]?.status || 'default'" :text="runtimeStatus[record.runtime_status]?.label || '未知'" />
+              <a-badge v-else :status="displayRuntimeStatus(record).status" :text="displayRuntimeStatus(record).label" />
             </template>
             <template v-else-if="column.key === 'ha_role'"><a-tag :color="haRoleColors[record.ha_role] || 'default'">{{ haRoleLabels[record.ha_role] || '未知' }}</a-tag></template>
             <template v-else-if="column.key === 'deployment_action'">
@@ -309,7 +310,7 @@ import {
   getBusinessSystem,
   getBusinessSystemList,
   getProjectList,
-  refreshApplicationDeploymentRuntimeStatus,
+  getDeploymentRuntimeSnapshots,
 } from '@/api/assets/application'
 import { getHostById } from '@/api/assets/host'
 import { buildDeploymentWebSSHRoute, buildServiceTreeBreadcrumbs } from './navigation'
@@ -352,12 +353,12 @@ const services = ref([])
 const businessSystems = ref([])
 let loadSequence = 0
 let runtimeRefreshTimer = null
-const runtimeRefreshing = ref(false)
 const runtimeRefreshError = ref('')
-const runtimeRefreshRequests = new Map()
 let runtimeSubscriptionSequence = -1
 let viewActive = true
-const runtimeRefreshInterval = 15000
+const runtimeRefreshInterval = 60000
+const runtimeSnapshotMaxAge = 3 * runtimeRefreshInterval
+const snapshotClock = ref(Date.now())
 
 const systemColumns = [
   { title: '业务系统', dataIndex: 'name', key: 'child_link', width: 220 },
@@ -484,7 +485,15 @@ const abnormalRows = computed(() => {
 const formatStatusCheckTime = (value) => value
   ? formatTimeWithTimezone(value, store.state.user?.timezone || 'Asia/Shanghai')
   : '无检查时间记录'
-const runningCount = computed(() => descendants.value.filter((item) => item.runtime_status === 'running').length)
+function isRuntimeSnapshotStale(item) {
+  return item.enabled !== false && snapshotClock.value - Date.parse(item.last_status_check_time) >= runtimeSnapshotMaxAge
+}
+function displayRuntimeStatus(item) {
+  if (isRuntimeSnapshotStale(item)) return { label: '状态过期', status: 'warning' }
+  return runtimeStatus[item.runtime_status] || runtimeStatus.unknown
+}
+const staleCount = computed(() => (detail.value ? [detail.value] : descendants.value).filter(isRuntimeSnapshotStale).length)
+const runningCount = computed(() => descendants.value.filter((item) => item.runtime_status === 'running' && !isRuntimeSnapshotStale(item)).length)
 const metrics = computed(() => {
   if (props.scope.nodeType === 'all' || props.scope.nodeType === 'project') return [
     { label: '业务系统', value: rows.value.length },
@@ -504,7 +513,7 @@ const metrics = computed(() => {
     { label: '异常实例', value: abnormalCount.value, danger: abnormalCount.value > 0 },
   ]
   if (props.scope.nodeType === 'deployment' && detail.value) return [
-    { label: '运行状态', value: runtimeStatus[detail.value.runtime_status]?.label || '未知' },
+    { label: '运行状态', value: displayRuntimeStatus(detail.value).label },
     ...(detail.value.cluster_type === 'ha'
       ? [{ label: '主备状态', value: haRoleLabels[detail.value.ha_role] || '未知' }]
       : []),
@@ -635,115 +644,64 @@ async function fetchAll(loader, params = {}) {
   return records
 }
 
-// 当前范围按实例去重；跨节点复用在途检查，避免共享实例或快速切换重复派发 Agent 作业。
-async function refreshRuntimeStatus(silent = false) {
-  // 运行状态检查会在主机执行并回写结果，查看服务树不能代替应用更新权限。
-  if (!checkPermission('assets:applications:update')) return
+async function loadRuntimeSnapshots() {
+  snapshotClock.value = Date.now()
   if (!viewActive || loading.value) return
   const targets = props.scope.nodeType === 'deployment' ? [detail.value].filter(Boolean) : descendants.value
-  const ids = [...new Set(targets.filter((item) => item.enabled !== false).map((item) => item.id))]
+  const ids = [...new Set(targets.map((item) => item.id))]
   if (!ids.length) return
   const sequence = loadSequence
-  if (runtimeRefreshing.value && runtimeSubscriptionSequence === sequence) return
+  if (runtimeSubscriptionSequence === sequence) return
   runtimeSubscriptionSequence = sequence
   const isCurrent = () => viewActive && sequence === loadSequence
-  runtimeRefreshing.value = true
-  runtimeRefreshError.value = ''
   try {
-    const updates = []
-    // Match backend concurrency: queued waves must not consume the HTTP timeout,
-    // hold completed snapshots, or keep dispatching an obsolete scope.
-    for (let offset = 0; offset < ids.length; offset += 8) {
+    for (let offset = 0; offset < ids.length; offset += 200) {
       if (!isCurrent()) return
-      const batch = ids.slice(offset, offset + 8)
-      const pendingIds = batch.filter((id) => !runtimeRefreshRequests.has(id))
-      if (pendingIds.length) {
-        const request = (async () => {
-          const response = await refreshApplicationDeploymentRuntimeStatus(pendingIds, 150000, {
-            suppressBusinessErrorMessage: true,
-          })
-          const items = response?.data?.data?.results
-          if (!Array.isArray(items)) throw new Error('状态检查未返回实例明细')
-          const results = new Map()
-          for (const item of items) {
-            if (!item || !['running', 'stopped', 'error', 'unknown'].includes(item.runtime_status)) {
-              throw new Error(`实例 ${item?.id ?? '-'} 返回了无效运行状态`)
-            }
-            results.set(String(item.id), item)
-          }
-          if (pendingIds.some((id) => !results.has(String(id)))) throw new Error('状态检查返回的实例明细不完整')
-          return results
-        })()
-        for (const id of pendingIds) {
-          const pending = request.then((results) => results.get(String(id)))
-          runtimeRefreshRequests.set(id, pending)
-          // Both outcomes release the slot; each active subscriber handles the original rejection.
-          const release = () => {
-            if (runtimeRefreshRequests.get(id) === pending) runtimeRefreshRequests.delete(id)
-          }
-          pending.then(release, release)
+      const batch = ids.slice(offset, offset + 200)
+      const response = await getDeploymentRuntimeSnapshots(batch)
+      if (!isCurrent()) return
+      const results = response?.data?.data?.results
+      if (!Array.isArray(results) || results.some((item) => !item || !Object.hasOwn(runtimeStatus, item.runtime_status))) {
+        throw new Error('实例状态快照格式无效')
+      }
+      const latest = new Map(results.map((item) => [String(item.id), item]))
+      const requested = new Set(batch.map(String))
+      const mergeStatus = (item) => {
+        const id = String(item.id)
+        if (!requested.has(id)) return item
+        const update = latest.get(id)
+        return {
+          ...item,
+          runtime_status: update?.runtime_status ?? 'unknown',
+          runtime_status_output: update ? update.runtime_status_output : '实例已不存在，请刷新节点',
+          last_status_check_time: update?.last_status_check_time ?? null,
         }
       }
-      const batchUpdates = await Promise.all(batch.map((id) => runtimeRefreshRequests.get(id)))
-      if (!isCurrent()) return
-      const latest = new Map(batchUpdates.map((item) => [String(item.id), item]))
-      const mergeStatus = (item) => {
-        const update = latest.get(String(item.id))
-        return update ? {
-          ...item,
-          runtime_status: update.runtime_status,
-          runtime_status_output: update.runtime_status_output,
-          last_status_check_time: update.last_status_check_time,
-        } : item
-      }
-      rows.value = rows.value.map(mergeStatus)
+      if (props.scope.nodeType === 'service') rows.value = rows.value.map(mergeStatus)
       descendants.value = descendants.value.map(mergeStatus)
       if (detail.value) detail.value = mergeStatus(detail.value)
-      updates.push(...batchUpdates)
     }
-    const failures = updates.filter((item) => item.error)
-    if (failures.length) {
-      const text = failures.map((item) => `${item.id}: ${item.error}`).join('；')
-      runtimeRefreshError.value = text
-      if (!silent) message.error(text)
-    } else if (!silent) {
-      const summary = { running: 0, stopped: 0, error: 0, unknown: 0 }
-      for (const item of updates) summary[item.runtime_status]++
-      message.success(`运行状态已刷新：运行中 ${summary.running} / 已停止 ${summary.stopped} / 检查失败 ${summary.error}`)
-    }
+    if (isCurrent()) runtimeRefreshError.value = ''
   } catch (error) {
-    const text = error?.response?.data?.msg || error?.message || '查询运行状态失败'
-    if (isCurrent()) {
-      runtimeRefreshError.value = text
-      if (!silent) message.error(text)
-    } else {
-      console.error('实例运行状态后台检查失败', ids, text)
-    }
+    if (isCurrent()) runtimeRefreshError.value = error?.response?.data?.msg || error?.message || '读取运行状态失败'
   } finally {
-    if (isCurrent()) runtimeRefreshing.value = false
+    if (runtimeSubscriptionSequence === sequence) runtimeSubscriptionSequence = -1
   }
 }
 
 async function refresh() {
-  await loadAndRefresh(false)
-}
-
-async function loadAndRefresh(silent = true) {
   if (!viewActive) return
-  runtimeRefreshing.value = false
+  snapshotClock.value = Date.now()
   runtimeRefreshError.value = ''
-  const pending = loadNode()
-  const sequence = loadSequence
-  const loaded = await pending
-  if (loaded && viewActive && sequence === loadSequence) void refreshRuntimeStatus(silent)
+  await loadNode()
 }
 
 function startRuntimeRefresh() {
   const resuming = !viewActive
   viewActive = true
   if (runtimeRefreshTimer) clearInterval(runtimeRefreshTimer)
-  runtimeRefreshTimer = setInterval(() => { void refreshRuntimeStatus(true) }, runtimeRefreshInterval)
-  if (resuming) void loadAndRefresh()
+  runtimeRefreshTimer = setInterval(() => { void loadRuntimeSnapshots() }, runtimeRefreshInterval)
+  if (resuming) void refresh()
 }
 
 function stopRuntimeRefresh() {
@@ -751,7 +709,6 @@ function stopRuntimeRefresh() {
   abnormalDetailsOpen.value = false
   ++loadSequence
   loading.value = false
-  runtimeRefreshing.value = false
   if (runtimeRefreshTimer) clearInterval(runtimeRefreshTimer)
   runtimeRefreshTimer = null
 }
@@ -975,7 +932,7 @@ async function loadNode() {
 }
 
 watch(() => props.scope, () => {
-  void loadAndRefresh()
+  void refresh()
 }, { deep: true, immediate: true })
 
 onBeforeUnmount(stopRuntimeRefresh)

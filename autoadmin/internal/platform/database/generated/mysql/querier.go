@@ -263,6 +263,7 @@ type Querier interface {
 	CreateLogTargetInstallHistory(ctx context.Context, arg CreateLogTargetInstallHistoryParams) (int64, error)
 	CreateLoginAudit(ctx context.Context, arg CreateLoginAuditParams) error
 	CreateMaintenanceWindow(ctx context.Context, arg CreateMaintenanceWindowParams) (int64, error)
+	CreateManagedAlertRelease(ctx context.Context, arg CreateManagedAlertReleaseParams) error
 	CreateMenu(ctx context.Context, arg CreateMenuParams) (sql.Result, error)
 	// 已纳管（host_id, exporter_type 唯一键冲突）时跳过：MySQL 的 INSERT IGNORE 影响行数为 0，
 	// PG 侧派生为 ON CONFLICT DO NOTHING（被跳过时 RETURNING 不返回行）。
@@ -466,6 +467,7 @@ type Querier interface {
 	GetActiveAgentPackageFile(ctx context.Context) (string, error)
 	// 页面上挂着的"进行中的批量作业"（刷新页面后仍能接着看进度）。
 	GetActiveLogBatchJobByAction(ctx context.Context, action string) (GetActiveLogBatchJobByActionRow, error)
+	GetActiveManagedAlertRelease(ctx context.Context) (GetActiveManagedAlertReleaseRow, error)
 	GetAgentInstallPlaybook(ctx context.Context, category string) (string, error)
 	GetAgentPackage(ctx context.Context, id uint64) (GetAgentPackageRow, error)
 	GetAgentPackageIDByVersion(ctx context.Context, version string) (uint64, error)
@@ -603,6 +605,8 @@ type Querier interface {
 	GetLogVerifyInstanceContext(ctx context.Context, arg GetLogVerifyInstanceContextParams) (GetLogVerifyInstanceContextRow, error)
 	GetMaintenanceHost(ctx context.Context, id int64) (GetMaintenanceHostRow, error)
 	GetMaintenanceWindow(ctx context.Context, id int64) (MonitorMaintenanceWindow, error)
+	GetManagedAlertDraft(ctx context.Context) (json.RawMessage, error)
+	GetManagedAlertReleaseRules(ctx context.Context, version string) (json.RawMessage, error)
 	GetMenuByID(ctx context.Context, id int32) (SysMenu, error)
 	GetMonitorTarget(ctx context.Context, id int64) (GetMonitorTargetRow, error)
 	GetMonitorTargetPatchForUpdate(ctx context.Context, id int64) (GetMonitorTargetPatchForUpdateRow, error)
@@ -723,6 +727,7 @@ type Querier interface {
 	ListDependencyTopologyNodes(ctx context.Context, arg ListDependencyTopologyNodesParams) ([]ListDependencyTopologyNodesRow, error)
 	ListDeploymentControlActions(ctx context.Context, templateID int64) ([]ListDeploymentControlActionsRow, error)
 	ListDeploymentControlContexts(ctx context.Context, id int64) ([]ListDeploymentControlContextsRow, error)
+	ListDeploymentRuntimeSnapshots(ctx context.Context, deploymentIds []int64) ([]ListDeploymentRuntimeSnapshotsRow, error)
 	ListDeploymentTemplates(ctx context.Context, arg ListDeploymentTemplatesParams) ([]ListDeploymentTemplatesRow, error)
 	ListDiskUserAvatars(ctx context.Context) ([]ListDiskUserAvatarsRow, error)
 	// ---- P2-2：巡检包内联 SQL 的收纳处（调度 / 保留期清理 / 组与任务写路径 / 执行运行期）----
@@ -883,6 +888,7 @@ type Querier interface {
 	ListRunningAutomationJobs(ctx context.Context) ([]ListRunningAutomationJobsRow, error)
 	ListScanTargets(ctx context.Context, scanID int64) ([]ListScanTargetsRow, error)
 	ListScans(ctx context.Context, arg ListScansParams) ([]ListScansRow, error)
+	ListScheduledDeploymentChecks(ctx context.Context) ([]ListScheduledDeploymentChecksRow, error)
 	ListScheduledTaskLogs(ctx context.Context, arg ListScheduledTaskLogsParams) ([]ListScheduledTaskLogsRow, error)
 	ListScheduledTasks(ctx context.Context, arg ListScheduledTasksParams) ([]ListScheduledTasksRow, error)
 	ListSchedulerTaskIDs(ctx context.Context) ([]int64, error)
@@ -1013,6 +1019,7 @@ type Querier interface {
 	LockLogCollectionFilterRuleEnabled(ctx context.Context, id int64) (bool, error)
 	LockLogRetentionTierEnabled(ctx context.Context, id int64) (bool, error)
 	LockMaintenanceWindow(ctx context.Context, id int64) (MonitorMaintenanceWindow, error)
+	LockManagedAlertDraft(ctx context.Context) (json.RawMessage, error)
 	LockOwnAlertMediaBindingEnabled(ctx context.Context, arg LockOwnAlertMediaBindingEnabledParams) (LockOwnAlertMediaBindingEnabledRow, error)
 	LockProjectEnabled(ctx context.Context, id int64) (bool, error)
 	LockSchedulerConfig(ctx context.Context) (SysConfig, error)
@@ -1164,6 +1171,7 @@ type Querier interface {
 	UpdateLogProcessingRule(ctx context.Context, arg UpdateLogProcessingRuleParams) (int64, error)
 	UpdateLogRetentionTier(ctx context.Context, arg UpdateLogRetentionTierParams) (int64, error)
 	UpdateLogRetentionTierEnabled(ctx context.Context, arg UpdateLogRetentionTierEnabledParams) error
+	UpdateManagedAlertDraft(ctx context.Context, rules json.RawMessage) error
 	UpdateMenu(ctx context.Context, arg UpdateMenuParams) error
 	UpdateMonitorTargetPatch(ctx context.Context, arg UpdateMonitorTargetPatchParams) error
 	UpdateNotificationPolicy(ctx context.Context, arg UpdateNotificationPolicyParams) error

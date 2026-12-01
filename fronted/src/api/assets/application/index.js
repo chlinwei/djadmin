@@ -181,6 +181,12 @@ export function refreshApplicationDeploymentRuntimeStatus(ids, timeout = 150000,
     return requestUtil.get(`${deploymentPrefix}refresh-runtime-status/`, { ids: ids.join(',') }, timeout, options)
 }
 
+export function getDeploymentRuntimeSnapshots(ids) {
+    return requestUtil.get(`${deploymentPrefix}runtime-status/`, { ids: ids.join(',') }, null, {
+        suppressBusinessErrorMessage: true,
+    })
+}
+
 export function getApplicationVersionList(params) {
     return requestUtil.get(versionPrefix, params)
 }

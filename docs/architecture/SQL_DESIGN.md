@@ -660,10 +660,11 @@ make build-postgres           # 等价于 go build -tags postgres，产物 bin/a
 make vet-postgres             # go vet -tags postgres ./...
 go test -tags postgres ./...  # 全量测试也要在 PG 变体下跑
 
-# —— 运行（两种变体同一个二进制入口，四个角色）——
+# —— 运行（两种变体同一个二进制入口）——
 ./bin/autoadmin api           # HTTP :9000 + agent gRPC :9001
 ./bin/autoadmin scheduler     # 定时任务
 ./bin/autoadmin worker        # 消息消费
+./bin/autoadmin vmalert       # 独立评估器托管，不连接数据库
 ./bin/autoadmin migrate       # 执行 db/migrations/<dialect> 的 up 迁移
 ```
 

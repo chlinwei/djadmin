@@ -75,6 +75,42 @@ func TestDeploymentRuntimeObservationRejectsInvalidIDs(t *testing.T) {
 	}
 }
 
+func TestDeploymentRuntimeSnapshotsReadStoredResultsOnly(t *testing.T) {
+	database, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	checkedAt := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
+	mock.ExpectQuery("SELECT id, runtime_status, runtime_status_output, last_status_check_time FROM assets_application_deployment WHERE id").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "runtime_status", "runtime_status_output", "last_status_check_time"}).
+			AddRow(60, "running", "observed", checkedAt))
+	handler := &Handler{service: newTestService(t, NewRepository(database))}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/?ids=60,61", nil)
+	handler.ListDeploymentRuntimeSnapshots(c)
+	var envelope struct {
+		Code int `json:"code"`
+		Data struct {
+			Results []deploymentRuntimeOutcome `json:"results"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	want := timestamp(checkedAt)
+	if envelope.Code != 200 || len(envelope.Data.Results) != 1 ||
+		!reflect.DeepEqual(envelope.Data.Results[0], deploymentRuntimeOutcome{
+			ID: 60, RuntimeStatus: "running", RuntimeStatusOutput: "observed", LastStatusCheckTime: &want,
+		}) || recorder.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected snapshot: %s", recorder.Body.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDeploymentRuntimeObservationReportsMissingInstance(t *testing.T) {
 	database, mock, err := sqlmock.New()
 	if err != nil {

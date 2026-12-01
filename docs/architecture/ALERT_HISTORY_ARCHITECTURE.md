@@ -31,38 +31,34 @@ HTML 邮件会转义正文并保留换行，告警值和模板内容不执行为
 本文是告警域的唯一架构主文档。按链路阅读：历史摄取 → [通知策略与分发](#notification-dispatch)
 → [链路诊断](#notification-chain)。部署与邮箱验证见 [告警媒介操作手册](../ops/ALERT_MEDIA_SETUP_GUIDE.md)。
 
-描述 Prometheus 告警经 webhook 落库（`monitor_alert_history`）的最终逻辑。后端唯一实现：`autoadmin/internal/monitor/alert_webhook.go`。Agent 来源的巡检告警不入此链路（其规则快照在巡检侧生成）。
+描述 vmalert 告警经机器鉴权入口落库（`monitor_alert_history`）的最终逻辑。Agent 来源的巡检告警不入此链路。
 
-## 摄取流程（`AlertWebhook`）
+## 摄取流程（`VmalertWebhook`）
 
-1. Prometheus notifier 以 Alertmanager v2 数组推送；按 `labels` 的 SHA1 指纹幂等 upsert：
+1. vmalert 直接以 Alertmanager v2 数组格式 POST `/monitor/vmalert/api/v2/alerts`；无需独立 Alertmanager。按 `labels` 的 SHA1 指纹幂等处理：
    - `endsAt` 非零且已过 → resolved：更新对应 firing 记录；本地无 firing 记录的孤立 resolved 直接丢弃。
    - 否则 firing：已有未恢复记录只刷新心跳（last_seen/labels/annotations），没有则插入新行。
-2. **规则快照补全**（与 Django 版 `ingest_alert_webhook_alerts` 对齐）：webhook 载荷不含规则定义，摄取前查一次 Prometheus `/api/v1/rules` 建双索引：
-   - `by_fingerprint`：遍历各规则当前 active alerts 的 labels → 规则组名（精确归属）；
-   - `by_alertname`：规则名 → `{group_name, name, query, duration, labels, annotations}`（含 PromQL）。
-   - 每条告警的 `rule_group` 优先指纹精确匹配、回退 alertname；`rule_snapshot` 存规则定义 JSON。
-   - rules 接口失败/超时返回空索引，**不阻塞告警入库**（此时快照为 `{}`）。
-3. 心跳与 resolved 更新时，若存量记录的 `rule_group` 为空或 `rule_snapshot` 为空对象则一并回填——存量告警在下一次心跳时自动补全表达式。
+2. `djadmin_rule_id` 标签与 `djadmin_release` 注释关联不可变发布快照。未知规则或版本拒绝摄取；数据库故障返回失败。发布版本不进入标签指纹。
+3. 历史保存规则组和包含 PromQL 的规则快照，已有快照不会被下一次发布或事件覆盖。
+   结束时间早于当前告警发生时间的迟到恢复事件不会关闭当前告警。
 
 ## 展示
 
 前端历史告警列表 `rule_details.query` 即规则快照中的 PromQL；`monitor_alert_history.rule_snapshot` 为 JSON 列。
+规则快照保留配置的 `summary`、`description`（含占位符）；当前与历史列表的展开行使用告警自身的 `annotations` 显示 vmalert 已渲染的文本。
 
 `GET /monitor/alert-histories/` 支持 `notification_status=none|in_progress|success|failed|suppressed|partially_suppressed`；不传或传 `all` 时不筛选。通知状态与告警的触发/恢复状态独立，在数据库分页前筛选，列表和总数使用同一口径。没有正式投递明细不等于投递失败：维护抑制有独立状态和决策记录。
 
 **「问题」列两处同源**（2026-09-20 修）：列表里的"问题"文案取告警自身的 annotation ——
 `summary`，没写就退回 `description`（`alertSummaryText`，`internal/monitor/handler.go`）。
-- 当前告警：Prometheus `/api/v1/alerts` 的 `annotations` 是平铺 map，handler 现场算；
+- 当前告警：vmalert `/api/v1/alerts` 的 `annotations` 是平铺 map，handler 现场算；
 - 历史告警：读落库的 `monitor_alert_history.annotations`（同一份东西的 JSON 快照），
   DTO 里由**同一个函数**算出 `summary` 字段（`history_typed.go` 的 `alertHistoryResponseFrom`）。
 
 历史行原先没有 `summary` 字段、列表也就没有「问题」列，现场表现为"当前告警有这一栏、历史告警没有，
 同一个告警在两处长得不一样"。旧数据没写注释时该列显示"-"（解析失败同样降级成空，不把坏 JSON 当文案）。
 
-**当前告警**（`GET /monitor/targets/prometheus/alerts/`）同样带 `rule_group` / `rule_details`：`/api/v1/alerts`
-本身不含规则表达式（PromQL 只在 `/api/v1/rules`），所以 handler 复用同一套 `prometheusAlertRuleIndexes`
-按 alertname 关联补全；否则"当前告警"的规则组列与展开行 PromQL 恒为空（历史告警读落库快照，不受影响）。
+**当前告警**（`GET /monitor/current-alerts/`）读取 vmalert `/api/v1/alerts`，并按告警携带的规则 ID 与版本关联发布快照，补充 `rule_group` / `rule_details`。上游不可用不能解释成无告警。
 
 ## 列表过滤（历史告警）
 
@@ -70,7 +66,7 @@ HTML 邮件会转义正文并保留换行，告警值和模板内容不执行为
 
 - `label_key` + `label_value`：`JSON_UNQUOTE(JSON_EXTRACT(labels, '$.{key}')) = {value}` 等值匹配；label 缺失或值不等即排除。`label_value` 为空时不过滤（WHERE 短路，`label_key` 兜底为 `alertname` 安全 path）。
 - `label_key` 服务端清洗为 `[A-Za-z0-9_]`，防 JSON path 注入。
-- 过滤在 SQL 层执行（Count + List 同条件），分页计数正确；当前告警（Prometheus 实时数据）由前端按 `row.labels` 同语义过滤。
+- 过滤在 SQL 层执行（Count + List 同条件），分页计数正确；当前告警由前端按 `row.labels` 同语义过滤。
 
 ## 双实现对齐
 
@@ -106,7 +102,7 @@ Prometheus 规则、通知策略或媒介，不删除当前/历史告警，也�
   可添加多行影响范围，每行多选主机或服务树节点，行内、行间均取并集。主机选项按「主机名(IP)」展示、按 ID 匹配。
   所有 Label 条件共同限定整个并集；没有范围行时仍可指定 Label。服务树环境和 `environment` 标签不是同一条件。
   维护窗口仅支持「等于」（`=`，完整值相等）和「包含」（`contains`，字面子串），区分大小写，不解释正则或通配符。缺失标签不命中；标签名称和值均不能为空，禁止空范围。
-- 草稿可用 GET 预览当前 Prometheus 告警，返回命中主机、项目及条件；未命中仍可保存。
+- 草稿可用 GET 预览 vmalert 当前告警，返回命中主机、项目及条件；未命中仍可保存。
   告警展开详情的创建入口只预填告警名及可确认的主机，不复制其他易变化的标签。
 - 入队及逐地址发送前判断活动窗口。任意一个命中即抑制，在数据库记录事件、窗口快照和决定时间。
   已发送的地址不会被改成静音；历史列表区分「维护抑制」「部分维护抑制」和投递失败。
@@ -154,7 +150,7 @@ POST `create/`、`update/`、`cancel/`、`end/`、`batch-delete/`（`{"ids":[...
 事件与投递记录的状态写入由 sqlc 的 `MarkAlertNotificationEvent*` /
 `MarkAlertNotificationDelivery*` 查询定义，Go 层调用对应状态操作并判断已成功记录以避免重复投递。
 
-1. **摄取**：`AlertWebhook` 解析 Prometheus webhook 载荷（含规则快照解析），事务内写入 `monitor_alert_history`。对新 created 的 firing 告警与 resolved 更新的告警收集"通知目标"（alert_id、alertname、severity、instance、labels、event_type）。
+1. **摄取**：`VmalertWebhook` 解析告警载荷和发布快照，事务内写入 `monitor_alert_history`。对新 firing 与 resolved 告警收集通知目标（alert_id、alertname、severity、instance、labels、event_type）。
 2. **入队**：与历史转态同事务记录 `monitor_notification_intent(alert_id,event_type)`，提交后响应前检查维护及策略。普通事件无可投递媒介不建事件；命中维护则原子创建事件与抑制快照。事件按 `{alert_id}:{event_type}` 唯一键去重，入队完成或确认无需通知才清理意图。webhook 不等待 SMTP。API 角色启动时恢复未完成意图/事件，随后每 30 秒扫描待办，含超过六分钟未更新的 `pending`/`sending`。
 3. **匹配（`matchedPolicyMedias`）**：加载策略树 → 合并 alertname/severity/instance 便捷键进 labels → `alertScopeNodes` 解析告警主机的服务树归属节点集合 → 策略树路由 → 事件开关判断 → 出口媒介按 `enabled=TRUE AND id IN (...)` 过滤，同时返回生效的接收组限制（nil=不限组）。
 4. **发送（提交事务后的 goroutine，异步）**：`dispatchAlertNotificationEvent` 循环调用 `sendAlertNotificationEvent`：
@@ -207,7 +203,7 @@ POST `create/`、`update/`、`cancel/`、`end/`、`batch-delete/`（`{"ids":[...
 #### P2 单告警链路（告警详情）
 
 - `fronted/src/views/monitor/alerts/index.vue` 的历史/当前告警"查看日志"入口打开"通知链路"弹窗，调用 `getAlertNotificationChain(record.record.id / history_id)`（即告警历史 id）。
-- `GET /monitor/targets/prometheus/alerts/` 批量为 firing 行关联通知摘要：复用 webhook 的完整标签指纹，只接受当次 `activeAt` 到实时快照时刻之间唯一的本地 firing 历史行。Webhook `startsAt` 是进入 firing 的时间，可晚于 `activeAt`，因此不要求两者相等。
+- `GET /monitor/current-alerts/` 批量为 firing 行关联通知摘要：复用 webhook 的完整标签指纹，只接受当次 `activeAt` 到实时快照时刻之间唯一的本地 firing 历史行。Webhook `startsAt` 是进入 firing 的时间，可晚于 `activeAt`，因此不要求两者相等。
 - 当前行已关联但无通知事件时显示「暂无通知记录」；找不到唯一记录时显示「未关联历史记录」。数据库查询失败时仍展示实时告警，操作列显示「通知状态查询失败」，不会把故障当作无通知记录。
 - 弹窗最终逻辑：
   - 顶部三列 descriptions 告警摘要（alertname / labels.instance / state tag）；`summary_issues` 非空时置顶黄色 `a-alert`。

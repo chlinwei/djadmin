@@ -56,6 +56,7 @@
             :options="ruleStateOptions" :getPopupContainer="getPopupContainer" style="width: 120px" />
         </div>
         <a-table size="small" row-key="id" :columns="visibleColumns" :data-source="visibleRules" :loading="loading"
+          :pagination="pagination" @change="onTableChange"
           :scroll="{ x: selectedGroup ? 1100 : 1230 }"
           :locale="{ emptyText: groups.length ? '没有匹配的规则' : '请先新增规则组' }">
           <template #bodyCell="{ column, record }">
@@ -167,6 +168,7 @@ import { checkPermission } from '@/directives/permission/permission'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { fetchAllPages } from '@/util/fetchAllPages'
+import { createPagination } from '@/util/tableStyle'
 import { getApplicationList } from '@/api/assets/application'
 import {
   deleteManagedAlertGroups, deleteManagedAlertRules, getManagedAlertRules, publishManagedAlertRules,
@@ -234,6 +236,18 @@ const visibleRules = computed(() => {
     && (!ruleSeverity.value || rule.severity === ruleSeverity.value)
     && (!ruleEnabled.value || rule.enabled === (ruleEnabled.value === 'enabled')))
 })
+const pagination = reactive(createPagination())
+watch([selectedGroupId, ruleKeyword, ruleSeverity, ruleEnabled], () => {
+  pagination.current = 1
+})
+watch(() => visibleRules.value.length, (total) => {
+  pagination.total = total
+  pagination.current = Math.min(pagination.current, Math.max(1, Math.ceil(total / pagination.pageSize)))
+})
+function onTableChange({ current, pageSize }) {
+  pagination.current = current
+  pagination.pageSize = pageSize
+}
 const groupEditorOpen = ref(false)
 const groupDefaults = { id: '', name: '', interval_seconds: 60, scope: 'host', application_id: null }
 const groupForm = reactive({ ...groupDefaults })

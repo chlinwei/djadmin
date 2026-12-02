@@ -118,6 +118,30 @@ it('shows publication separately from the rule switch, filters rules, and switch
   }
 })
 
+it('pages locally, counts matching rules and resets the page when filtering', async () => {
+  const results = Array.from({ length: 24 }, (_, i) => ({
+    id: `rule-${i}`, group: 'default', name: `Rule ${i}`, expression: i < 21 ? 'up' : 'down', enabled: true,
+  }))
+  api.getManagedAlertRules.mockResolvedValueOnce({ data: { data: { groups: [defaultGroup], results } } })
+  const wrapper = mount(AlertRules, { global: { plugins: [Antd], stubs: { FontAwesomeIcon: true } } })
+  try {
+    await flushPromises()
+    const rows = () => wrapper.findAll('tr[data-row-key]')
+    expect(rows()).toHaveLength(10)
+    expect(wrapper.text()).toContain('共 24 条记录')
+    await wrapper.get('.ant-pagination-item-3').trigger('click')
+    expect(rows()).toHaveLength(4)
+    await wrapper.get('input[placeholder="搜索名称 / PromQL"]').setValue('up')
+    expect(wrapper.text()).toContain('共 21 条记录')
+    expect(rows()[0].attributes('data-row-key')).toBe('rule-0')
+    expect(rows()).toHaveLength(10)
+    expect(wrapper.find('.ant-pagination-options-quick-jumper').exists()).toBe(true)
+    expect(wrapper.find('.ant-pagination-options-size-changer').exists()).toBe(true)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('asks for confirmation before publishing rules', async () => {
   const wrapper = mount(AlertRules, { global: { plugins: [Antd], stubs: { FontAwesomeIcon: true, ATable: true } } })
   try {

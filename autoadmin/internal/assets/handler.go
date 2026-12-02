@@ -384,6 +384,15 @@ func (h *Handler) ListHosts(c *gin.Context) {
 	response.Paginated(c, rows, count, page.Number, page.Size)
 }
 
+func (h *Handler) HostStatistics(c *gin.Context) {
+	statistics, err := h.service.HostStatistics(c.Request.Context())
+	if err != nil {
+		respond(c, nil, err)
+		return
+	}
+	response.Success(c, statistics)
+}
+
 func (h *Handler) listHostsByAgentStatus(c *gin.Context, page pagination.Page, groupID, environmentID int64, agentStatus, ordering string) {
 	const batchSize = int32(pagination.MaxSize)
 	filtered := make([]Host, 0)

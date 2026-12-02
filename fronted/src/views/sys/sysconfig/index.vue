@@ -3,11 +3,12 @@
     <a-row class="tools" :gutter="16">
       <a-col :span="16">
         <a-input-search
-          v-model:value="filterText"
+          :value="filterText"
           placeholder="搜索参数名称 / 参数键"
           allow-clear
           enter-button
-          @search="loadConfigs"
+          @update:value="value => { filterText = value; schedule(value) }"
+          @search="submitNow"
         />
       </a-col>
       <a-col :span="8" class="right-actions">
@@ -17,7 +18,7 @@
             <a-radio-button value="changed">仅已修改</a-radio-button>
           </a-radio-group>
           <a-tooltip title="刷新">
-            <a-button type="primary" ghost class="refresh-btn" @click="loadConfigs" :disabled="loading">
+            <a-button type="primary" ghost class="refresh-btn" @click="submitNow" :disabled="loading">
               <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" :spin="loading" />
               <span>&nbsp;刷新</span>
             </a-button>
@@ -113,6 +114,7 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { useListFilter } from '@/util/listFilter'
 import { createPagination, tableLocale } from '@/util/tableStyle'
 import { message } from 'ant-design-vue'
 import { getConfigList, updateConfig, resetConfigDefault } from '@/api/sys/sysconfig'
@@ -166,7 +168,7 @@ const handleTableChange = (pager) => {
   pagination.pageSize = pager.pageSize
 }
 
-watch([filterText, valueFilter], () => {
+watch(valueFilter, () => {
   pagination.current = 1
 })
 
@@ -220,7 +222,9 @@ const formatDateTime = (value) => {
 }
 
 
+let configSequence = 0
 const loadConfigs = async () => {
+  const sequence = ++configSequence
   loading.value = true
   pagination.current = 1
   try {
@@ -228,6 +232,7 @@ const loadConfigs = async () => {
     if (filterText.value) baseParams.search = filterText.value
 
     const firstRes = await getConfigList({ ...baseParams, page: 1 })
+    if (sequence !== configSequence) return
     const firstData = firstRes.data.data
 
     // Backward compatible: some endpoints may return full array directly.
@@ -246,6 +251,7 @@ const loadConfigs = async () => {
         tasks.push(getConfigList({ ...baseParams, page }))
       }
       const responses = await Promise.all(tasks)
+      if (sequence !== configSequence) return
       responses.forEach((res) => {
         const rows = res?.data?.data?.results || []
         allRows.push(...rows)
@@ -254,11 +260,12 @@ const loadConfigs = async () => {
 
     configs.value = allRows.sort((a, b) => String(a.key || '').localeCompare(String(b.key || '')))
   } catch (error) {
-    message.error('加载失败')
+    if (sequence === configSequence) message.error('加载失败')
   } finally {
-    loading.value = false
+    if (sequence === configSequence) loading.value = false
   }
 }
+const { schedule, submitNow } = useListFilter(loadConfigs)
 
 const openEdit = (record) => {
   if (!checkPermission('sys:config:list')) return

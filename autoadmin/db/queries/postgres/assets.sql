@@ -157,6 +157,42 @@ WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
   AND (sqlc.arg(environment_id) = 0 OR h.environment_id = sqlc.arg(environment_id))
   AND (COALESCE(h.instance_name, '') LIKE sqlc.narg(pattern) OR COALESCE(h.ip, '') LIKE sqlc.narg(pattern) OR COALESCE(h.remark, '') LIKE sqlc.narg(pattern));
 
+-- name: GetHostStatisticsSummary :one
+SELECT COUNT(*) AS total_hosts,
+       COUNT(CASE WHEN COALESCE(NULLIF(s.os_id, ''), NULLIF(s.os_id_like, ''), NULLIF(s.os_type, '')) IS NOT NULL THEN 1 END) AS recognized_os_hosts
+FROM assets_host h
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id;
+
+-- name: GetHostStatisticsDistributions :many
+SELECT 'os' AS dimension,
+       COALESCE(NULLIF(s.os_id, ''), NULLIF(s.os_id_like, ''), NULLIF(s.os_type, ''), '未知') AS category,
+       COALESCE(NULLIF(s.os_version_id, ''), NULLIF(s.os_version, ''), '未识别版本') AS version,
+       COUNT(h.id) AS host_count
+FROM assets_host h
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+GROUP BY category, version
+UNION ALL
+SELECT 'kernel' AS dimension, '内核版本' AS category,
+       COALESCE(NULLIF(s.kernel_version, ''), '未知') AS version,
+       COUNT(h.id) AS host_count
+FROM assets_host h
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+GROUP BY version
+UNION ALL
+SELECT 'architecture' AS dimension, 'CPU 架构' AS category,
+       COALESCE(NULLIF(hw.architecture, ''), '未知') AS version,
+       COUNT(h.id) AS host_count
+FROM assets_host h
+LEFT JOIN assets_hosthardware hw ON hw.host_id = h.id
+GROUP BY version
+UNION ALL
+SELECT 'agent' AS dimension, 'Agent 版本' AS category,
+       COALESCE(NULLIF(s.agent_version, ''), '未知') AS version,
+       COUNT(h.id) AS host_count
+FROM assets_host h
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+GROUP BY version;
+
 -- name: ListHosts :many
 -- 列表直接带出持久化的系统/硬件快照（与 Django HostListSerializer 的 system/hardware 契约一致），
 -- 避免前端靠二阶段采集合并，agent 离线时也有上次采集值可显示。

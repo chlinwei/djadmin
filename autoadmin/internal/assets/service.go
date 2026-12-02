@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -643,6 +644,72 @@ func (s *Service) ListHosts(ctx context.Context, search string, groupID, environ
 	}
 	return result, count, translate(err)
 }
+
+func (s *Service) HostStatistics(ctx context.Context) (HostStatistics, error) {
+	summary, rows, err := s.repository.HostStatistics(ctx)
+	if err != nil {
+		return HostStatistics{}, translate(err)
+	}
+	statistics := HostStatistics{
+		TotalHosts:        summary.TotalHosts,
+		RecognizedOSHosts: summary.RecognizedOsHosts,
+		OSVersions:        make([]HostStatisticsItem, 0),
+		Kernels:           make([]HostStatisticsItem, 0),
+		Architectures:     make([]HostStatisticsItem, 0),
+		AgentVersions:     make([]HostStatisticsItem, 0),
+	}
+	for _, row := range rows {
+		category := hostStatisticsString(row.Category)
+		version := hostStatisticsString(row.Version)
+		switch row.Dimension {
+		case "os":
+			statistics.OSVersions = append(statistics.OSVersions, HostStatisticsItem{
+				Name: category, Version: version, Count: row.HostCount,
+			})
+		case "kernel":
+			statistics.Kernels = append(statistics.Kernels, HostStatisticsItem{
+				Name: version, Count: row.HostCount,
+			})
+		case "architecture":
+			statistics.Architectures = append(statistics.Architectures, HostStatisticsItem{
+				Name: version, Count: row.HostCount,
+			})
+		case "agent":
+			statistics.AgentVersions = append(statistics.AgentVersions, HostStatisticsItem{
+				Name: version, Count: row.HostCount,
+			})
+		}
+	}
+	sortHostStatisticsItems(statistics.OSVersions)
+	sortHostStatisticsItems(statistics.Kernels)
+	sortHostStatisticsItems(statistics.Architectures)
+	sortHostStatisticsItems(statistics.AgentVersions)
+	return statistics, nil
+}
+
+func hostStatisticsString(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return strings.TrimSpace(typed)
+	case []byte:
+		return strings.TrimSpace(string(typed))
+	default:
+		return ""
+	}
+}
+
+func sortHostStatisticsItems(items []HostStatisticsItem) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Count != items[j].Count {
+			return items[i].Count > items[j].Count
+		}
+		if items[i].Name != items[j].Name {
+			return items[i].Name < items[j].Name
+		}
+		return items[i].Version < items[j].Version
+	})
+}
+
 func (s *Service) GetHost(ctx context.Context, id int64) (Host, error) {
 	row, err := s.repository.GetHost(ctx, id)
 	return hostDetail(row), translate(err)

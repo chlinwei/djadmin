@@ -219,6 +219,11 @@ export const staticRouterMap = [
                 alias: ['/assets/host', '/assets/hosts/index', '/assets/host/index', '/assets'],
             },
             {
+                path: '/assets/hosts/statistics',
+                name: '主机统计',
+                component: () => import('../views/assets/host/statistics/index.vue'),
+            },
+            {
                 path: '/assets/projects',
                 name: '项目管理',
                 component: () => import('../views/assets/projects/index.vue'),

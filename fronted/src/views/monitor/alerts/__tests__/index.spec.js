@@ -54,6 +54,25 @@ describe('告警页：当前告警与历史告警的「问题」列', () => {
     vi.clearAllMocks()
   })
 
+  it('历史筛选合并关键词和标签，定时刷新不读取尚未提交的草稿', async () => {
+    const { getAlertHistories } = await import('@/api/monitor')
+    const wrapper = await mountPage()
+    vi.useFakeTimers()
+    try {
+      await wrapper.get('input[placeholder="按名称/实例搜索"]').setValue('node')
+      await wrapper.findAll('input[placeholder="label 名，如 job"]').at(-1).setValue('team')
+      await wrapper.vm.loadAlertHistory()
+      expect(getAlertHistories).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: undefined, label_key: undefined }))
+      getAlertHistories.mockClear()
+      await vi.advanceTimersByTimeAsync(350)
+      expect(getAlertHistories).toHaveBeenCalledTimes(1)
+      expect(getAlertHistories).toHaveBeenCalledWith(expect.objectContaining({ page: 1, keyword: 'node', label_key: 'team' }))
+    } finally {
+      vi.useRealTimers()
+      wrapper.unmount()
+    }
+  })
+
   describe('当前告警的通知操作', () => {
     it('distinguishes missing history from missing notifications and opens the linked notification chain', async () => {
       const { getPrometheusAlerts, getAlertNotificationChain } = await import('@/api/monitor')

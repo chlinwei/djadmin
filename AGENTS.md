@@ -23,6 +23,10 @@
 
 **删除类 API 只保留批量删除**：列表型资源一律只提供 `POST <资源前缀>/batch-delete/`（body `{"ids":[...]}`），不新增单条删除接口。全部 API/UI/文档约定见 [docs/architecture/CONVENTIONS.md](docs/architecture/CONVENTIONS.md)（含文档组织约定：新增文档前先查 README 索引，主题已存在则并入，过程性内容进 docs/plans 或 docs/archive）。
 
+## 前端列表筛选（必须遵守）
+
+普通列表按[列表筛选约定](docs/architecture/CONVENTIONS.md#list-filter)实现：输入停顿自动查询，回车或清空立即生效；本地过滤不增加请求，高成本查询保留显式提交。
+
 ## 权限隔离（必须遵守）
 
 - 面向只读用户的业务页面，必须让获准查看的角色从菜单进入并正常加载列表和详情。新增/调整页面时同步检查祖先目录、页面菜单和查询接口所需的全部查看权限；用非管理员验证「菜单可见 → 列表可读 → 详情可读、写操作被拒」，不得靠授予编辑权限解决不可见。

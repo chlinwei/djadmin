@@ -3,13 +3,14 @@
     <a-row class="tools" :gutter="16">
       <a-col :span="5">
         <a-input-search
-          v-model:value="filters.keyword"
+          :value="filters.keyword"
           class="tool-item"
           placeholder="ID / 实例名 / IP / 用户"
           allow-clear
           enter-button
           size="large"
-          @search="handleKeywordSearch"
+          @update:value="filters.keyword = $event; schedule($event)"
+          @search="submitNow"
         />
       </a-col>
       <a-col :span="5">
@@ -20,7 +21,7 @@
           allow-clear
           enter-button
           size="large"
-          @search="handleKeywordSearch"
+          @search="submitOutputKeyword"
         />
       </a-col>
       <a-col :span="6">
@@ -34,7 +35,7 @@
           :placeholder="['开始时间', '结束时间']"
           :getPopupContainer="getPopupContainer"
           @openChange="onTimeRangeOpenChange"
-          @change="handleTimeRangeChange"
+          @change="submitNow"
         />
       </a-col>
       <a-col :span="4">
@@ -46,7 +47,7 @@
           allow-clear
           size="large"
           :options="statusOptions"
-          @change="loadSessions"
+          @change="submitNow"
         />
       </a-col>
       <a-col :span="4" class="right-actions">
@@ -55,7 +56,7 @@
             <FontAwesomeIcon :icon="['fas', 'download']" />
             <span>&nbsp;{{ selectedCount > 0 ? `下载已选(${selectedCount})` : '批量下载日志' }}</span>
           </a-button>
-          <a-button size="large" type="primary" ghost class="refresh-btn" @click="reload" :disabled="loading">
+          <a-button size="large" type="primary" ghost class="refresh-btn" @click="submitNow" :disabled="loading">
             <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" :spin="loading" />
             <span>&nbsp;刷新</span>
           </a-button>
@@ -165,6 +166,7 @@ import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime, toUtcQueryISO
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import store from '@/store'
 import { createPagination, tableLocale } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
 const userTimezone = computed(() => store.state.user?.timezone || 'Asia/Shanghai')
@@ -332,7 +334,7 @@ function buildQueryParams() {
     pageNumber: pagination.current,
     pageSize: pagination.pageSize,
     keyword: filters.keyword || undefined,
-    output_keyword: filters.outputKeyword || undefined,
+    output_keyword: appliedOutputKeyword.value || undefined,
     start_time_from: toUtcQueryISOStringByUserTimezone(startTime, userTimezone.value),
     start_time_to: toUtcQueryISOStringByUserTimezone(endTime, userTimezone.value),
     status: filters.status || undefined,
@@ -344,7 +346,7 @@ function buildDownloadQueryParams() {
   const hasSelected = selectedLogIds.value.length > 0
   return {
     keyword: filters.keyword || undefined,
-    output_keyword: filters.outputKeyword || undefined,
+    output_keyword: appliedOutputKeyword.value || undefined,
     start_time_from: toUtcQueryISOStringByUserTimezone(startTime, userTimezone.value),
     start_time_to: toUtcQueryISOStringByUserTimezone(endTime, userTimezone.value),
     status: filters.status || undefined,
@@ -379,10 +381,16 @@ function buildZipFallbackName() {
   return `webssh-${timestamp}.zip`
 }
 
+// 输出全文检索只接受显式提交；分页、导出和普通筛选均复用已提交值。
+const appliedOutputKeyword = ref('')
+const { schedule, submitNow } = useListFilter(reload)
+let listRequest = 0
 async function loadSessions() {
+  const request = ++listRequest
   loading.value = true
   try {
     const res = await getAuditWebSshSessions(buildQueryParams())
+    if (request !== listRequest) return
     const payload = res.data?.data || {}
     sessions.value = payload.results || []
     clearSelection()
@@ -390,9 +398,9 @@ async function loadSessions() {
     pagination.current = payload.pageNumber || pagination.current
     pagination.pageSize = payload.pageSize || pagination.pageSize
   } catch (error) {
-    message.error(error?.message || '加载 Web SSH 审计日志失败')
+    if (request === listRequest) message.error(error?.message || '加载 Web SSH 审计日志失败')
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
@@ -403,19 +411,14 @@ function handleTableChange(pager) {
   loadSessions()
 }
 
-function handleTimeRangeChange() {
-  pagination.current = 1
-  loadSessions()
-}
-
-function handleKeywordSearch() {
-  pagination.current = 1
-  loadSessions()
+function submitOutputKeyword(value) {
+  appliedOutputKeyword.value = value
+  return submitNow()
 }
 
 function reload() {
   pagination.current = 1
-  loadSessions()
+  return loadSessions()
 }
 
 async function openSessionContent(record) {

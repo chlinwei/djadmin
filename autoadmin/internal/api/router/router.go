@@ -297,6 +297,7 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	hosts.POST("/:id/files/create-dir/", middleware.RequirePermission("assets:hosts:update"), assetsHandler.CreateWebSSHDirectory)
 	// 刷新只读取 Agent 上的当前主机事实并保存观察结果，供详情和列表展示，不是修改主机配置。
 	hosts.GET("/:id/refresh-info/", middleware.RequirePermission("assets:hosts:view"), assetsHandler.RefreshHostInfo)
+	hosts.GET("/statistics/", middleware.RequirePermission("assets:hosts:view"), assetsHandler.HostStatistics)
 	hosts.GET("/", middleware.RequirePermission("assets:hosts:view"), assetsHandler.ListHosts)
 	hosts.GET("/refresh-info/", middleware.RequirePermission("assets:hosts:view"), assetsHandler.BatchRefreshHostInfo)
 	hosts.POST("/batch-delete/", middleware.RequirePermission("assets:hosts:delete"), assetsHandler.DeleteHosts)

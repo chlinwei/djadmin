@@ -1,11 +1,11 @@
 <template>
   <section class="project-page">
     <a-row :gutter="12" class="tools">
-      <a-col flex="360px"><a-input-search v-model:value="keyword" placeholder="搜索项目、编码或业务系统" allow-clear enter-button @search="loadProjects" /></a-col>
+      <a-col flex="360px"><a-input-search :value="keyword" placeholder="搜索项目、编码或业务系统" allow-clear enter-button @update:value="value => { keyword = value; schedule(value) }" @search="submitNow" /></a-col>
       <a-col flex="auto" class="right-tools">
         <a-space>
           <a-button v-permission="'assets:applications:create'" size="large" @click="openProject()"><FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" /><span>&nbsp;新增项目</span></a-button>
-          <a-tooltip title="刷新"><a-button type="primary" ghost :loading="loading" @click="loadProjects"><FontAwesomeIcon :icon="['fas', 'arrows-rotate']" /><span>&nbsp;刷新</span></a-button></a-tooltip>
+          <a-tooltip title="刷新"><a-button type="primary" ghost :loading="loading" @click="submitNow"><FontAwesomeIcon :icon="['fas', 'arrows-rotate']" /><span>&nbsp;刷新</span></a-button></a-tooltip>
         </a-space>
       </a-col>
     </a-row>
@@ -32,6 +32,7 @@ import EnabledSwitch from '@/components/EnabledSwitch.vue'
 import { onMounted, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import { tableLocale } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { batchDeleteProjects, getProjectList } from '@/api/assets/application'
 import ProjectDialog from '../application/components/ProjectDialog.vue'
@@ -52,13 +53,16 @@ const columns = [
   { title: '操作', key: 'action', fixed: 'right', width: 120 },
 ]
 
+const { schedule, submitNow } = useListFilter(loadProjects)
+let listSequence = 0
 async function loadProjects() {
+  const sequence = ++listSequence
   loading.value = true
   try {
     const response = await getProjectList({ page: 1, page_size: 1000, search: keyword.value })
-    projects.value = response?.data?.data?.results || []
+    if (sequence === listSequence) projects.value = response?.data?.data?.results || []
   } finally {
-    loading.value = false
+    if (sequence === listSequence) loading.value = false
   }
 }
 function openProject(record = null, readOnly = false) {

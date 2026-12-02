@@ -3,8 +3,8 @@
         :title="item_assign_title" :read-only="item_id === -1 ? !canCreate : !canEdit" @initList="initList" />
     <a-row class="tools" :gutter="16">
         <a-col :span="7">
-            <a-input-search class="tool-item" v-model:value="SearchText" placeholder="全局搜索" enter-button size="large"
-                @search="onSearch" />
+            <a-input-search class="tool-item" :value="SearchText" placeholder="全局搜索" enter-button size="large"
+                allow-clear @update:value="value => { SearchText = value; schedule(value) }" @search="submitNow" />
         </a-col>
         <a-col class="AddBtn tool-item" v-permission="'assets:credentials:create'">
             <a-button size="large" @click="HandleAdd">
@@ -91,19 +91,21 @@
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import { ref, reactive } from 'vue';
 import { usePagination } from 'vue-request';
-import { computed, onMounted } from 'vue'
+import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { message } from 'ant-design-vue';
 import { createPagination, tableLocale } from '@/util/tableStyle'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
+import { useListFilter } from '@/util/listFilter'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import store from '@/store'
 import { checkPermission } from '@/directives/permission/permission'
 const canView = computed(() => checkPermission('assets:credentials:view'))
 const canEdit = computed(() => checkPermission('assets:credentials:update'))
 const canCreate = computed(() => checkPermission('assets:credentials:create'))
-const SearchText = ref('')
-const lastSearchKeyword = ref('')
+// 主机跳转携带的凭证名直接用于首个请求，不触发输入防抖。
+const SearchText = ref(String(useRoute().query.search || ''))
+const lastSearchKeyword = ref(SearchText.value)
 const rowLoadingStates = reactive({
 });
 
@@ -185,10 +187,12 @@ const formatDateTime = (value) => {
 
 const total = ref(0)
 
+let listSequence = 0
 const queryData = params => {
+    const sequence = ++listSequence
     return getCredentailList(params).then(res => {
+        if (sequence !== listSequence) return []
         if (res.data.code == 200) {
-            lastSearchKeyword.value = res.config.params.search
             total.value = res.data.data.count
             return res.data.data.results
         } else {
@@ -203,16 +207,14 @@ const queryData = params => {
 
 const {
     data: datasources,
+    params: listParams,
     run,
     loading,
     current,
     pageSize,
 } = usePagination(queryData,
     {
-        // 这里疑问？？formatResult没什么用
-        formatResult: (res) => {
-            return res.data.results
-        },
+        defaultParams: [{ page: 1, size: 10, search: lastSearchKeyword.value }],
         pagination: {currentKey: 'page', pageSizeKey: 'size' ,}
     })
 
@@ -253,7 +255,7 @@ const pagination = computed(() => createPagination(total.value, pageSize.value, 
 }))
 
 const refreshCredentialList = () => {
-    run({ page: current.value, size: pageSize.value, search: lastSearchKeyword.value })
+    run({ ...listParams.value?.[0], page: current.value, size: pageSize.value, search: lastSearchKeyword.value })
 }
 
 const initList = () => {
@@ -286,9 +288,10 @@ const handleTableChange = (page, filters, sorter) => {
     }
 };
 
-const onSearch = (keyword) => {
-    run({ size: pageSize.value, search: keyword })
-}
+const { schedule, submitNow } = useListFilter(() => {
+    lastSearchKeyword.value = SearchText.value
+    run({ ...listParams.value?.[0], page: 1, size: pageSize.value, search: lastSearchKeyword.value })
+})
 
 const onSelectChange = selectedRowKeys => {
     state.selectedRowKeys = selectedRowKeys;
@@ -385,16 +388,6 @@ const HandleAdd = () => {
     itemAssignVisible.value = true
     item_assign_title.value = "创建凭证"
 }
-
-// 从主机列表点击凭证名跳转过来时，自动按凭证名搜索定位
-const route = useRoute()
-onMounted(() => {
-    const keyword = route.query.search
-    if (keyword) {
-        SearchText.value = String(keyword)
-        onSearch(SearchText.value)
-    }
-})
 
 </script>
 <style scoped>

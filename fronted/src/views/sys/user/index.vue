@@ -11,8 +11,8 @@
 
     <a-row class="tools" :gutter="16">
         <a-col :span="7">
-            <a-input-search class="tool-item" v-model:value="SearchText" placeholder="用户名/手机号/备注" enter-button size="large"
-                @search="onSearch" />
+            <a-input-search class="tool-item" :value="SearchText" placeholder="用户名/手机号/备注" enter-button size="large"
+                allow-clear @update:value="value => { SearchText = value; schedule(value) }" @search="submitNow" />
         </a-col>
     <a-col class="AddBtn tool-item" v-permission.remove="'system:users:create'">
       <a-button size="large" @click="HandleAddUser">
@@ -122,6 +122,7 @@ import { createPagination, tableLocale } from '@/util/tableStyle'
 import { changeUserStatus } from '@/api/user/index.js';
 import { message } from 'ant-design-vue';
 import { openDeleteConfirm } from '@/util/deleteConfirm'
+import { useListFilter } from '@/util/listFilter'
 import Dialog from '@/views/sys/user/components/Dialog.vue';
 import RoleAssign from '@/views/sys/user/components/RoleAssign.vue';
 import UserNotificationChain from '@/views/monitor/alerts/UserNotificationChain.vue';
@@ -169,14 +170,14 @@ const formatDateTime = (value) => {
     }
 }
 
-var lastSearchKeyword = null
+let lastSearchKeyword = ''
 const onChangeStatus = async (checked, id) => {
     if (user_status.value || statusUpdating[id]) return
     statusUpdating[id] = true
     try {
         const result = await changeUserStatus(id, checked ? 1 : 0)
         if (result.data.code !== 200) throw new Error(result.data.msg || '状态修改失败')
-        await runAsync({ page: current.value, size: pageSize.value, search: lastSearchKeyword })
+        await runAsync({ ...listParams.value?.[0], page: current.value, size: pageSize.value, search: lastSearchKeyword })
         message.success("状态修改成功")
     } catch (error) {
         message.error(error?.message || '状态修改失败')
@@ -186,10 +187,12 @@ const onChangeStatus = async (checked, id) => {
 }
 const total = ref(1)
 
+let listSequence = 0
 const queryData = params => {
+    const sequence = ++listSequence
     return getUserList(params).then(res => {
+        if (sequence !== listSequence) return []
         if (res.data.code == 200) {
-            lastSearchKeyword = res.config.params.search
             total.value = res.data.data.count
             return res.data.data.results
 
@@ -229,6 +232,7 @@ const openDeleteUserConfirm = (record) => {
 
 const {
     data: users,
+    params: listParams,
     run,
     runAsync,
     loading,
@@ -236,11 +240,6 @@ const {
     pageSize,
 } = usePagination(queryData,
     {
-        // 这里疑问？？formatResult没什么用
-        formatResult: (res) => {
-            console.log("fdsfdaf")
-            return "hello"
-        },
         pagination: { currentKey: 'page', pageSizeKey: 'size' }
     })
 
@@ -274,9 +273,10 @@ const handleTableChange = (page, filters, sorter) => {
     }
 };
 
-const onSearch = (keyword) => {
-    run({ size: pageSize.value, search:keyword })
-}
+const { schedule, submitNow } = useListFilter(() => {
+    lastSearchKeyword = SearchText.value
+    run({ ...listParams.value?.[0], page: 1, size: pageSize.value, search: lastSearchKeyword })
+})
 
 const title = ref("")
 const user_id = ref(-1)
@@ -289,7 +289,7 @@ const openUser = (record) => {
     user_id.value = record.id
 }
 const HandleInitUserList = (res) => {
-    run({ page: current, size: pageSize.value, search: lastSearchKeyword })
+    run({ ...listParams.value?.[0], page: current.value, size: pageSize.value, search: lastSearchKeyword })
 }
 // 新增用户
 const HandleAddUser = () => {

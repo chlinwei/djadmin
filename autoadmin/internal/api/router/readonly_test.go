@@ -229,6 +229,60 @@ func TestActionPermissionsReachHandlersWithoutAdmin(t *testing.T) {
 	}
 }
 
+func TestHostStatisticsRequiresHostViewPermission(t *testing.T) {
+	database, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	tokens := identity.NewTokenManager("host-statistics-permission", time.Hour)
+	engine, err := New(database, tokens, []string{"*"}, nil, "", "host-statistics-permission")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawToken, err := tokens.Issue(7, "operator", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/assets/hosts/statistics/", nil)
+	request.Header.Set("Authorization", rawToken)
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, request)
+	var envelope response.Envelope
+	if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode: %v, body %s", err, recorder.Body.String())
+	}
+	if recorder.Code != http.StatusOK || envelope.Code != 403 {
+		t.Fatalf("without host view permission: HTTP %d code %d, want code 403", recorder.Code, envelope.Code)
+	}
+
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\) AS total_hosts").
+		WillReturnRows(sqlmock.NewRows([]string{"total_hosts", "recognized_os_hosts"}).AddRow(0, 0))
+	mock.ExpectQuery("(?s)SELECT 'os' AS dimension.*UNION ALL.*SELECT 'agent' AS dimension").
+		WillReturnRows(sqlmock.NewRows([]string{"dimension", "category", "version", "host_count"}))
+	rawToken, err = tokens.Issue(7, "operator", []string{"assets:hosts:view"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request = httptest.NewRequest(http.MethodGet, "/assets/hosts/statistics/", nil)
+	request.Header.Set("Authorization", rawToken)
+	recorder = httptest.NewRecorder()
+	engine.ServeHTTP(recorder, request)
+	if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode: %v, body %s", err, recorder.Body.String())
+	}
+	if recorder.Code != http.StatusOK || envelope.Code != 200 {
+		t.Fatalf("with host view permission: HTTP %d code %d, want code 200", recorder.Code, envelope.Code)
+	}
+	data, ok := envelope.Data.(map[string]any)
+	if !ok || data["total_hosts"] != float64(0) {
+		t.Fatalf("unexpected host statistics payload: %#v", envelope.Data)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestConfigReadRequiresReadPermission(t *testing.T) {
 	for _, path := range []string{"/sys/configs/1/", "/sys/configs/by-key/sys.example.value/"} {
 		for _, allowed := range []bool{false, true} {

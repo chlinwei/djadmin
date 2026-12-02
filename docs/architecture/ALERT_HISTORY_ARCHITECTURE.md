@@ -67,6 +67,7 @@ HTML 邮件会转义正文并保留换行，告警值和模板内容不执行为
 - `label_key` + `label_value`：`JSON_UNQUOTE(JSON_EXTRACT(labels, '$.{key}')) = {value}` 等值匹配；label 缺失或值不等即排除。`label_value` 为空时不过滤（WHERE 短路，`label_key` 兜底为 `alertname` 安全 path）。
 - `label_key` 服务端清洗为 `[A-Za-z0-9_]`，防 JSON path 注入。
 - 过滤在 SQL 层执行（Count + List 同条件），分页计数正确；当前告警由前端按 `row.labels` 同语义过滤。
+- 历史告警的关键词与标签共用[列表筛选](CONVENTIONS.md#list-filter)提交；轮询和翻页使用已提交条件，不提前读取输入草稿。
 
 ## 双实现对齐
 

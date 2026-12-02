@@ -55,6 +55,24 @@ function hasActions() {
 }
 
 describe('参数设置操作列', () => {
+  it('忽略旧搜索的后续分页响应，不覆盖清空后的结果', async () => {
+    await loadPage()
+    let finishOldPage
+    getConfigList.mockResolvedValueOnce({ data: { data: { results: [], totalPages: 2 } } })
+      .mockImplementationOnce(() => new Promise(resolve => { finishOldPage = resolve }))
+    const input = wrapper.get('input.ant-input')
+    await input.setValue('old')
+    await input.trigger('keydown', { key: 'Enter', keyCode: 13 })
+    await flushPromises()
+    expect(getConfigList).toHaveBeenLastCalledWith({ page: 2, page_size: 30, search: 'old' })
+    await wrapper.get('.ant-input-clear-icon').trigger('click')
+    await flushPromises()
+    expect(getConfigList).toHaveBeenLastCalledWith({ page: 1, page_size: 30 })
+    finishOldPage({ data: { data: { results: [{ id: 8, key: 'old.result' }] } } })
+    await flushPromises()
+    expect(table().text()).toContain('sys.version')
+    expect(table().text()).not.toContain('old.result')
+  })
   it.each(['readonly', 'operator'])('%s 角色仅有查看权限时不显示空操作列，参数内容仍可查看', async (role) => {
     store.state.role_codes = [role]
     await loadPage()

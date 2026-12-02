@@ -169,6 +169,7 @@
               placeholder="按名称/实例搜索"
               allow-clear
               style="width: 260px"
+              @change="scheduleHistoryFilter($event.target.value)"
               @search="onHistoryFilterChange"
             />
             <a-input
@@ -176,14 +177,16 @@
               placeholder="label 名，如 job"
               allow-clear
               style="width: 160px"
-              @pressEnter="onHistoryFilterChange"
+              @change="scheduleHistoryFilter($event.target.value)"
+              @pressEnter="submitHistoryLabel"
             />
             <a-input
               v-model:value="historyLabelValue"
               placeholder="label 值（精确匹配）"
               allow-clear
               style="width: 160px"
-              @pressEnter="onHistoryFilterChange"
+              @change="scheduleHistoryFilter($event.target.value)"
+              @pressEnter="submitHistoryLabel"
             />
             <a-range-picker
               v-model:value="historyTimeRange"
@@ -424,6 +427,7 @@ import dayjs from 'dayjs'
 import { getAlertHistories, getAlertNotificationChain, getPrometheusAlerts } from '@/api/monitor'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { useKeepAliveRefreshLifecycle } from '@/util/keepAliveRefresh'
+import { useListFilter } from '@/util/listFilter'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime, toUtcQueryISOStringByUserTimezone } from '@/util/timezoneRange'
 import store from '@/store'
@@ -701,6 +705,9 @@ const historyRows = ref([])
 const historyKeyword = ref('')
 const historyLabelKey = ref('')
 const historyLabelValue = ref('')
+// 定时刷新与翻页只读上一次已提交的文本，不提前发送输入中的标签条件。
+const appliedHistoryText = reactive({ keyword: '', label_key: '', label_value: '' })
+let historyRequest = 0
 const historyState = ref('all')
 const historySeverity = ref('all')
 const historyNotificationStatus = ref('all')
@@ -888,9 +895,9 @@ function buildHistoryQueryParams() {
   return {
     page: historyPagination.current,
     page_size: historyPagination.pageSize,
-    keyword: historyKeyword.value || undefined,
-    label_key: historyLabelKey.value.trim() || undefined,
-    label_value: historyLabelValue.value.trim() || undefined,
+    keyword: appliedHistoryText.keyword || undefined,
+    label_key: appliedHistoryText.label_key || undefined,
+    label_value: appliedHistoryText.label_value || undefined,
     state: historyState.value !== 'all' ? historyState.value : undefined,
     severity: historySeverity.value !== 'all' ? historySeverity.value : undefined,
     notification_status: historyNotificationStatus.value !== 'all' ? historyNotificationStatus.value : undefined,
@@ -902,27 +909,39 @@ function buildHistoryQueryParams() {
 }
 
 async function loadAlertHistory() {
+  const request = ++historyRequest
   historyLoading.value = true
   historyLoadError.value = ''
   try {
     const res = await getAlertHistories(buildHistoryQueryParams())
+    if (request !== historyRequest) return
     const payload = parseApiData(res)
     historyRows.value = Array.isArray(payload.results) ? payload.results : []
     historyPagination.total = payload.count || 0
     historyPagination.current = payload.pageNumber || historyPagination.current
   } catch (error) {
+    if (request !== historyRequest) return
     historyLoadError.value = error?.response?.data?.msg || error?.message || '加载历史告警失败'
     message.warning(historyLoadError.value)
     historyRows.value = []
   } finally {
-    historyLoading.value = false
-    lastRefreshAt.value = new Date()
+    if (request === historyRequest) {
+      historyLoading.value = false
+      lastRefreshAt.value = new Date()
+    }
   }
 }
 
-function onHistoryFilterChange() {
+const { schedule: scheduleHistoryFilter, submitNow: onHistoryFilterChange } = useListFilter(() => {
+  appliedHistoryText.keyword = historyKeyword.value.trim()
+  appliedHistoryText.label_key = historyLabelKey.value.trim()
+  appliedHistoryText.label_value = historyLabelValue.value.trim()
   historyPagination.current = 1
-  loadAlertHistory()
+  return loadAlertHistory()
+})
+
+function submitHistoryLabel(event) {
+  if (!event.isComposing && !event.target?.composing) return onHistoryFilterChange()
 }
 
 function onHistoryTimeRangeChange(dates) {
@@ -972,12 +991,6 @@ function restartRefreshTimer() {
 watch(() => autoRefreshEnabled.value, restartRefreshTimer)
 watch(() => refreshIntervalSeconds.value, restartRefreshTimer)
 watch(() => activeTabKey.value, restartRefreshTimer)
-watch([historyLabelKey, historyLabelValue], (newValue, oldValue) => {
-  // 输入变化不主动刷接口（统一回车/其他筛选触发）；但清空时立即刷新。
-  if ((newValue[0] === '' && oldValue[0] !== '') || (newValue[1] === '' && oldValue[1] !== '')) {
-    onHistoryFilterChange()
-  }
-})
 
 watch([keyword, stateFilter, severityFilter, notificationFilter, labelFilterKey, labelFilterValue], () => {
   currentPagination.current = 1

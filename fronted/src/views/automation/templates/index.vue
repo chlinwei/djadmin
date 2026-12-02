@@ -4,18 +4,19 @@
       <a-col :span="16">
         <a-space>
           <a-input-search
-            v-model:value="keyword"
+            :value="keyword"
             placeholder="搜索模板名称"
             allow-clear
             enter-button
-            @search="loadTemplates(true)"
+            @update:value="keyword = $event; schedule($event)"
+            @search="submitNow"
           />
           <a-select
             v-model:value="categoryFilter"
             :options="categoryFilterOptions"
             style="width: 200px"
             :getPopupContainer="getPopupContainer"
-            @change="loadTemplates(true)"
+            @change="submitNow"
           />
         </a-space>
       </a-col>
@@ -241,6 +242,7 @@
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { createPagination, tableLocale } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 import { message } from 'ant-design-vue'
 import { UploadOutlined } from '@ant-design/icons-vue'
 import { useRoute } from 'vue-router'
@@ -432,7 +434,10 @@ function syncTemplateLineNumberScroll(event) {
   lineNumberGutterRef.value.scrollTop = event.target.scrollTop
 }
 
+const { schedule, submitNow } = useListFilter(() => loadTemplates(true))
+let listRequest = 0
 async function loadTemplates(resetPage = false) {
+  const request = ++listRequest
   if (resetPage) pagination.current = 1
   loading.value = true
   try {
@@ -444,13 +449,14 @@ async function loadTemplates(resetPage = false) {
     }
     if (categoryFilter.value) params.category = categoryFilter.value
     const res = await playbookConfig.list(params)
+    if (request !== listRequest) return
 
     const data = res?.data?.data || {}
     const records = Array.isArray(data.results) ? data.results : []
     rows.value = records
     pagination.total = Number(data.count || 0)
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 

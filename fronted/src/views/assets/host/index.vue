@@ -96,23 +96,25 @@
                 <a-col :span="7">
                     <a-input-search
                         class="tool-item"
-                        v-model:value="searchText"
+                        :value="searchText"
                         placeholder="实例名 / Agent ID / IP / 备注"
                         allow-clear
                         enter-button
                         size="large"
-                        @search="onSearch"
+                        @update:value="value => scheduleHostFilter('keyword', value)"
+                        @search="submitHostFilter('keyword')"
                     />
                 </a-col>
                 <a-col :span="4">
                     <a-input-search
                         class="tool-item"
-                        v-model:value="hostIdSearchText"
+                        :value="hostIdSearchText"
                         placeholder="按ID查找"
                         allow-clear
                         enter-button
                         size="large"
-                        @search="onHostIdSearch"
+                        @update:value="value => scheduleHostFilter('id', value)"
+                        @search="submitHostFilter('id')"
                     />
                 </a-col>
                 <a-col :span="5" class="tool-item">
@@ -120,7 +122,7 @@
                         v-model:value="agentStatusFilter"
                         button-style="solid"
                         size="large"
-                        @change="onAgentStatusChange"
+                        @change="submitNow"
                     >
                         <a-radio-button value="all">全部状态</a-radio-button>
                         <a-radio-button value="online">在线</a-radio-button>
@@ -146,9 +148,15 @@
                     </a-button>
                 </a-col>
                 <a-col class="tool-item" v-permission="'assets:hosts:view'">
-                    <a-button size="large" type="primary" ghost class="refresh-btn" @click="refreshList" :disabled="loading">
+                    <a-button size="large" type="primary" ghost class="refresh-btn" @click="pendingHostFilter ? submitNow() : refreshList()" :disabled="loading">
                         <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" :spin="loading" />
                         <span>&nbsp;刷新</span>
+                    </a-button>
+                </a-col>
+                <a-col class="tool-item" v-permission="'assets:hosts:view'">
+                    <a-button size="large" @click="router.push('/assets/hosts/statistics')">
+                        <FontAwesomeIcon :icon="['fas', 'chart-pie']" />
+                        <span>&nbsp;主机统计</span>
                     </a-button>
                 </a-col>
                 <a-col class="tool-item" v-permission="'assets:hosts:view'">
@@ -528,6 +536,7 @@
 
 <script setup>
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
+import { useListFilter } from '@/util/listFilter'
 defineOptions({
     name: 'host'
 })
@@ -609,6 +618,7 @@ const agentPackageUploading = ref(false)
 const agentPackageFileInputRef = ref(null)
 
 let hostListAutoRefreshTimer = null
+let hostPageActive = true
 
 const DEFAULT_HOST_LIST_REFRESH_INTERVAL_SECONDS = 5
 const MIN_HOST_LIST_REFRESH_INTERVAL_SECONDS = 3
@@ -1049,8 +1059,7 @@ const submitAgentManage = async () => {
 }
 
 const loadHostList = async ({ refreshRuntime = true } = {}) => {
-    const queryToken = Date.now()
-    hostListQueryToken.value = queryToken
+    const queryToken = ++hostListQueryToken.value
     loading.value = true
     try {
         const params = {
@@ -1111,7 +1120,7 @@ const loadHostList = async ({ refreshRuntime = true } = {}) => {
             pagination.total = 0
         }
     } finally {
-        loading.value = false
+        if (hostListQueryToken.value === queryToken) loading.value = false
     }
 }
 
@@ -1169,11 +1178,12 @@ const refreshGroups = async () => {
 const selectedGroupKeys = computed(() => [selectedGroupId.value])
 
 const selectAllGroups = async () => {
+    if (pendingHostFilter === 'id') cancelHostFilter()
     selectedGroupId.value = 0
     selectedGroupName.value = '全部分组'
     activeHostIdFilter.value = null
-    pagination.current = 1
-    await refreshList()
+    hostIdSearchText.value = ''
+    await submitNow()
 }
 
 // 右键菜单状态
@@ -1307,6 +1317,7 @@ const onGroupSelect = async (group) => {
     if (syncingRouteFilters.value) {
         return
     }
+    cancelHostFilter()
     selectedGroupId.value = group.key
     selectedGroupName.value = group.name
     searchText.value = ''
@@ -1469,31 +1480,49 @@ const handleCancel = () => {
     dialogVisible.value = false
 }
 
-const onSearch = async () => {
-    activeSearchText.value = searchText.value.trim()
-    hostIdSearchText.value = ''
-    activeHostIdFilter.value = null
-    pagination.current = 1
-    await refreshList()
-}
-
-const onHostIdSearch = async () => {
-    const text = String(hostIdSearchText.value || '').trim()
-    if (!text) {
+// 关键词与精确 ID 互斥，两个输入共用计时器，最后编辑的字段生效。
+let pendingHostFilter = null
+const validHostIdText = (text) => !text || (/^\d+$/.test(text) && Number.isSafeInteger(Number(text)) && Number(text) > 0)
+const { schedule, submitNow, cancel: cancelScheduledFilter } = useListFilter(async () => {
+    const field = pendingHostFilter
+    pendingHostFilter = null
+    if (field === 'keyword') {
+        activeSearchText.value = searchText.value.trim()
+        hostIdSearchText.value = ''
         activeHostIdFilter.value = null
-    } else if (!/^\d+$/.test(text) || Number(text) <= 0) {
-        message.warning('请输入有效的主机ID（正整数）')
-        return
-    } else {
-        activeHostIdFilter.value = Number(text)
+    } else if (field === 'id') {
+        const text = hostIdSearchText.value.trim()
+        if (!validHostIdText(text)) {
+            message.warning('请输入有效的主机ID（正整数）')
+            return
+        }
+        activeHostIdFilter.value = text ? Number(text) : null
+        searchText.value = ''
+        activeSearchText.value = ''
     }
-    searchText.value = ''
-    activeSearchText.value = ''
     pagination.current = 1
     await refreshList()
+})
+const scheduleHostFilter = (field, value) => {
+    if (field === 'id') {
+        hostIdSearchText.value = value
+        // 输入中的非法 ID 不发请求；只有显式提交才提示校验错误。
+        if (!validHostIdText(value.trim())) return cancelHostFilter()
+    } else searchText.value = value
+    pendingHostFilter = field
+    schedule(value)
+}
+const submitHostFilter = (field) => {
+    pendingHostFilter = field
+    return submitNow()
+}
+const cancelHostFilter = () => {
+    pendingHostFilter = null
+    cancelScheduledFilter()
 }
 
 const resetAllFilters = async () => {
+    cancelHostFilter()
     searchText.value = ''
     activeSearchText.value = ''
     hostIdSearchText.value = ''
@@ -1510,11 +1539,6 @@ const resetAllFilters = async () => {
         await router.replace({ path: route.path, query: {} })
         return
     }
-    await refreshList()
-}
-
-const onAgentStatusChange = async () => {
-    pagination.current = 1
     await refreshList()
 }
 
@@ -1639,6 +1663,7 @@ const router = useRouter()
 const route = useRoute()
 
 const applyRouteFilters = async () => {
+    cancelHostFilter()
     syncingRouteFilters.value = true
     const initialHostId = Number(route.query.host_id || 0)
     const normalizedHostId = Number.isInteger(initialHostId) && initialHostId > 0 ? initialHostId : 0
@@ -1689,7 +1714,14 @@ const formatDateTime = (value) => {
     return formatDateTimeWithTimezone(value, formatTimeWithTimezone, store.state.user?.timezone || 'Asia/Shanghai')
 }
 
-useKeepAliveRefreshLifecycle(startHostListAutoRefresh, stopHostListAutoRefresh)
+function pauseHostPolling() {
+    hostPageActive = false
+    stopHostListAutoRefresh()
+}
+useKeepAliveRefreshLifecycle(() => {
+    hostPageActive = true
+    startHostListAutoRefresh()
+}, pauseHostPolling)
 
 async function loadEnvironmentOptions() {
     try {
@@ -1699,10 +1731,11 @@ async function loadEnvironmentOptions() {
 }
 
 onMounted(async () => {
+    document.addEventListener('click', closeGroupContextMenu)
     await loadHostListRefreshIntervalConfig()
     await loadGroups()
-    startHostListAutoRefresh()
-    document.addEventListener('click', closeGroupContextMenu)
+    // 离开页面时首屏配置请求可能尚未完成，不要在后台重新启动轮询。
+    if (hostPageActive) startHostListAutoRefresh()
 })
 
 watch(
@@ -1714,7 +1747,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
-    stopHostListAutoRefresh()
+    pauseHostPolling()
     document.removeEventListener('click', closeGroupContextMenu)
 })
 </script>

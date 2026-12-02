@@ -141,7 +141,7 @@ import { listAgentPackages } from '@/api/assets/agentPackage.js'
 import * as hostGroupApi from '@/api/assets/hostgroup/index.js'
 import store from '@/store'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
-import { Button, Col, Empty, Row, Spin, Table, Tooltip, message } from 'ant-design-vue'
+import { Button, Col, Empty, Input, Row, Spin, Table, Tooltip, message } from 'ant-design-vue'
 import permission from '@/directives/permission'
 import HostPage from './index.vue'
 
@@ -153,6 +153,38 @@ const flushPromises = async () => {
 describe('Host Agent 凭证安装与主机编辑保存', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it('主机关键词和精确 ID 共用防抖，非法 ID 不查询，清空即时恢复', async () => {
+    const wrapper = mount(HostPage, {
+      global: {
+        components: { AInputSearch: Input.Search },
+        stubs: { Dialog: true, FontAwesomeIcon: true },
+        directives: { permission: () => {} },
+      },
+    })
+    try {
+      await flushPromises()
+      vi.useFakeTimers()
+      hostApi.getHostList.mockClear()
+      const state = wrapper.vm.$.setupState
+      state.pagination.current = 3
+      const keyword = wrapper.get('input[placeholder*="Agent ID"]')
+      const id = wrapper.get('input[placeholder="按ID查找"]')
+      await keyword.setValue('stale')
+      await id.setValue('bad')
+      await vi.advanceTimersByTimeAsync(350)
+      expect(hostApi.getHostList).not.toHaveBeenCalled()
+      await id.setValue('42')
+      await vi.advanceTimersByTimeAsync(350)
+      expect(hostApi.getHostList.mock.calls.map(([p]) => [p.page, p.host_id, p.search])).toEqual([[1, 42, '']])
+      await keyword.setValue('host')
+      await keyword.trigger('keydown', { key: 'Enter', keyCode: 13 })
+      await vi.advanceTimersByTimeAsync(350)
+      expect(hostApi.getHostList.mock.calls.map(([p]) => [p.host_id, p.search])).toEqual([[42, ''], [undefined, 'host']])
+      await wrapper.get('.host-list-panel .ant-input-clear-icon').trigger('click')
+      expect(hostApi.getHostList.mock.calls.map(([p]) => p.search)).toEqual(['', 'host', ''])
+    } finally { wrapper.unmount(); vi.useRealTimers() }
   })
 
   it.each([false, true])('缓存切换后监控入口在管理权限=%s 时保持默认弹层、顶部提示和可点击行为', async (canUpdate) => {

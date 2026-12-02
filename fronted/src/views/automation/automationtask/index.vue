@@ -1,7 +1,7 @@
 <template>
   <div class="automation-page">
     <TaskListCard
-      v-model:taskKeyword="taskKeyword"
+      :task-keyword="taskKeyword"
       :task-loading="taskLoading"
       :playbook-loading="playbookLoading"
       :task-columns="taskColumns"
@@ -15,7 +15,8 @@
       :format-env-var-cell="formatEnvVarCell"
       :format-env-var-cell-full-text="formatEnvVarCellFullText"
       :format-update-time="formatUpdateTime"
-      @search="loadTasks(true)"
+      @update:taskKeyword="taskKeyword = $event; schedule($event)"
+      @search="submitNow"
       @create="openCreateModal"
       @reload="reloadAll"
       @table-change="handleTaskTableChange"
@@ -87,6 +88,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { createPagination } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 import { message } from 'ant-design-vue'
 import { useRoute, useRouter } from 'vue-router'
 import { formatTimeWithTimezone } from '@/util/timezone'
@@ -295,7 +297,10 @@ async function loadInventories() {
     .map((item) => ({ value: item.id, label: item.name }))
 }
 
+const { schedule, submitNow } = useListFilter(() => loadTasks(true))
+let taskRequest = 0
 async function loadTasks(resetPage = false) {
+  const request = ++taskRequest
   if (resetPage) {
     taskPagination.current = 1
   }
@@ -310,23 +315,24 @@ async function loadTasks(resetPage = false) {
       search: exactTaskId > 0 ? undefined : (normalizedKeyword || undefined),
       task_id: exactTaskId > 0 ? String(exactTaskId) : undefined,
     })
+    if (request !== taskRequest) return
     const data = res?.data?.data || {}
     tasks.value = data.results || []
     taskPagination.total = data.count || 0
   } finally {
-    taskLoading.value = false
+    if (request === taskRequest) taskLoading.value = false
   }
 }
 
-async function openTaskFromRouteQuery() {
+async function initializeTaskList() {
   const rawTaskId = Array.isArray(route.query.task_id) ? route.query.task_id[0] : route.query.task_id
   const taskId = Number(rawTaskId)
   if (!Number.isInteger(taskId) || taskId <= 0) {
-    return
+    return loadTasks(true)
   }
 
   taskKeyword.value = String(taskId)
-  await loadTasks(true)
+  await submitNow()
 
   await openEditModal({ id: taskId })
 
@@ -863,9 +869,6 @@ onBeforeUnmount(() => {
   clearTaskLimitPrecheckTimer()
 })
 
-onMounted(async () => {
-  await loadTasks(true)
-  await openTaskFromRouteQuery()
-})
+onMounted(initializeTaskList)
 </script>
 <style scoped src="./style.css"></style>

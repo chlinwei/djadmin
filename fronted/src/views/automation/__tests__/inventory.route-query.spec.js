@@ -7,6 +7,7 @@ import store from '@/store'
 import permission from '@/directives/permission/index.js'
 
 const routeState = reactive({
+  path: '/sys/automation/inventory',
   query: {},
 })
 

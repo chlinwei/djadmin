@@ -2597,6 +2597,91 @@ func (q *Queries) GetHostRuntimeFingerprint(ctx context.Context, hostID int64) (
 	return static_fingerprint, err
 }
 
+const getHostStatisticsDistributions = `-- name: GetHostStatisticsDistributions :many
+SELECT 'os' AS dimension,
+       COALESCE(NULLIF(s.os_id, ''), NULLIF(s.os_id_like, ''), NULLIF(s.os_type, ''), '未知') AS category,
+       COALESCE(NULLIF(s.os_version_id, ''), NULLIF(s.os_version, ''), '未识别版本') AS version,
+       COUNT(h.id) AS host_count
+FROM assets_host h
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+GROUP BY category, version
+UNION ALL
+SELECT 'kernel' AS dimension, '内核版本' AS category,
+       COALESCE(NULLIF(s.kernel_version, ''), '未知') AS version,
+       COUNT(h.id) AS host_count
+FROM assets_host h
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+GROUP BY version
+UNION ALL
+SELECT 'architecture' AS dimension, 'CPU 架构' AS category,
+       COALESCE(NULLIF(hw.architecture, ''), '未知') AS version,
+       COUNT(h.id) AS host_count
+FROM assets_host h
+LEFT JOIN assets_hosthardware hw ON hw.host_id = h.id
+GROUP BY version
+UNION ALL
+SELECT 'agent' AS dimension, 'Agent 版本' AS category,
+       COALESCE(NULLIF(s.agent_version, ''), '未知') AS version,
+       COUNT(h.id) AS host_count
+FROM assets_host h
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+GROUP BY version
+`
+
+type GetHostStatisticsDistributionsRow struct {
+	Dimension string      `json:"dimension"`
+	Category  interface{} `json:"category"`
+	Version   interface{} `json:"version"`
+	HostCount int64       `json:"host_count"`
+}
+
+func (q *Queries) GetHostStatisticsDistributions(ctx context.Context) ([]GetHostStatisticsDistributionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, getHostStatisticsDistributions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GetHostStatisticsDistributionsRow{}
+	for rows.Next() {
+		var i GetHostStatisticsDistributionsRow
+		if err := rows.Scan(
+			&i.Dimension,
+			&i.Category,
+			&i.Version,
+			&i.HostCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getHostStatisticsSummary = `-- name: GetHostStatisticsSummary :one
+SELECT COUNT(*) AS total_hosts,
+       COUNT(CASE WHEN COALESCE(NULLIF(s.os_id, ''), NULLIF(s.os_id_like, ''), NULLIF(s.os_type, '')) IS NOT NULL THEN 1 END) AS recognized_os_hosts
+FROM assets_host h
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+`
+
+type GetHostStatisticsSummaryRow struct {
+	TotalHosts        int64 `json:"total_hosts"`
+	RecognizedOsHosts int64 `json:"recognized_os_hosts"`
+}
+
+func (q *Queries) GetHostStatisticsSummary(ctx context.Context) (GetHostStatisticsSummaryRow, error) {
+	row := q.db.QueryRowContext(ctx, getHostStatisticsSummary)
+	var i GetHostStatisticsSummaryRow
+	err := row.Scan(&i.TotalHosts, &i.RecognizedOsHosts)
+	return i, err
+}
+
 const getHostSystem = `-- name: GetHostSystem :one
 SELECT os_type,os_version,kernel_version,hostname,agent_version,timezone_name,utc_offset,collector_source
 FROM assets_hostsystem WHERE host_id = $1 LIMIT 1

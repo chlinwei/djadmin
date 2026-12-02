@@ -5,11 +5,12 @@
         <a-space wrap>
           <a-input-search
             class="tool-item"
-            v-model:value="filterText"
+            :value="filterText"
             placeholder="搜索任务名称 / 任务编码"
             allow-clear
             enter-button
-            @search="reload"
+            @update:value="value => { filterText = value; schedule(value) }"
+            @search="submitNow"
             style="width: 280px"
           />
           <a-select
@@ -19,7 +20,7 @@
             allow-clear
             placeholder="启用状态"
             style="width: 120px"
-            @change="reload"
+            @change="submitNow"
           />
           <a-select
             v-model:value="filterRunning"
@@ -28,14 +29,14 @@
             allow-clear
             placeholder="运行状态"
             style="width: 120px"
-            @change="reload"
+            @change="submitNow"
           />
         </a-space>
       </a-col>
       <a-col class="right-actions">
         <a-space>
           <a-tooltip title="刷新">
-            <a-button type="primary" ghost :disabled="loading" @click="reload">
+            <a-button type="primary" ghost :disabled="loading" @click="submitNow">
               <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" :spin="loading" />
               <span>&nbsp;刷新</span>
             </a-button>
@@ -337,6 +338,7 @@ import { createPagination, tableLocale } from '@/util/tableStyle'
 import { message } from 'ant-design-vue'
 import { useRouter } from 'vue-router'
 import { useKeepAliveRefreshLifecycle } from '@/util/keepAliveRefresh'
+import { useListFilter } from '@/util/listFilter'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { getTaskList, getTaskLogList, enableTask, disableTask, updateTask, runTaskNow, getTaskStatus } from '@/api/sys/scheduler'
 import { getConfigByKey, CONFIG_KEYS } from '@/api/sys/sysconfig'
@@ -517,10 +519,13 @@ const formatTimeDisplay = (timeValue) => {
   }
 }
 
+let taskSequence = 0
+let appliedKeyword = ''
 const loadTasks = () => {
+  const sequence = ++taskSequence
   loading.value = true
   const params = {
-    search: filterText.value,
+    search: appliedKeyword,
     page: pagination.current,
     page_size: pagination.pageSize,
   }
@@ -534,8 +539,9 @@ const loadTasks = () => {
   if (ordering) {
     params.ordering = ordering
   }
-  getTaskList(params)
+  return getTaskList(params)
     .then((res) => {
+      if (sequence !== taskSequence) return
       const data = res?.data?.data
       if (data && typeof data === 'object') {
         tasks.value = data.results || data || []
@@ -546,12 +552,13 @@ const loadTasks = () => {
       }
     })
     .catch((error) => {
+      if (sequence !== taskSequence) return
       message.error('加载定时任务列表失败: ' + (error.message || '未知错误'))
       tasks.value = []
       pagination.total = 0
     })
     .finally(() => {
-      loading.value = false
+      if (sequence === taskSequence) loading.value = false
     })
 }
 
@@ -602,10 +609,11 @@ const loadLogs = (taskId) => {
     })
 }
 
-const reload = () => {
+const { schedule, submitNow } = useListFilter(() => {
+  appliedKeyword = filterText.value
   pagination.current = 1
-  loadTasks()
-}
+  return loadTasks()
+})
 
 const handleTableChange = (paginationInfo, _filters, sorter) => {
   pagination.current = paginationInfo.current
@@ -866,12 +874,13 @@ const startPollingTaskStatus = (taskId, taskName, hideLoading) => {
     }
     
     try {
+      const sequence = taskSequence
       const res = await getTaskStatus(taskId)
       const taskData = res.data.data
       
       // Find and update the task in the table
       const task = tasks.value.find(t => t.id === taskId)
-      if (task) {
+      if (task && sequence === taskSequence) {
         task.is_running = taskData.is_running
         task.is_pending = taskData.is_pending
         task.execution_status = taskData.execution_status

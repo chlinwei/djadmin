@@ -552,6 +552,8 @@ type Querier interface {
 	GetHostHardware(ctx context.Context, hostID int64) (GetHostHardwareRow, error)
 	GetHostRuntime(ctx context.Context, hostID int64) (GetHostRuntimeRow, error)
 	GetHostRuntimeFingerprint(ctx context.Context, hostID int64) (string, error)
+	GetHostStatisticsDistributions(ctx context.Context) ([]GetHostStatisticsDistributionsRow, error)
+	GetHostStatisticsSummary(ctx context.Context) (GetHostStatisticsSummaryRow, error)
 	GetHostSystem(ctx context.Context, hostID int64) (GetHostSystemRow, error)
 	GetHostTargetIdentity(ctx context.Context, id int64) (GetHostTargetIdentityRow, error)
 	GetInspectionExecutionForUpdate(ctx context.Context, id int64) (GetInspectionExecutionForUpdateRow, error)

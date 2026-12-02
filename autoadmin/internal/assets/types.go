@@ -115,6 +115,21 @@ type Host struct {
 	KernelVersion         *string           `json:"kernel_version"`
 }
 
+type HostStatistics struct {
+	TotalHosts        int64                `json:"total_hosts"`
+	RecognizedOSHosts int64                `json:"recognized_os_hosts"`
+	OSVersions        []HostStatisticsItem `json:"os_versions"`
+	Kernels           []HostStatisticsItem `json:"kernels"`
+	Architectures     []HostStatisticsItem `json:"architectures"`
+	AgentVersions     []HostStatisticsItem `json:"agent_versions"`
+}
+
+type HostStatisticsItem struct {
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+	Count   int64  `json:"count"`
+}
+
 type ProjectInput struct {
 	Name    string  `json:"name"`
 	Code    string  `json:"code"`

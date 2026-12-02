@@ -1,11 +1,11 @@
 <template>
   <section class="environment-page">
     <a-row :gutter="12" class="tools">
-      <a-col flex="360px"><a-input-search v-model:value="keyword" placeholder="搜索环境、编码" allow-clear enter-button @search="loadEnvironments" /></a-col>
+      <a-col flex="360px"><a-input-search :value="keyword" placeholder="搜索环境、编码" allow-clear enter-button @update:value="value => { keyword = value; schedule(value) }" @search="submitNow" /></a-col>
       <a-col flex="auto" class="right-tools">
         <a-space>
           <a-button v-permission="'assets:applications:create'" size="large" @click="openEnvironment()"><FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" /><span>&nbsp;新增环境</span></a-button>
-          <a-tooltip title="刷新"><a-button type="primary" ghost :loading="loading" @click="loadEnvironments"><FontAwesomeIcon :icon="['fas', 'arrows-rotate']" /><span>&nbsp;刷新</span></a-button></a-tooltip>
+          <a-tooltip title="刷新"><a-button type="primary" ghost :loading="loading" @click="submitNow"><FontAwesomeIcon :icon="['fas', 'arrows-rotate']" /><span>&nbsp;刷新</span></a-button></a-tooltip>
         </a-space>
       </a-col>
     </a-row>
@@ -29,6 +29,7 @@ import EnabledSwitch from '@/components/EnabledSwitch.vue'
 import { onMounted, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import { tableLocale } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { batchDeleteBusinessEnvironments, getBusinessEnvironmentList } from '@/api/assets/application'
 import BusinessEnvironmentDialog from '../application/components/BusinessEnvironmentDialog.vue'
@@ -48,13 +49,16 @@ const columns = [
   { title: '备注', dataIndex: 'remark', key: 'remark', width: 260 },
   { title: '操作', key: 'action', fixed: 'right', width: 120 },
 ]
+const { schedule, submitNow } = useListFilter(loadEnvironments)
+let listSequence = 0
 async function loadEnvironments() {
+  const sequence = ++listSequence
   loading.value = true
   try {
     const response = await getBusinessEnvironmentList({ page: 1, page_size: 1000, search: keyword.value })
-    environments.value = response?.data?.data?.results || []
+    if (sequence === listSequence) environments.value = response?.data?.data?.results || []
   } finally {
-    loading.value = false
+    if (sequence === listSequence) loading.value = false
   }
 }
 function openEnvironment(record = null, readOnly = false) {

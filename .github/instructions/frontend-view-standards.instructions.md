@@ -140,6 +140,10 @@ Do not introduce Element Plus components in new or modified views. djadmin uses 
 - ❌ `<el-button>`, `<el-select>`, `<el-table>`, etc.
 - ✅ `<a-button>`, `<a-select>`, `<a-table>`, etc.
 
+## List Filter Submission
+
+For new or modified list filters, follow [列表筛选：不要求按回车](../../docs/architecture/CONVENTIONS.md#list-filter). Use the shared `useListFilter` for ordinary server-backed text filters (350 ms idle; Enter/search/clear without delay). Do not apply it globally to forms, local filters, or explicit expensive queries.
+
 ## Keep-Alive Polling Lifecycle
 This app caches view components via `<keep-alive>` (see `fronted/src/layout/index.vue`), so `onMounted`/`onBeforeUnmount` only fire once (first creation / final cache eviction) — they do NOT fire on tab switch. Any page that polls on an interval while visible (`setInterval`, repeated dispatch calls, etc.) must start/stop that polling using the shared composable, not `onMounted`/`onBeforeUnmount`:
 

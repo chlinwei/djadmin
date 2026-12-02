@@ -33,13 +33,13 @@ import { message } from 'ant-design-vue'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import AutomationTaskPage from '../automationtask/index.vue'
 
-async function mountPage() {
+async function mountPage(query = {}) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/sys/automation', component: AutomationTaskPage }],
   })
 
-  router.push('/sys/automation')
+  router.push({ path: '/sys/automation', query })
   await router.isReady()
   const wrapper = mount(AutomationTaskPage, {
     global: {
@@ -75,6 +75,33 @@ describe('自动化任务：模板下拉只取通用模板', () => {
     }
     wrapper.unmount()
   })
+})
+
+it('路由任务 ID 只加载一次；名称提交取消防抖，数字输入仍走精确查询', async () => {
+  automationApi.getTaskList.mockClear()
+  automationApi.getTask.mockResolvedValueOnce({ data: { data: { id: 8, name: 'eight' } } })
+  const wrapper = await mountPage({ task_id: '8' })
+  vi.useFakeTimers()
+  try {
+    const card = wrapper.getComponent({ name: 'TaskListCard' })
+    expect(automationApi.getTaskList).toHaveBeenCalledTimes(1)
+    expect(automationApi.getTaskList.mock.lastCall[0]).toMatchObject({ page: 1, task_id: '8', search: undefined })
+    automationApi.getTaskList.mockClear()
+    card.vm.$emit('update:taskKeyword', 'daily')
+    card.vm.$emit('search')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(automationApi.getTaskList).toHaveBeenCalledTimes(1)
+    expect(automationApi.getTaskList.mock.lastCall[0]).toMatchObject({ page: 1, search: 'daily', task_id: undefined })
+
+    card.vm.$emit('update:taskKeyword', '1')
+    card.vm.$emit('update:taskKeyword', '12')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(automationApi.getTaskList).toHaveBeenCalledTimes(2)
+    expect(automationApi.getTaskList.mock.lastCall[0]).toMatchObject({ page: 1, task_id: '12', search: undefined })
+  } finally {
+    wrapper.unmount()
+    vi.useRealTimers()
+  }
 })
 
 it('仅查看时从任务详情回显关联名称，不加载模板和 Inventory 候选、不预检或提交', async () => {

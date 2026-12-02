@@ -6,6 +6,10 @@ export function getHostList(params) {
     return requestUtil.get(prefix, params)
 }
 
+export function getHostStatistics() {
+    return requestUtil.get(prefix + 'statistics/')
+}
+
 export function getHostById(id) {
     return requestUtil.get(prefix + id + '/')
 }

@@ -1,25 +1,46 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { ref } from 'vue'
 import Antd, { Tooltip } from 'ant-design-vue'
 import { describe, expect, it, vi } from 'vitest'
 import CredentialPage from './index.vue'
 import { checkPermission } from '@/directives/permission/permission'
 
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
+import { getCredentailList } from '@/api/assets/credential'
+
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: { search: 'SSH' } }) }))
 vi.mock('@/util/request', () => ({ default: {} }))
 vi.mock('@/directives/permission/permission', () => ({ checkPermission: vi.fn() }))
-vi.mock('vue-request', () => ({
-  usePagination: () => ({ data: ref([{ id: 8, name: '生产 SSH' }]), current: ref(1), pageSize: ref(10), run: vi.fn() }),
+vi.mock('@/api/assets/credential', () => ({
+  getCredentailList: vi.fn(async () => ({
+    data: { code: 200, data: { results: [{ id: 8, name: '生产 SSH' }], count: 40 } },
+  })),
 }))
 const dialog = { props: ['open', 'item_id', 'readOnly'], emits: ['update:open'], template: '<div />' }
 
 describe('凭证列表入口', () => {
+  it('首个请求使用路由关键词；新搜索回到第一页并保留分页大小和排序', async () => {
+    getCredentailList.mockClear()
+    const wrapper = mount(CredentialPage, {
+      global: { plugins: [Antd], directives: { permission: () => {} }, stubs: { Dialog: dialog, FontAwesomeIcon: true } },
+    })
+    try {
+      await flushPromises()
+      expect(getCredentailList.mock.calls).toEqual([[{ page: 1, size: 10, search: 'SSH' }]])
+      wrapper.findComponent({ name: 'ATable' }).vm.$emit('change', { current: 2, pageSize: 20 }, {}, { order: 'ascend', field: 'name' })
+      await flushPromises()
+      const input = wrapper.get('input.ant-input')
+      await input.setValue('new')
+      await input.trigger('keydown', { key: 'Enter', keyCode: 13 })
+      await flushPromises()
+      expect(getCredentailList).toHaveBeenLastCalledWith({ page: 1, size: 20, search: 'new', ordering: 'name' })
+    } finally { wrapper.unmount() }
+  })
   it.each([true, false])('名称和唯一配置按钮打开相同表单，更新权限=%s', async editable => {
     checkPermission.mockImplementation(code => code === 'assets:credentials:view' || (editable && code === 'assets:credentials:update'))
     const wrapper = mount(CredentialPage, {
       global: { plugins: [Antd], directives: { permission: () => {} }, stubs: { Dialog: dialog, FontAwesomeIcon: true } },
     })
     try {
+      await flushPromises()
       const form = wrapper.findComponent(dialog)
       await wrapper.get('td a').trigger('click')
       expect(form.props()).toMatchObject({ item_id: 8, open: true, readOnly: !editable })

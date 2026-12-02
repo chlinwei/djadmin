@@ -7,8 +7,8 @@
 
     <a-row class="tools" :gutter="16">
         <a-col :span="7">
-            <a-input-search class="tool-item" v-model:value="SearchText" placeholder="角色名/权限字符/备注" enter-button size="large"
-                @search="onSearch" />
+            <a-input-search class="tool-item" :value="SearchText" placeholder="角色名/权限字符/备注" enter-button size="large"
+                allow-clear @update:value="value => { SearchText = value; schedule(value) }" @search="submitNow" />
 
         </a-col>
         <a-col class="AddBtn tool-item" v-permission.remove="'system:roles:create'">
@@ -91,6 +91,7 @@ import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import MenuAssign from '@/views/sys/role/components/MenuAssign.vue';
 import {checkPermission} from '@/directives/permission/permission'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
+import { useListFilter } from '@/util/listFilter'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import store from '@/store'
 
@@ -130,14 +131,15 @@ const formatDateTime = (value) => {
     }
 }
 
-var lastSearchKeyword = null
+let lastSearchKeyword = ''
 const total = ref(1)
 
+let listSequence = 0
 const queryData = params => {
+    const sequence = ++listSequence
     return getRoleList(params).then(res => {
-        console.log(res)
+        if (sequence !== listSequence) return []
         if (res.data.code == 200) {
-            lastSearchKeyword = res.config.params.search
             total.value = res.data.data.count
             return res.data.data.results
         } else {
@@ -179,17 +181,13 @@ const openDeleteRoleConfirm = (record) => {
 
 const {
     data: users,
+    params: listParams,
     run,
     loading,
     current,
     pageSize,
 } = usePagination(queryData,
     {
-        // 这里疑问？？formatResult没什么用
-        formatResult: (res) => {
-            console.log("fdsfdaf")
-            return "hello"
-        },
         pagination: { currentKey: 'page', pageSizeKey: 'size' }
     })
 
@@ -220,9 +218,10 @@ const handleTableChange = (page, filters, sorter) => {
     }
 };
 
-const onSearch = (keyword) => {
-    run({ size: pageSize.value, search:keyword })
-}
+const { schedule, submitNow } = useListFilter(() => {
+    lastSearchKeyword = SearchText.value
+    run({ ...listParams.value?.[0], page: 1, size: pageSize.value, search: lastSearchKeyword })
+})
 
 const title = ref("")
 const role_id = ref(-1)
@@ -237,7 +236,7 @@ const openRole = (record) => {
     role_id.value = record.id
 }
 const initList = (res) => {
-    run({ page: current, size: pageSize.value, keyword: lastSearchKeyword })
+    run({ ...listParams.value?.[0], page: current.value, size: pageSize.value, search: lastSearchKeyword })
 }
 // 新增角色
 const HandleAdd = () => {

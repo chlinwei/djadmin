@@ -7,7 +7,7 @@
 
     <a-row :gutter="12" class="tools">
       <a-col flex="360px">
-        <a-input-search v-model:value="keyword" :placeholder="searchPlaceholder" allow-clear enter-button @search="searchImmediately" />
+        <a-input-search :value="keyword" :placeholder="searchPlaceholder" allow-clear enter-button @update:value="value => { keyword = value; schedule(value) }" @search="submitNow" />
       </a-col>
       <a-col flex="auto" class="right-tools">
         <a-space>
@@ -225,6 +225,7 @@ import { InfoCircleOutlined } from '@ant-design/icons-vue'
 import store from '@/store'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { useKeepAliveRefreshLifecycle } from '@/util/keepAliveRefresh'
+import { useListFilter } from '@/util/listFilter'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { asArray } from '@/util/normalize'
 import {
@@ -334,19 +335,13 @@ const createButtonLabel = computed(() => ({ projects: '新增项目', profiles: 
 const searchPlaceholder = computed(() => ({ projects: '搜索项目、编码或业务系统', profiles: '搜索集群模型、编码或应用', applications: '搜索应用、编码或厂商', deployments: '搜索应用、版本、主机或实例' }[activeTab.value]))
 let runtimePollTimer = null
 let runtimePollInFlight = false
+let workspaceActive = true
 let reloadSequence = 0
-let searchTimer
-function searchImmediately() {
-  clearTimeout(searchTimer)
+const appliedKeyword = ref('')
+const { schedule, submitNow, cancel } = useListFilter(() => {
+  appliedKeyword.value = keyword.value
   return reload(true)
-}
-// 两个 Tab 共用搜索入口，输入暂停后查询；主动搜索取消待执行请求，避免重复发送。
-watch(keyword, () => {
-  clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => reload(true), 300)
 })
-watch(activeTab, () => clearTimeout(searchTimer))
-onBeforeUnmount(() => clearTimeout(searchTimer))
 const runtimePollIntervalMs = 10000
 const pagination = computed(() => createPagination(paginationState.total, paginationState.pageSize, { current: paginationState.current }))
 
@@ -356,7 +351,7 @@ async function reload(resetPage = false) {
   const currentSequence = ++reloadSequence
   loading.value = true
   try {
-    const params = { page: paginationState.current, page_size: paginationState.pageSize, search: keyword.value }
+    const params = { page: paginationState.current, page_size: paginationState.pageSize, search: appliedKeyword.value }
     if (requestedTab === 'deployments') {
       if (props.serviceScope.deploymentId) params.id = props.serviceScope.deploymentId
       else if (props.serviceScope.applicationServiceId) params.application_service = props.serviceScope.applicationServiceId
@@ -390,20 +385,22 @@ function stopRuntimePolling() {
 }
 function scheduleRuntimePolling() {
   stopRuntimePolling()
-  if (!canUpdate.value || activeTab.value !== 'deployments') return
+  if (!workspaceActive || !canUpdate.value || activeTab.value !== 'deployments') return
   runtimePollTimer = setInterval(() => {
     void refreshVisibleRuntimeStatuses({ background: true })
   }, runtimePollIntervalMs)
 }
 async function refreshVisibleRuntimeStatuses({ background = false } = {}) {
-  if (!canUpdate.value || activeTab.value !== 'deployments' || (background && runtimePollInFlight)) return
+  if (!workspaceActive || !canUpdate.value || activeTab.value !== 'deployments' || (background && (loading.value || runtimePollInFlight))) return
+  // 旧页的状态轮询不能覆盖用户刚提交的筛选或翻页。
+  const sequence = reloadSequence
   const deployments = rows.value.filter((record) => !isDeploymentBusy(record.id))
   if (deployments.length === 0) return
   if (background) runtimePollInFlight = true
   else runtimeRefreshing.value = true
   try {
     for (let index = 0; index < deployments.length; index += 3) {
-      if (activeTab.value !== 'deployments') return
+      if (!workspaceActive || activeTab.value !== 'deployments' || sequence !== reloadSequence) return
       const batch = deployments.slice(index, index + 3)
       await Promise.allSettled(batch.map((record) => controlApplicationDeployment(
         record.id,
@@ -411,7 +408,7 @@ async function refreshVisibleRuntimeStatuses({ background = false } = {}) {
         { suppressBusinessErrorMessage: true },
       )))
     }
-    if (activeTab.value === 'deployments') await reload(false)
+    if (workspaceActive && activeTab.value === 'deployments' && sequence === reloadSequence) await reload(false)
   } finally {
     if (background) runtimePollInFlight = false
     else runtimeRefreshing.value = false
@@ -423,6 +420,7 @@ async function startRuntimePolling() {
   scheduleRuntimePolling()
 }
 async function handleManualRefresh() {
+  if (keyword.value !== appliedKeyword.value) return submitNow()
   if (canUpdate.value && activeTab.value === 'deployments') {
     stopRuntimePolling()
     await refreshVisibleRuntimeStatuses()
@@ -432,7 +430,9 @@ async function handleManualRefresh() {
   await reload(false)
 }
 async function loadActiveTab(nextTab) {
+  cancel()
   keyword.value = ''
+  appliedKeyword.value = ''
   rows.value = []
   paginationState.total = 0
   await reload(true)
@@ -611,11 +611,16 @@ function confirmDeleteDeployment(record) {
   })
 }
 
+function pauseWorkspacePolling() {
+  workspaceActive = false
+  stopRuntimePolling()
+}
 useKeepAliveRefreshLifecycle(
   () => {
+    workspaceActive = true
     if (activeTab.value === 'deployments') startRuntimePolling()
   },
-  stopRuntimePolling,
+  pauseWorkspacePolling,
 )
 
 watch(activeTab, (nextTab) => {
@@ -625,6 +630,8 @@ watch(activeTab, (nextTab) => {
 
 watch(() => props.serviceScope, () => {
   stopRuntimePolling()
+  cancel()
+  appliedKeyword.value = keyword.value
   // 业务系统详情/增删改已改由服务树页面接管，这里只剩下部署实例这一个下钻目标。
   const targetTab = 'deployments'
   if (activeTab.value !== targetTab) {
@@ -640,9 +647,7 @@ onMounted(async () => {
   await reload(true)
   if (activeTab.value === 'deployments') startRuntimePolling()
 })
-onBeforeUnmount(() => {
-  stopRuntimePolling()
-})
+onBeforeUnmount(pauseWorkspacePolling)
 </script>
 
 <style scoped>

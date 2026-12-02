@@ -9,7 +9,7 @@
           <a-radio-button value="groups">按风险聚合</a-radio-button>
           <a-radio-button value="hosts">按主机查看</a-radio-button>
         </a-radio-group>
-        <a-input-search v-model:value="search" placeholder="问题、主机名或 IP" allow-clear @search="searchIssues" />
+        <a-input-search v-model:value="search" placeholder="问题、主机名或 IP" allow-clear @change="scheduleSearch($event.target.value)" @search="searchIssues" />
         <a-select v-model:value="status" :getPopupContainer="getPopupContainer" :options="statusOptions" @change="searchIssues" />
         <a-select v-model:value="severity" :getPopupContainer="getPopupContainer" :options="severityOptions" @change="searchIssues" />
         <a-select v-model:value="environment" :getPopupContainer="getPopupContainer" :options="environmentOptions"
@@ -65,6 +65,7 @@ import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome'
 import { listSecurityIssueGroups, listSecurityIssues } from '@/api/securityIssues'
 import { checkPermission } from '@/directives/permission/permission'
 import { createPagination, tableLocale } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import store from '@/store'
@@ -145,10 +146,10 @@ async function load() {
     if (version === requestVersion) loading.value = false
   }
 }
-function searchIssues() {
+const { schedule: scheduleSearch, submitNow: searchIssues } = useListFilter(() => {
   pagination.current = 1
   return load()
-}
+})
 function changeView() {
   ruleKey.value = ''
   return searchIssues()

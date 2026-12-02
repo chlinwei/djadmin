@@ -9,10 +9,11 @@
             @search="onJobRecordIdSearch"
           />
           <a-input-search
-            v-model:value="jobKeyword"
+            :value="jobKeyword"
             placeholder="按发起人搜索"
             allow-clear
-            @search="loadJobs(true)"
+            @update:value="jobKeyword = $event; scheduleJobKeyword($event)"
+            @search="submitJobKeyword"
           />
           <a-select
             v-model:value="selectedJobStatus"
@@ -21,7 +22,7 @@
             allow-clear
             placeholder="按任务状态过滤"
             style="width: 180px"
-            @change="loadJobs(true)"
+            @change="submitJobKeyword"
           />
           <a-select
             v-model:value="selectedJobSource"
@@ -30,13 +31,13 @@
             allow-clear
             placeholder="按来源过滤"
             style="width: 180px"
-            @change="loadJobs(true)"
+            @change="submitJobKeyword"
           />
           <a-input-search
             v-model:value="jobOutputKeyword"
             placeholder="按日志过滤"
             allow-clear
-            @search="loadJobs(true)"
+            @search="submitJobOutput"
           />
           <a-select
             v-model:value="selectedTaskId"
@@ -57,7 +58,7 @@
             :placeholder="['开始时间', '结束时间']"
             :getPopupContainer="getPopupContainer"
             @openChange="onLogsTimeRangeOpenChange"
-            @change="loadJobs(true)"
+            @change="submitJobKeyword"
           />
           <a-tag v-if="selectedTaskName" color="blue">任务: {{ selectedTaskName }}</a-tag>
           <a-tooltip v-if="selectedTaskId" title="清除筛选">
@@ -157,7 +158,9 @@ const {
   jobRecordId,
   onJobRecordIdSearch,
   jobKeyword,
-  loadJobs,
+  scheduleJobKeyword,
+  submitJobKeyword,
+  submitJobOutput,
   selectedJobStatus,
   jobStatusOptions,
   selectedJobSource,

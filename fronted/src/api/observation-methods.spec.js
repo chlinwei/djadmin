@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from '@/util/request'
-import { batchRefreshHostInfo, refreshHostInfo } from '@/api/assets/host'
+import { batchRefreshHostInfo, getHostStatistics, refreshHostInfo } from '@/api/assets/host'
 import { refreshApplicationServiceRuntimeStatus } from '@/api/assets/application'
 import { checkLogCollectionStatus, simulateElasticsearchPipeline, startLogCollectionService, testElasticsearchCluster } from '@/api/monitor'
 
@@ -14,6 +14,7 @@ describe('状态与主机事实查询方法', () => {
   it.each([
     [() => refreshHostInfo(7), ['assets/hosts/7/refresh-info/']],
     [() => batchRefreshHostInfo([7, 8]), ['assets/hosts/refresh-info/', { ids: '7,8' }]],
+    [() => getHostStatistics(), ['assets/hosts/statistics/']],
     [() => checkLogCollectionStatus(7), ['monitor/log-targets/7/check-status/']],
     [() => testElasticsearchCluster(7), ['monitor/elasticsearch-clusters/7/test-connection/']],
     [() => refreshApplicationServiceRuntimeStatus(7), ['assets/application-services/7/refresh-runtime-status/', {}, 120000, {}]],

@@ -1,5 +1,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { createPagination } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { AnsiUp } from 'ansi_up'
@@ -64,6 +65,12 @@ const jobKeyword = ref('')
 const selectedJobStatus = ref(null)
 const selectedJobSource = ref(null)
 const jobOutputKeyword = ref('')
+// 轮询与翻页只能复用已提交参数；输入中的精确 ID、日志全文不能被普通搜索带入。
+const appliedJobFilter = { id: '', keyword: '', output: '' }
+const { schedule: scheduleJobKeyword, submitNow: submitJobKeyword } = useListFilter(() => {
+  appliedJobFilter.keyword = jobKeyword.value
+  return loadJobs(true)
+})
 const jobTimeRange = ref([])
 const logsTimeRangePresets = ref([])
 const logsTimeRangeShowTime = buildUserTimezoneShowTime(getActiveUserTimezone())
@@ -952,10 +959,17 @@ function onJobRecordIdSearch(value) {
   selectedJobStatus.value = null
   selectedJobSource.value = null
   jobOutputKeyword.value = ''
+  appliedJobFilter.output = ''
   selectedTaskId.value = null
   selectedTaskName.value = ''
   jobRecordId.value = value.trim()
-  loadJobs(true)
+  appliedJobFilter.id = jobRecordId.value
+  return submitJobKeyword()
+}
+
+function submitJobOutput(value) {
+  appliedJobFilter.output = value
+  return submitJobKeyword()
 }
 
 function onTaskFilterChange(value) {
@@ -964,10 +978,12 @@ function onTaskFilterChange(value) {
   } else {
     selectedTaskName.value = ''
   }
-  loadJobs(true)
+  return submitJobKeyword()
 }
 
+let jobRequest = 0
 async function loadJobs(resetPage = false) {
+  const request = ++jobRequest
   if (resetPage) {
     jobPagination.current = 1
   }
@@ -984,15 +1000,16 @@ async function loadJobs(resetPage = false) {
       page: jobPagination.current,
       page_size: jobPagination.pageSize,
       ordering: resolveJobOrdering(),
-      ...(jobRecordId.value ? { job_id: jobRecordId.value } : {}),
-      ...(jobKeyword.value && !jobRecordId.value ? { keyword: jobKeyword.value } : {}),
+      ...(appliedJobFilter.id ? { job_id: appliedJobFilter.id } : {}),
+      ...(appliedJobFilter.keyword && !appliedJobFilter.id ? { keyword: appliedJobFilter.keyword } : {}),
       status: selectedJobStatus.value || undefined,
       source: selectedJobSource.value || undefined,
-      output_keyword: jobOutputKeyword.value || undefined,
+      output_keyword: appliedJobFilter.output || undefined,
       task_id: selectedTaskId.value || undefined,
       start_time_from: startTimeFrom,
       start_time_to: startTimeTo,
     })
+    if (request !== jobRequest) return
     const data = res?.data?.data || {}
     jobs.value = data.results || []
     jobPagination.total = data.count || 0
@@ -1001,7 +1018,7 @@ async function loadJobs(resetPage = false) {
       applyJobStatusFromList(fallbackJobId)
     }
   } finally {
-    jobLoading.value = false
+    if (request === jobRequest) jobLoading.value = false
   }
 }
 
@@ -1054,7 +1071,7 @@ function handleJobTableChange(page, _filters, sorter) {
 function clearTaskFilter() {
   selectedTaskId.value = null
   selectedTaskName.value = ''
-  loadJobs(true)
+  return submitJobKeyword()
 }
 
 function reloadPage() {
@@ -1084,7 +1101,7 @@ function startPolling() {
   pollTimer = window.setInterval(() => {
     streamClockTick.value = Date.now()
     // 如果通过 job_id 精确搜索且任务已完成，停止轮询
-    if (jobRecordId.value && jobs.value.length > 0) {
+    if (appliedJobFilter.id && String(jobs.value[0]?.id) === appliedJobFilter.id) {
       const job = jobs.value[0]
       if (isJobFinished(job?.status)) {
         stopPolling()
@@ -1125,14 +1142,7 @@ watch(() => route.query.job_id, (jobID, previousJobID) => {
   }
   // This view is cached by keep-alive, so a Task run can navigate here without
   // re-running onMounted. Apply the exact Job filter and load it immediately.
-  jobRecordId.value = String(Array.isArray(jobID) ? jobID[0] : jobID).trim()
-  jobKeyword.value = ''
-  selectedJobStatus.value = null
-  selectedJobSource.value = null
-  jobOutputKeyword.value = ''
-  selectedTaskId.value = null
-  selectedTaskName.value = ''
-  loadJobs(true)
+  return onJobRecordIdSearch(String(Array.isArray(jobID) ? jobID[0] : jobID))
 })
 
 onMounted(async () => {
@@ -1147,10 +1157,12 @@ onMounted(async () => {
   // 优先级：job_id > keyword > 其他参数
   if (queryJobId) {
     jobRecordId.value = String(queryJobId).trim()
+    appliedJobFilter.id = jobRecordId.value
     selectedTaskId.value = null
     selectedTaskName.value = ''
   } else if (queryKeyword) {
     jobKeyword.value = String(queryKeyword).trim()
+    appliedJobFilter.keyword = jobKeyword.value
   } else {
     // 否则按原有逻辑处理其他参数
     if (queryTaskId && String(queryTaskId).trim()) {
@@ -1221,6 +1233,9 @@ onBeforeUnmount(() => {
     jobRecordId,
     onJobRecordIdSearch,
     jobKeyword,
+    scheduleJobKeyword,
+    submitJobKeyword,
+    submitJobOutput,
     loadJobs,
     selectedJobStatus,
     jobStatusOptions,

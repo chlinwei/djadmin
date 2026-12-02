@@ -3,13 +3,14 @@
     <a-row class="tools" :gutter="16">
       <a-col :span="8">
         <a-input-search
-          v-model:value="filters.keyword"
+          :value="filters.keyword"
           class="tool-item"
           placeholder="用户名 / 路径 / IP / 说明"
           allow-clear
           enter-button
           size="large"
-          @search="loadLogs"
+          @update:value="filters.keyword = $event; schedule($event)"
+          @search="submitNow"
         />
       </a-col>
       <a-col :span="8">
@@ -23,7 +24,7 @@
           :placeholder="['开始时间', '结束时间']"
           :getPopupContainer="getPopupContainer"
           @openChange="onTimeRangeOpenChange"
-          @change="handleTimeRangeChange"
+          @change="submitNow"
         />
       </a-col>
       <a-col :span="4">
@@ -35,11 +36,11 @@
           allow-clear
           size="large"
           :options="methodOptions"
-          @change="loadLogs"
+          @change="submitNow"
         />
       </a-col>
       <a-col :span="4" class="right-actions">
-        <a-button size="large" type="primary" ghost class="refresh-btn" @click="reload" :disabled="loading">
+        <a-button size="large" type="primary" ghost class="refresh-btn" @click="submitNow" :disabled="loading">
           <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" :spin="loading" />
           <span>&nbsp;刷新</span>
         </a-button>
@@ -132,6 +133,7 @@ import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime, toUtcQueryISO
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import store from '@/store'
 import { createPagination, tableLocale } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 import { copyTextWithFallback } from '@/util/clipboard'
 
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
@@ -250,35 +252,32 @@ function buildQueryParams() {
   }
 }
 
+const { schedule, submitNow } = useListFilter(() => {
+  pagination.current = 1
+  return loadLogs()
+})
+let listRequest = 0
 async function loadLogs() {
+  const request = ++listRequest
   loading.value = true
   try {
     const res = await getAuditOperationLogs(buildQueryParams())
+    if (request !== listRequest) return
     const payload = res.data?.data || {}
     logs.value = payload.results || []
     pagination.total = payload.count || 0
     pagination.current = payload.pageNumber || pagination.current
     pagination.pageSize = payload.pageSize || pagination.pageSize
   } catch (error) {
-    message.error(error?.message || '加载操作日志失败')
+    if (request === listRequest) message.error(error?.message || '加载操作日志失败')
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
 function handleTableChange(pager) {
   pagination.current = pager.current
   pagination.pageSize = pager.pageSize
-  loadLogs()
-}
-
-function handleTimeRangeChange() {
-  pagination.current = 1
-  loadLogs()
-}
-
-function reload() {
-  pagination.current = 1
   loadLogs()
 }
 

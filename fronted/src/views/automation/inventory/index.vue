@@ -3,11 +3,12 @@
     <a-row class="tools" :gutter="12">
       <a-col :span="16">
         <a-input-search
-          v-model:value="keyword"
+          :value="keyword"
           placeholder="搜索 Inventory 名称"
           allow-clear
           enter-button
-          @search="loadInventories(true)"
+          @update:value="keyword = $event; schedule($event)"
+          @search="submitNow"
         />
       </a-col>
       <a-col :span="8" class="right-actions">
@@ -213,6 +214,7 @@ import {
 } from '@/api/sys/automation'
 import { flattenGroupPathMap } from '../utils/scopeSummary'
 import { createPagination, tableLocale } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 
 const ASSET_HOST_ROUTE_CANDIDATES = ['/assets/hosts', '/assets/host', '/assets/hosts/index', '/assets/host/index']
 const route = useRoute()
@@ -685,7 +687,10 @@ async function loadAllHostOptions() {
   hostOptions.value = records
 }
 
+const { schedule, submitNow } = useListFilter(() => loadInventories(true))
+let listRequest = 0
 async function loadInventories(resetPage = false) {
+  const request = ++listRequest
   if (resetPage) {
     pagination.current = 1
   }
@@ -697,11 +702,12 @@ async function loadInventories(resetPage = false) {
       ordering: '-id',
       search: keyword.value || undefined,
     })
+    if (request !== listRequest) return
     const data = res?.data?.data || {}
     records.value = data.results || []
     pagination.total = data.count || 0
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
@@ -853,11 +859,12 @@ onMounted(async () => {
 watch(
   () => [route.query.search, route.query.inventory_name, route.query.keyword],
   async () => {
+    if (route.path !== '/sys/automation/inventory') return
     const changed = applyRouteSearchQuery()
     if (!changed) {
       return
     }
-    await loadInventories(true)
+    await submitNow()
   }
 )
 </script>

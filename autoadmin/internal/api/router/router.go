@@ -18,6 +18,7 @@ import (
 	"autoadmin/internal/identity"
 	"autoadmin/internal/inspection"
 	"autoadmin/internal/job"
+	"autoadmin/internal/linuxaudit"
 	"autoadmin/internal/logcollect"
 	"autoadmin/internal/messaging/rabbitmq"
 	"autoadmin/internal/monitor"
@@ -360,6 +361,19 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	securityIssues.GET("/:id/", baselineHandler.GetIssue)
 	securityIssues.GET("/:id/history/", baselineHandler.ListIssueHistory)
 
+	linuxAuditHandler := linuxaudit.NewHandler(database, gateway)
+	linuxAudit := engine.Group("/sys/security/linux-audit", middleware.Authenticate(tokens), middleware.RequirePermission("security:linux-audit:view"))
+	linuxAudit.GET("/rules/", linuxAuditHandler.List)
+	linuxAudit.GET("/rules/:id/", linuxAuditHandler.Get)
+	linuxAudit.POST("/rules/", middleware.RequirePermission("security:linux-audit:create"), linuxAuditHandler.Save)
+	linuxAudit.PATCH("/rules/:id/", middleware.RequirePermission("security:linux-audit:update"), linuxAuditHandler.Save)
+	linuxAudit.POST("/rules/batch-delete/", middleware.RequirePermission("security:linux-audit:delete"), linuxAuditHandler.BatchDelete)
+	// Any request reaching an Agent also requires asset visibility; changing a watch additionally requires deploy permission.
+	linuxAudit.POST("/rules/:id/apply/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:deploy"), linuxAuditHandler.Apply)
+	linuxAudit.POST("/rules/:id/revoke/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:deploy"), linuxAuditHandler.Revoke)
+	linuxAudit.GET("/hosts/:hostId/inspect/", middleware.RequirePermission("assets:hosts:view"), linuxAuditHandler.Inspect)
+	linuxAudit.GET("/hosts/:hostId/events/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:events"), linuxAuditHandler.Events)
+
 	templates := engine.Group("/assets/application-deployment-templates", middleware.Authenticate(tokens))
 	templates.GET("/", middleware.RequirePermission("assets:applications:view"), assetsHandler.ListDeploymentTemplates)
 	templates.GET("/:id/", middleware.RequirePermission("assets:applications:view"), assetsHandler.GetDeploymentTemplate)
@@ -459,6 +473,8 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	// 日志采集域（Filebeat 纳管目标、采集配置下发、链路体检、数据流清理、ES 集群与检索）
 	// 与监控域挂在同一个 /monitor 路由组下，共用组级鉴权；两者的依赖由上面统一构造。
 	logcollectHandler := logcollect.NewHandler(database, gateway, playbookHandler, secretEncryptor, packageRoot)
+	linuxAudit.GET("/archive/tiers/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:archive"), logcollectHandler.AuditArchiveTiers)
+	linuxAudit.GET("/hosts/:hostId/archive/events/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:events"), logcollectHandler.AuditArchiveEvents)
 	logcollectHandler.ConfigureLiveTail(tokens, allowedOrigins)
 	engine.GET("/ws/monitor/log-tail/", logcollectHandler.LiveTail)
 	// Filebeat 选包同样可能在架构缺失时补采一次资产信息。
@@ -664,7 +680,7 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	for _, prefix := range []string{"/sys", "/sys/scheduler", "/sys/automation", "/sys/inspection", "/sys/audit", "/assets", "/monitor", "/api/agent"} {
 		engine.Group(prefix)
 	}
-	return engine, batchRunner, &AgentJobs{baseline: baselineHandler, inspection: inspectionHandler, scope: agentScope, monitor: monitorHandler, assets: assetsService, gateway: gateway}, nil
+	return engine, batchRunner, &AgentJobs{baseline: baselineHandler, inspection: inspectionHandler, scope: agentScope, monitor: monitorHandler, assets: assetsService, gateway: gateway, logcollect: logcollectHandler}, nil
 }
 
 func readiness(database *sql.DB) gin.HandlerFunc {

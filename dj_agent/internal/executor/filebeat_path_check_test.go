@@ -305,6 +305,43 @@ func TestFilebeatApplyRechecksBeforeAnyMutation(t *testing.T) {
 	}
 }
 
+func TestFilebeatReconcilePreservesAuditArchiveAndRejectsOverlap(t *testing.T) {
+	dir := t.TempDir()
+	main, inputs := filepath.Join(dir, "filebeat.yml"), filepath.Join(dir, "inputs.d")
+	if err := os.Mkdir(inputs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auditLog := filepath.Join(dir, "audit.log")
+	archive := filepath.Join(inputs, auditArchiveInput)
+	content := fmt.Sprintf("- type: filestream\n  id: audit\n  paths: [%s]\n", yamlQuote(auditLog))
+	for path, data := range map[string]string{
+		main: renderFilebeatMainConfig("http://es:9200", "", "", "none"), archive: content, auditLog: "event",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	params := pathCheckParams(t, []filebeatConfigFile{})
+	params["output"] = map[string]any{"url": "http://es:9200", "username": "", "password": "", "verify_tls": false}
+	job := protocol.Job{Params: params}
+	if result := New(0).applyFilebeatConfigAt(context.Background(), job, main, inputs); result.Status != protocol.StatusSuccess {
+		t.Fatalf("ordinary reconcile failed: %+v", result)
+	}
+	if raw, err := os.ReadFile(archive); err != nil || string(raw) != content {
+		t.Fatalf("audit input modified: %s %v", raw, err)
+	}
+	other := pathCheckFragment(filepath.Join(inputs, "other.yml"), "other", "svc", auditLog)
+	for k, v := range pathCheckParams(t, []filebeatConfigFile{other}) {
+		if k != "output" {
+			params[k] = v
+		}
+	}
+	if result := New(0).applyFilebeatConfigAt(context.Background(), job, main, inputs); result.Status != protocol.StatusFailed ||
+		!strings.Contains(result.Error, "overlap") {
+		t.Fatalf("expected overlap rejection: %+v", result)
+	}
+}
+
 func TestFilebeatApplyWritesOutputAndInputsAfterCheck(t *testing.T) {
 	dir := t.TempDir()
 	main, inputs := filepath.Join(dir, "filebeat.yml"), filepath.Join(dir, "inputs.d")

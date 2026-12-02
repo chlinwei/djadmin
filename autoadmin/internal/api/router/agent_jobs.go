@@ -10,6 +10,7 @@ import (
 	"autoadmin/internal/baseline"
 	"autoadmin/internal/inspection"
 	"autoadmin/internal/job"
+	"autoadmin/internal/logcollect"
 	"autoadmin/internal/monitor"
 )
 
@@ -20,6 +21,7 @@ type AgentJobs struct {
 	monitor    *monitor.Handler
 	assets     *assets.Service
 	gateway    *agent.Gateway
+	logcollect *logcollect.Handler
 }
 
 func (jobs *AgentJobs) Start(ctx context.Context) error {
@@ -36,6 +38,9 @@ func (jobs *AgentJobs) Start(ctx context.Context) error {
 	if jobs.gateway != nil {
 		jobs.scope.Go(func(ctx context.Context) {
 			jobs.assets.RunDeploymentRuntimePoller(ctx, jobs.scope.Stopping(), jobs.gateway)
+		})
+		jobs.scope.Go(func(context.Context) {
+			jobs.logcollect.RunRuleAuditArchiveReconciler(jobs.scope.Stopping(), jobs.gateway)
 		})
 	}
 	jobs.scope.Go(func(context.Context) {

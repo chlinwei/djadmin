@@ -17,15 +17,18 @@ var ErrAgentOffline = errors.New("agent offline")
 
 type Gateway struct {
 	pb.UnimplementedAgentChannelServer
-	mu       sync.RWMutex
-	sessions map[string]*session
-	validate func(string, string) bool
+	mu          sync.RWMutex
+	sessions    map[string]*session
+	nextSession uint64
+	validate    func(string, string) bool
 	// onHello 在握手校验通过后回调（instance_name + Hello.version），用于把 agent 版本
 	// 与在线时间落库；回调失败只记日志，不影响会话建立。
 	onHello func(instanceName, version string)
 }
 type session struct {
 	instanceName   string
+	generation     uint64
+	ready          bool
 	stream         pb.AgentChannel_SessionServer
 	sendMu         sync.Mutex
 	mu             sync.Mutex
@@ -49,6 +52,20 @@ func (gateway *Gateway) IsOnline(instanceName string) bool {
 	gateway.mu.RLock()
 	defer gateway.mu.RUnlock()
 	return gateway.sessions[instanceName] != nil
+}
+
+// ReadySessionGenerations lets reconcilers invalidate receipts after a reconnect,
+// even if no offline poll occurred between the two sessions.
+func (gateway *Gateway) ReadySessionGenerations() map[string]uint64 {
+	gateway.mu.RLock()
+	defer gateway.mu.RUnlock()
+	ready := make(map[string]uint64, len(gateway.sessions))
+	for name, sess := range gateway.sessions {
+		if sess.ready {
+			ready[name] = sess.generation
+		}
+	}
+	return ready
 }
 
 func (gateway *Gateway) Session(stream pb.AgentChannel_SessionServer) error {
@@ -88,6 +105,8 @@ func (gateway *Gateway) Session(stream pb.AgentChannel_SessionServer) error {
 	}
 	gateway.mu.Lock()
 	old := gateway.sessions[sess.instanceName]
+	gateway.nextSession++
+	sess.generation = gateway.nextSession
 	gateway.sessions[sess.instanceName] = sess
 	sessionCount := len(gateway.sessions)
 	gateway.mu.Unlock()
@@ -108,6 +127,9 @@ func (gateway *Gateway) Session(stream pb.AgentChannel_SessionServer) error {
 	if err = sess.send(&pb.ServerFrame{Payload: &pb.ServerFrame_HelloAck{HelloAck: &pb.HelloAck{Accepted: true, Message: "accepted"}}}); err != nil {
 		return err
 	}
+	gateway.mu.Lock()
+	sess.ready = true
+	gateway.mu.Unlock()
 	for {
 		frame, recvErr := stream.Recv()
 		if recvErr != nil {
@@ -195,8 +217,19 @@ func (sess *session) send(frame *pb.ServerFrame) error {
 	return sess.stream.Send(frame)
 }
 func (gateway *Gateway) Execute(ctx context.Context, instanceName string, request *pb.AutomationExecuteRequest) (*pb.AutomationExecuteResponse, error) {
+	return gateway.execute(ctx, instanceName, 0, request)
+}
+
+func (gateway *Gateway) ExecuteOnSession(ctx context.Context, instanceName string, generation uint64, request *pb.AutomationExecuteRequest) (*pb.AutomationExecuteResponse, error) {
+	return gateway.execute(ctx, instanceName, generation, request)
+}
+
+func (gateway *Gateway) execute(ctx context.Context, instanceName string, generation uint64, request *pb.AutomationExecuteRequest) (*pb.AutomationExecuteResponse, error) {
 	gateway.mu.RLock()
 	sess := gateway.sessions[instanceName]
+	if sess != nil && generation != 0 && (!sess.ready || sess.generation != generation) {
+		sess = nil
+	}
 	gateway.mu.RUnlock()
 	if sess == nil {
 		return nil, ErrAgentOffline

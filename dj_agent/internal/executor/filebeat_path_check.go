@@ -55,7 +55,7 @@ func decodeFilebeatFiles(params map[string]any, inputsDir string) ([]filebeatCon
 		path, pathOK := row["path"].(string)
 		content, contentOK := row["content"].(string)
 		if !pathOK || !contentOK || content == "" || filepath.Dir(path) != inputsDir ||
-			filepath.Clean(path) != path || !strings.HasSuffix(path, ".yml") || seen[path] {
+			filepath.Clean(path) != path || !strings.HasSuffix(path, ".yml") || isAuditArchiveInput(filepath.Base(path)) || seen[path] {
 			return nil, fmt.Errorf("invalid or duplicate managed Filebeat path %q", path)
 		}
 		total += len(content)
@@ -206,6 +206,10 @@ func (scanner *filebeatPathScanner) walk(base string, segments []string, visit f
 }
 
 func checkFilebeatPaths(ctx context.Context, files []filebeatConfigFile) (filebeatPathReceipt, error) {
+	return checkFilebeatPathsWithArchive(ctx, files, archiveRoot)
+}
+
+func checkFilebeatPathsWithArchive(ctx context.Context, files []filebeatConfigFile, spool string) (filebeatPathReceipt, error) {
 	receipt := filebeatPathReceipt{Version: 1, FilesDigest: filebeatFilesDigest(files), UnmatchedPatterns: []string{}}
 	scanner := filebeatPathScanner{ctx: ctx}
 	ids := map[string]bool{}
@@ -239,52 +243,64 @@ func checkFilebeatPaths(ctx context.Context, files []filebeatConfigFile) (filebe
 			if input.Type != "filestream" || input.ID == "" || ids[input.ID] || len(input.Paths) != 1 {
 				return receipt, fmt.Errorf("invalid or duplicate filestream input in %s: %s", file.Path, input.ID)
 			}
+			isRuleArchive := filepath.Base(file.Path) == ruleAuditArchiveInput
+			if !isRuleArchive && strings.HasPrefix(input.ID, "djadmin-linux-rule-audit-") {
+				return receipt, errors.New("Filebeat input ID is reserved for Linux audit archive")
+			}
 			ids[input.ID] = true
 			receipt.InputsChecked++
 			if receipt.InputsChecked > maxFilebeatCheckInputs {
 				return receipt, fmt.Errorf("log path check input limit exceeded (%d)", maxFilebeatCheckInputs)
 			}
-			pattern := input.Paths[0]
-			if !filepath.IsAbs(pattern) || filepath.Clean(pattern) != pattern ||
-				strings.Contains(pattern, "**") || strings.Contains(pattern, "${") {
-				return receipt, fmt.Errorf("log path must be absolute and normalized without ** or unresolved macros: %s", pattern)
-			}
-			segments := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
-			if len(segments) > 64 {
-				return receipt, fmt.Errorf("log path check depth limit exceeded: %s", pattern)
-			}
-			for _, segment := range segments {
-				if _, err := filepath.Match(segment, ""); err != nil {
-					return receipt, fmt.Errorf("invalid log path pattern %s: %w", pattern, err)
+			for _, pattern := range input.Paths {
+				// Do not let an ordinary wildcard adopt future private spool
+				// segments, even when the spool is currently empty.
+				matchesSpool, _ := filepath.Match(filepath.Dir(pattern), spool)
+				resolvedDir, _ := filepath.EvalSymlinks(filepath.Dir(pattern))
+				if !isRuleArchive && (matchesSpool || resolvedDir == spool) {
+					return receipt, errors.New("Filebeat input path is reserved for Linux audit archive")
 				}
-			}
-			owner := fmt.Sprintf("service %s instance %s log %s (input %s, pattern %s)",
-				input.Fields["service"], input.Fields["instance"], input.Fields["log_name"], input.ID, pattern)
-			before := scanner.matches
-			err := scanner.walk("/", segments, func(path string, info os.FileInfo) error {
-				scanner.matches++
-				if scanner.matches > maxFilebeatCheckFiles {
-					return fmt.Errorf("log path check file limit exceeded (%d)", maxFilebeatCheckFiles)
+				if !filepath.IsAbs(pattern) || filepath.Clean(pattern) != pattern ||
+					strings.Contains(pattern, "**") || strings.Contains(pattern, "${") {
+					return receipt, fmt.Errorf("log path must be absolute and normalized without ** or unresolved macros: %s", pattern)
 				}
-				// SameFile uses the physical identity (device/inode on Unix), so both
-				// hard links and symlinked files/directories are checked across inputs.
-				for _, previous := range scanner.files {
-					if os.SameFile(previous.info, info) {
-						if previous.owner == owner {
-							return nil
-						}
-						return fmt.Errorf("log file overlap: %s path %s and %s path %s refer to the same file",
-							previous.owner, previous.path, owner, path)
+				segments := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
+				if len(segments) > 64 {
+					return receipt, fmt.Errorf("log path check depth limit exceeded: %s", pattern)
+				}
+				for _, segment := range segments {
+					if _, err := filepath.Match(segment, ""); err != nil {
+						return receipt, fmt.Errorf("invalid log path pattern %s: %w", pattern, err)
 					}
 				}
-				scanner.files = append(scanner.files, filebeatCheckedFile{info: info, path: path, owner: owner})
-				return nil
-			})
-			if err != nil {
-				return receipt, err
-			}
-			if scanner.matches == before {
-				receipt.UnmatchedPatterns = append(receipt.UnmatchedPatterns, pattern)
+				owner := fmt.Sprintf("service %s instance %s log %s (input %s, pattern %s)",
+					input.Fields["service"], input.Fields["instance"], input.Fields["log_name"], input.ID, pattern)
+				before := scanner.matches
+				err := scanner.walk("/", segments, func(path string, info os.FileInfo) error {
+					scanner.matches++
+					if scanner.matches > maxFilebeatCheckFiles {
+						return fmt.Errorf("log path check file limit exceeded (%d)", maxFilebeatCheckFiles)
+					}
+					// SameFile uses the physical identity (device/inode on Unix), so both
+					// hard links and symlinked files/directories are checked across inputs.
+					for _, previous := range scanner.files {
+						if os.SameFile(previous.info, info) {
+							if previous.owner == owner {
+								return nil
+							}
+							return fmt.Errorf("log file overlap: %s path %s and %s path %s refer to the same file",
+								previous.owner, previous.path, owner, path)
+						}
+					}
+					scanner.files = append(scanner.files, filebeatCheckedFile{info: info, path: path, owner: owner})
+					return nil
+				})
+				if err != nil {
+					return receipt, err
+				}
+				if scanner.matches == before {
+					receipt.UnmatchedPatterns = append(receipt.UnmatchedPatterns, pattern)
+				}
 			}
 		}
 	}

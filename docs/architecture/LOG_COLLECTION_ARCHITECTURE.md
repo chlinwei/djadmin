@@ -1768,6 +1768,11 @@ Filebeat 的 `filebeat.config.inputs.reload.enabled: true` 支持 inputs.d 热�
 主配置与片段一致，仍在有变化时 `filebeat test config` 后重启 `filebeat.service`（registry 记录 offset，
 重启后从断点继续，仅一到两秒间隙）。
 
+安全中心的 Linux 审计归档由 Agent 从 auditd 当前日志中筛选完整的规则事件，Filebeat 通过独立的托管片段热加载，
+不直接读取 auditd 原始文件或轮转文件。应用日志下发保留独立归档片段，并检查采集路径是否重叠；
+如需改变主配置，先停止归档再下发，避免现有审计数据被重定向到另一集群。
+`<前缀>-host-audit-*` 由审计归档管理，不进入应用日志配置、查询或清理路径。
+
 ### 8.6 清理
 
 服务关闭采集、实例移除、服务删除时，必须删除对应的 `inputs.d` 片段；agent 全量托管会

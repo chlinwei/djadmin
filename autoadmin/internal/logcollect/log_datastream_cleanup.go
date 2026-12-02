@@ -103,6 +103,10 @@ func (handler *Handler) CleanupLogDataStream(context *gin.Context) {
 		}
 	}
 	pattern := LogDataStreamName(prefix, dims.ProjectCode, dims.EnvironmentCode, dims.BusinessSystemCode, dims.ServiceCode, defaultPatternSegment(tier))
+	if isAuditArchiveStream(prefix, pattern) {
+		response.BusinessError(context, 400, "应用日志范围与 Linux 审计归档流命名冲突", nil)
+		return
+	}
 	body := gin.H{"query": gin.H{"match_all": gin.H{}}}
 	if cutoff != "" {
 		body = gin.H{"query": gin.H{"range": gin.H{"@timestamp": gin.H{"lt": cutoff}}}}
@@ -189,6 +193,9 @@ func validateCleanupStreamName(prefix, name string) error {
 	}
 	if !strings.HasPrefix(trimmed, prefix+"-") {
 		return fmt.Errorf("stream must start with the configured index prefix %q", prefix+"-")
+	}
+	if isAuditArchiveStream(prefix, trimmed) {
+		return fmt.Errorf("Linux 审计归档流只按归档保留策略清理")
 	}
 	return nil
 }

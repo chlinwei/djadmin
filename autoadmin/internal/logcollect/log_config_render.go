@@ -212,6 +212,11 @@ func renderHostLogConfig(entries []hostLogRenderInput, instances []hostInstanceI
 				continue
 			}
 		}
+		indexName := LogDataStreamName(entry.Prefix, entry.Project, entry.Environment, entry.BusinessSystem, entry.Service, entry.Tier)
+		if isAuditArchiveStream(safeIndexSegment(entry.Prefix), indexName) {
+			recordHardProblem(fmt.Sprintf("服务 %s 日志 %s 与 Linux 审计归档流命名冲突", entry.Service, entry.LogName))
+			continue
+		}
 		pair, exists := pairs[base]
 		if !exists {
 			pair = &fragmentPair{base: base}
@@ -219,7 +224,6 @@ func renderHostLogConfig(entries []hostLogRenderInput, instances []hostInstanceI
 			pairService[base] = entry.ServiceID
 			order = append(order, base)
 		}
-		indexName := LogDataStreamName(entry.Prefix, entry.Project, entry.Environment, entry.BusinessSystem, entry.Service, entry.Tier)
 		for _, instance := range instancesByService[entry.ServiceID] {
 			resolved := resolveMacros(entry.ResolvedPath, entry.Macros, instance.Macros)
 			exclusions, exclusionErr := logmacro.ResolveExcludeJSON(entry.ExcludeDirectories, entry.ExcludeFilePatterns, entry.Macros, instance.Macros)

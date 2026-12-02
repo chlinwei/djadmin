@@ -812,6 +812,55 @@ type InspectionTaskGroup struct {
 	ParamValues      json.RawMessage `json:"param_values"`
 }
 
+type LinuxAuditArchiveRoute struct {
+	HostID    int64  `json:"host_id"`
+	ClusterID int64  `json:"cluster_id"`
+	Stream    string `json:"stream"`
+	RuleID    int64  `json:"rule_id"`
+}
+
+type LinuxAuditAssignment struct {
+	RuleID       int64  `json:"rule_id"`
+	HostID       int64  `json:"host_id"`
+	InstanceName string `json:"instance_name"`
+}
+
+type LinuxAuditRule struct {
+	ID          int64  `json:"id"`
+	Archived    bool   `json:"archived"`
+	ArchiveTier string `json:"archive_tier"`
+}
+
+type LinuxAuditRuleArchiveStream struct {
+	RuleID        int64  `json:"rule_id"`
+	EnvironmentID int64  `json:"environment_id"`
+	ClusterID     int64  `json:"cluster_id"`
+	Stream        string `json:"stream"`
+}
+
+type LinuxAuditTask struct {
+	ID           int64        `json:"id"`
+	RuleID       int64        `json:"rule_id"`
+	Version      int64        `json:"version"`
+	HostID       int64        `json:"host_id"`
+	HostName     string       `json:"host_name"`
+	Action       string       `json:"action"`
+	Status       string       `json:"status"`
+	ErrorMessage string       `json:"error_message"`
+	Actor        string       `json:"actor"`
+	StartedAt    time.Time    `json:"started_at"`
+	FinishedAt   sql.NullTime `json:"finished_at"`
+}
+
+type LinuxAuditVersion struct {
+	RuleID      int64  `json:"rule_id"`
+	Version     int64  `json:"version"`
+	AuditKey    string `json:"audit_key"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Permissions string `json:"permissions"`
+}
+
 type MonitorAlertHistory struct {
 	ID                       int64           `json:"id"`
 	CreateTime               time.Time       `json:"create_time"`

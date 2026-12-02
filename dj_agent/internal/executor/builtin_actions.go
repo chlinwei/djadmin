@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,6 +30,7 @@ const (
 	actionCheckApplicationBaseline = "check_application_baseline"
 	actionControlApplication       = "control_application"
 	actionApplyFilebeatConfig      = "apply_filebeat_config"
+	actionConfigureAuditArchive    = "configure_rule_audit_archive"
 	actionCheckFilebeatPaths       = "check_filebeat_paths"
 	actionRevokeServiceLogs        = "revoke_service_logs"
 	actionRevokeSharedLogSource    = "revoke_shared_log_source"
@@ -39,9 +41,16 @@ const (
 	filebeatMainConfigPath = "/etc/filebeat/filebeat.yml"
 	filebeatInputsDir      = "/etc/filebeat/inputs.d"
 	filebeatDataDir        = "/opt/filebeat/data"
+	auditArchiveInput      = "djadmin-linux-audit.yml"
+	ruleAuditArchiveInput  = "djadmin-linux-rule-audit.yml"
+	archiveRoot            = "/var/lib/dj-agent/audit-archive"
 	// 官方便携 tar.gz 解压后的二进制路径；PATH 里没有时兜底用它做 test config。
 	filebeatBinaryPath = "/opt/filebeat/filebeat"
 )
+
+func isAuditArchiveInput(name string) bool {
+	return name == auditArchiveInput || name == ruleAuditArchiveInput
+}
 
 const (
 	// 与平台侧（autoadmin）的目录/文件约定保持一致，两边不允许各自硬编码一份。
@@ -74,6 +83,10 @@ func (e *Executor) runBuiltinAction(ctx context.Context, job protocol.Job) (prot
 		return e.controlApplication(ctx, job), true
 	case actionApplyFilebeatConfig:
 		return e.applyFilebeatConfig(ctx, job), true
+	case actionConfigureAuditArchive:
+		return configureAuditArchive(ctx, job), true
+	case "configure_audit_archive":
+		return failedJobResult(job, time.Now(), errors.New("whole-file Linux audit archive actions are no longer supported")), true
 	case actionCheckFilebeatPaths:
 		return e.checkFilebeatPaths(ctx, job), true
 	case actionRevokeServiceLogs:
@@ -82,6 +95,8 @@ func (e *Executor) runBuiltinAction(ctx context.Context, job protocol.Job) (prot
 		return e.revokeSharedLogSource(ctx, job), true
 	case actionApplyAgentUpdate:
 		return e.applyAgentUpdate(ctx, job), true
+	case actionLinuxAuditInspect, actionLinuxAuditApply, actionLinuxAuditRevoke, actionLinuxAuditSearch:
+		return runLinuxAudit(ctx, job), true
 	default:
 		return protocol.JobResult{}, false
 	}
@@ -213,8 +228,41 @@ func (e *Executor) applyFilebeatConfigAt(ctx context.Context, job protocol.Job, 
 	if verifyTLS {
 		verification = "full"
 	}
-	mainChanged, err := writeFileIfChanged(mainPath,
-		[]byte(renderFilebeatMainConfig(url, username, password, verification)), 0o600)
+	mainConfig := []byte(renderFilebeatMainConfig(url, username, password, verification))
+	// Audit routes are tied to the current output. An ordinary reconciliation
+	// must not redirect them to a different cluster or overwrite their input.
+	protected := append([]filebeatConfigFile(nil), applicable...)
+	for _, name := range []string{auditArchiveInput, ruleAuditArchiveInput} {
+		archivePath := filepath.Join(inputsDir, name)
+		if _, err := os.Lstat(archivePath); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return failedJobResult(job, started, err)
+		}
+		archive, err := os.ReadFile(archivePath)
+		if err != nil {
+			return failedJobResult(job, started, err)
+		}
+		protected = append(protected, filebeatConfigFile{Path: archivePath, Content: string(archive)})
+	}
+	archiveActive := len(protected) != len(applicable)
+	if inputsDir == filebeatInputsDir {
+		configured, err := hasConfiguredRuleAuditArchive()
+		if err != nil && !archiveActive {
+			return failedJobResult(job, started, fmt.Errorf("check audit archive output ownership: %w", err))
+		}
+		archiveActive = archiveActive || configured
+	}
+	if archiveActive {
+		if _, err := checkFilebeatPaths(ctx, protected); err != nil {
+			return failedJobResult(job, started, err)
+		}
+		current, err := os.ReadFile(mainPath)
+		if err != nil || !bytes.Equal(current, mainConfig) {
+			return failedJobResult(job, started, fmt.Errorf("请先停止 Linux 审计归档，再修改 Filebeat 主配置"))
+		}
+	}
+	mainChanged, err := writeFileIfChanged(mainPath, mainConfig, 0o600)
 	if err != nil {
 		return failedJobResult(job, started, err)
 	}
@@ -242,7 +290,7 @@ func (e *Executor) applyFilebeatConfigAt(ctx context.Context, job protocol.Job, 
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".yml") || delivered[name] {
+		if entry.IsDir() || !strings.HasSuffix(name, ".yml") || delivered[name] || isAuditArchiveInput(name) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(inputsDir, name)); err != nil {

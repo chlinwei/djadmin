@@ -70,6 +70,13 @@ func (handler *Handler) defaultElasticsearchCluster(context context.Context) (el
 	return cluster, err
 }
 
+type elasticsearchHTTPError struct {
+	code int
+	text string
+}
+
+func (e *elasticsearchHTTPError) Error() string { return e.text }
+
 // elasticsearchRequestRaw 发送请求并返回原始 JSON（对象或数组，_cat 系列端点返回数组）。
 func (handler *Handler) elasticsearchRequestRaw(context context.Context, cluster elasticsearchCluster, method, path string, body any) (json.RawMessage, error) {
 	var rawBody []byte
@@ -123,7 +130,7 @@ func (handler *Handler) elasticsearchRequestRaw(context context.Context, cluster
 			return nil, readErr
 		}
 		if upstream.StatusCode < 200 || upstream.StatusCode >= 300 {
-			return nil, fmt.Errorf("elasticsearch %s: %s", upstream.Status, strings.TrimSpace(string(payload)))
+			return nil, &elasticsearchHTTPError{code: upstream.StatusCode, text: fmt.Sprintf("elasticsearch %s: %s", upstream.Status, strings.TrimSpace(string(payload)))}
 		}
 		return json.RawMessage(payload), nil
 	}
@@ -377,6 +384,11 @@ func (handler *Handler) buildLogQuery(context *gin.Context) (elasticsearchCluste
 	}
 	// 文档过滤保证范围正确，索引范围同时收窄才能避免让无关服务的全部分片参与查询。
 	// 档位用通配符，保留当前及历史档位的日志；没有匹配流时返回空结果，不扩大全量范围。
+	for _, pattern := range indexPatterns {
+		if isAuditArchiveStream(prefix, pattern) {
+			return cluster, "", nil, fmt.Errorf("应用日志范围与 Linux 审计归档流命名冲突")
+		}
+	}
 	searchPath := "/" + url.PathEscape(strings.Join(indexPatterns, ",")) + "/_search?ignore_unavailable=true&allow_no_indices=true"
 	return cluster, searchPath, []any{filters, must}, nil
 }

@@ -29,6 +29,7 @@ func (a *App) Run() error {
 	// 启动背景服务
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go executor.RunRuleAuditArchive(ctx)
 
 	// 启动统一 gRPC 通道客户端（agent 主动拨号连接 backend，断线自动重连）。
 	// 该长连接承载文件传输、WebSSH 终端以及自动化任务同步执行，复用同一 exec 执行器。

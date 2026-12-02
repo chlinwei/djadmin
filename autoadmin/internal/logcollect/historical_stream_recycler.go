@@ -113,6 +113,9 @@ func (handler *Handler) recycleHistoricalStreams(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if isAuditArchiveStream(cluster.IndexPrefix, stream.Name) {
+			continue
+		}
 		owner, tier, ownerErr := historicalStreamOwner(cluster.IndexPrefix, stream.Name, owners)
 		if ownerErr != nil {
 			if errors.Is(ownerErr, errMissingStreamOwner) {

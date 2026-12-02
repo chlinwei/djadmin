@@ -80,6 +80,11 @@ export const staticRouterMap = [
                 component: () => import('../views/security/baseline/index.vue'),
             },
             {
+                path: '/sys/security/linux-audit',
+                name: 'Linux 审计',
+                component: () => import('../views/security/linux-audit/index.vue'),
+            },
+            {
                 path: '/sys/security/baseline/scans/:id',
                 name: '扫描详情页',
                 component: () => import('../views/security/baseline/scanDetail.vue'),

@@ -19,6 +19,7 @@ type Querier interface {
 	AddSharedLogSourceLink(ctx context.Context, arg AddSharedLogSourceLinkParams) error
 	AddUserRole(ctx context.Context, arg AddUserRoleParams) error
 	AdvanceSharedLogSourceGeneration(ctx context.Context, id int64) error
+	ArchiveLinuxAuditRule(ctx context.Context, id int64) error
 	ArchiveSharedLogSource(ctx context.Context, id int64) error
 	CancelAgentJobHostLogsByExecution(ctx context.Context, arg CancelAgentJobHostLogsByExecutionParams) error
 	// 用户在运行记录中心取消 Agent 安装/更新作业时，同步把对应的 assets_agent_job 与主机日志
@@ -126,6 +127,8 @@ type Querier interface {
 	CountInstallHistories(ctx context.Context, arg CountInstallHistoriesParams) (int64, error)
 	CountInventories(ctx context.Context, arg CountInventoriesParams) (int64, error)
 	CountJobs(ctx context.Context, arg CountJobsParams) (int64, error)
+	CountLinuxAuditAssignments(ctx context.Context, ruleID int64) (int64, error)
+	CountLinuxAuditRules(ctx context.Context) (int64, error)
 	CountLogCollectionFilterRules(ctx context.Context, arg CountLogCollectionFilterRulesParams) (int64, error)
 	// ---- 日志解析规则 / 采集过滤规则的引用计数与应用名称（读路径的补充列）----
 	CountLogDefinitionReferences(ctx context.Context, processingRuleID sql.NullInt64) (int64, error)
@@ -247,6 +250,10 @@ type Querier interface {
 	CreateInspectionTargetExecution(ctx context.Context, arg CreateInspectionTargetExecutionParams) (int64, error)
 	CreateInspectionTask(ctx context.Context, arg CreateInspectionTaskParams) (int64, error)
 	CreateInspectionTaskGroup(ctx context.Context, arg CreateInspectionTaskGroupParams) error
+	CreateLinuxAuditAssignment(ctx context.Context, arg CreateLinuxAuditAssignmentParams) error
+	CreateLinuxAuditRule(ctx context.Context) (int64, error)
+	CreateLinuxAuditTask(ctx context.Context, arg CreateLinuxAuditTaskParams) (int64, error)
+	CreateLinuxAuditVersion(ctx context.Context, arg CreateLinuxAuditVersionParams) error
 	// ---- 日志采集批量动作的作业与进度（monitor_log_batch_job / _item）----
 	// 见 migration 000033 与 docs/plans/LOG_COLLECTION_LIFECYCLE.md §8 Phase 2。
 	// 状态机：作业 pending → running → success|partial|failed；item pending → running → success|failed。
@@ -358,6 +365,7 @@ type Querier interface {
 	DeleteInspectionGroup(ctx context.Context, id int64) (int64, error)
 	DeleteInspectionTask(ctx context.Context, id int64) (int64, error)
 	DeleteInspectionTaskGroups(ctx context.Context, taskID int64) error
+	DeleteLinuxAuditAssignment(ctx context.Context, arg DeleteLinuxAuditAssignmentParams) error
 	DeleteLogCollectionFilterRule(ctx context.Context, id int64) (sql.Result, error)
 	DeleteLogCollectionTarget(ctx context.Context, id int64) (sql.Result, error)
 	DeleteLogProcessingRule(ctx context.Context, id int64) (sql.Result, error)
@@ -451,6 +459,7 @@ type Querier interface {
 	FinishBaselineScanTarget(ctx context.Context, arg FinishBaselineScanTargetParams) error
 	FinishInspectionExecution(ctx context.Context, arg FinishInspectionExecutionParams) (int64, error)
 	FinishInspectionTarget(ctx context.Context, arg FinishInspectionTargetParams) error
+	FinishLinuxAuditTask(ctx context.Context, arg FinishLinuxAuditTaskParams) error
 	FinishLogBatchJob(ctx context.Context, arg FinishLogBatchJobParams) (int64, error)
 	FinishLogBatchJobItem(ctx context.Context, arg FinishLogBatchJobItemParams) error
 	FinishLogFormatTarget(ctx context.Context, arg FinishLogFormatTargetParams) (sql.Result, error)
@@ -542,6 +551,7 @@ type Querier interface {
 	GetDeploymentTemplate(ctx context.Context, id int64) (GetDeploymentTemplateRow, error)
 	GetElasticsearchClusterConnection(ctx context.Context, id int64) (GetElasticsearchClusterConnectionRow, error)
 	GetElasticsearchClusterTyped(ctx context.Context, id int64) (MonitorElasticsearchCluster, error)
+	GetEnabledLinuxAuditArchiveTier(ctx context.Context, code string) (string, error)
 	// ---- P2-3：监控目标域（目标 CRUD/服务控制、安装与卸载下发、安装历史、宿主总览）----
 	// 三处方言/结构改写：① 批量建目标用 `INSERT IGNORE`（已纳管则跳过），派生改写成 PG 的
 	// `ON CONFLICT DO NOTHING`；② PATCH 的字段白名单从"运行时拼 SET"改成"读回+应用层合并+整行写"；
@@ -572,6 +582,7 @@ type Querier interface {
 	GetJobResultSummary(ctx context.Context, id int64) (GetJobResultSummaryRow, error)
 	GetJobTyped(ctx context.Context, id int64) (GetJobTypedRow, error)
 	GetLatestAlertNotificationEventForAlert(ctx context.Context, arg GetLatestAlertNotificationEventForAlertParams) (GetLatestAlertNotificationEventForAlertRow, error)
+	GetLatestLinuxAuditTask(ctx context.Context, arg GetLatestLinuxAuditTaskParams) (LinuxAuditTask, error)
 	// 取最近一条安装历史用于"是否有任务在执行中"（NULL 行由 ErrNoRows 表达）。
 	// create_time 用于取消时算时长（该流程的历史行 start_time 为 NULL，只有 create_time
 	// 是派发时刻）。
@@ -580,6 +591,9 @@ type Querier interface {
 	// 没有问题记录的通过结果也必须参与时序判断，防止较早失败迟到时把已通过的主机标为未解决。
 	GetLatestSecurityRuleObservation(ctx context.Context, arg GetLatestSecurityRuleObservationParams) (GetLatestSecurityRuleObservationRow, error)
 	GetLatestTargetInstallHistory(ctx context.Context, targetID sql.NullInt64) (GetLatestTargetInstallHistoryRow, error)
+	GetLinuxAuditAssignment(ctx context.Context, arg GetLinuxAuditAssignmentParams) (LinuxAuditAssignment, error)
+	GetLinuxAuditRule(ctx context.Context, id int64) (GetLinuxAuditRuleRow, error)
+	GetLinuxAuditRuleArchiveStream(ctx context.Context, arg GetLinuxAuditRuleArchiveStreamParams) (string, error)
 	GetLogBatchJob(ctx context.Context, id int64) (GetLogBatchJobRow, error)
 	GetLogCollectionFilterRule(ctx context.Context, id int64) (MonitorLogCollectionFilterRule, error)
 	GetLogProcessingRule(ctx context.Context, id int64) (MonitorLogProcessingRule, error)
@@ -663,6 +677,7 @@ type Querier interface {
 	GetUsernameByID(ctx context.Context, id int32) (string, error)
 	GetWebSSHAuditID(ctx context.Context, id int64) (int64, error)
 	GetWebSSHSessionContent(ctx context.Context, id int64) (GetWebSSHSessionContentRow, error)
+	HasLinuxAuditEventScope(ctx context.Context, arg HasLinuxAuditEventScopeParams) (int64, error)
 	// 作业实时输出块（运行期间才存在，结束时由执行方删除）：
 	InsertAutomationJobLogChunk(ctx context.Context, arg InsertAutomationJobLogChunkParams) error
 	InterruptBaselineDispatchTargets(ctx context.Context, arg InterruptBaselineDispatchTargetsParams) error
@@ -735,6 +750,7 @@ type Querier interface {
 	ListDeploymentControlContexts(ctx context.Context, id int64) ([]ListDeploymentControlContextsRow, error)
 	ListDeploymentRuntimeSnapshots(ctx context.Context, deploymentIds []int64) ([]ListDeploymentRuntimeSnapshotsRow, error)
 	ListDeploymentTemplates(ctx context.Context, arg ListDeploymentTemplatesParams) ([]ListDeploymentTemplatesRow, error)
+	ListDesiredLinuxAuditArchives(ctx context.Context, arg ListDesiredLinuxAuditArchivesParams) ([]ListDesiredLinuxAuditArchivesRow, error)
 	ListDiskUserAvatars(ctx context.Context) ([]ListDiskUserAvatarsRow, error)
 	// ---- P2-2：巡检包内联 SQL 的收纳处（调度 / 保留期清理 / 组与任务写路径 / 执行运行期）----
 	//
@@ -822,6 +838,12 @@ type Querier interface {
 	ListInstalledLogTargetRuntime(ctx context.Context) ([]ListInstalledLogTargetRuntimeRow, error)
 	ListInventoriesTyped(ctx context.Context, arg ListInventoriesTypedParams) ([]AutomationInventory, error)
 	ListJobsTyped(ctx context.Context, arg ListJobsTypedParams) ([]AutomationExecutionJob, error)
+	ListLinuxAuditArchiveHosts(ctx context.Context) ([]ListLinuxAuditArchiveHostsRow, error)
+	ListLinuxAuditArchivePolicies(ctx context.Context) ([]ListLinuxAuditArchivePoliciesRow, error)
+	ListLinuxAuditArchiveRoutes(ctx context.Context, arg ListLinuxAuditArchiveRoutesParams) ([]ListLinuxAuditArchiveRoutesRow, error)
+	ListLinuxAuditAssignedHosts(ctx context.Context, ruleIds []int64) ([]ListLinuxAuditAssignedHostsRow, error)
+	ListLinuxAuditRules(ctx context.Context, arg ListLinuxAuditRulesParams) ([]ListLinuxAuditRulesRow, error)
+	ListLinuxAuditTasks(ctx context.Context, ruleID int64) ([]ListLinuxAuditTasksRow, error)
 	// 应用实例名只在同一主机内唯一；按服务、实例与事件已有的主机 IP 联查，
 	// 最多取两行以识别歧义，不从事件中读取冗余的主机 ID。
 	ListLiveTailHostTargets(ctx context.Context, arg ListLiveTailHostTargetsParams) ([]ListLiveTailHostTargetsRow, error)
@@ -1023,6 +1045,7 @@ type Querier interface {
 	LockHistoricalStreamService(ctx context.Context, serviceID int64) (int64, error)
 	LockHistoricalStreamSettings(ctx context.Context, serviceID int64) ([]int64, error)
 	LockHistoricalStreamTiers(ctx context.Context) ([]int64, error)
+	LockLinuxAuditRule(ctx context.Context, id int64) (int64, error)
 	LockLogCollectionFilterRuleEnabled(ctx context.Context, id int64) (bool, error)
 	LockLogRetentionTierEnabled(ctx context.Context, id int64) (bool, error)
 	LockMaintenanceWindow(ctx context.Context, id int64) (MonitorMaintenanceWindow, error)
@@ -1081,6 +1104,10 @@ type Querier interface {
 	MarkTargetInstallPending(ctx context.Context, arg MarkTargetInstallPendingParams) error
 	MaxBaselineCategorySort(ctx context.Context, baselineID int64) (int64, error)
 	MaxBaselineItemSort(ctx context.Context, categoryID int64) (int64, error)
+	// conflict: host_id, cluster_id, stream
+	RecordLinuxAuditArchiveRoute(ctx context.Context, arg RecordLinuxAuditArchiveRouteParams) error
+	// conflict: rule_id, environment_id, cluster_id
+	RecordLinuxAuditRuleArchiveStream(ctx context.Context, arg RecordLinuxAuditRuleArchiveStreamParams) error
 	// conflict: event_id, window_id
 	RecordMaintenanceSuppression(ctx context.Context, arg RecordMaintenanceSuppressionParams) error
 	RecordNotificationIntent(ctx context.Context, arg RecordNotificationIntentParams) error
@@ -1109,6 +1136,7 @@ type Querier interface {
 	SetAutomationTaskEnabled(ctx context.Context, arg SetAutomationTaskEnabledParams) error
 	// 仅改状态 + 报错文案（失败/跳过两类终态），不动计数列。
 	SetBaselineScanTargetStatus(ctx context.Context, arg SetBaselineScanTargetStatusParams) error
+	SetLinuxAuditRuleArchiveTier(ctx context.Context, arg SetLinuxAuditRuleArchiveTierParams) error
 	SetLogTargetLastError(ctx context.Context, arg SetLogTargetLastErrorParams) error
 	SetLogTargetRuntimeStatus(ctx context.Context, arg SetLogTargetRuntimeStatusParams) error
 	SetScheduledTaskEnabled(ctx context.Context, arg SetScheduledTaskEnabledParams) error

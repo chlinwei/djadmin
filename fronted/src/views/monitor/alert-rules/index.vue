@@ -308,7 +308,7 @@ async function validateRule() {
     const result = await validateManagedAlertRule({ ...form })
     if (sequence !== validationSequence) return
     if (result.data?.code !== 200) throw new Error('未收到规则校验结果')
-    ruleValidation.value = { type: 'success', text: 'vmalert 规则校验通过（未执行实时查询）' }
+    ruleValidation.value = { type: 'success', text: 'vmalert 规则校验通过' }
   } catch (error) {
     if (sequence === validationSequence) ruleValidation.value = { type: 'error', text: errorText(error) }
   } finally {

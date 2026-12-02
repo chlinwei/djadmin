@@ -64,7 +64,7 @@ describe('vmalert rule validation', () => {
       expect(api.validateManagedAlertRule).toHaveBeenCalledWith(expect.objectContaining({
         name: 'Host down', expression: 'up == 0', group: 'default', for_seconds: 300, description: '{{ $labels.instance }} is unreachable',
       }))
-      expect(wrapper.text()).toContain('vmalert 规则校验通过（未执行实时查询）')
+      expect(wrapper.get('.ant-alert-success .ant-alert-message').text()).toBe('vmalert 规则校验通过')
 
       await description.get('textarea').setValue('{{ $labels.instance }} is down')
       expect(wrapper.text()).not.toContain('校验通过')

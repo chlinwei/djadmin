@@ -32,6 +32,16 @@
               style="width: 140px"
             />
             <a-select
+              v-model:value="ruleGroupFilter"
+              placeholder="全部规则组"
+              aria-label="规则组"
+              show-search
+              allow-clear
+              :options="ruleGroupOptions"
+              :getPopupContainer="getPopupContainer"
+              style="width: 200px"
+            />
+            <a-select
               v-model:value="notificationFilter"
               :options="notificationFilterOptions"
               :getPopupContainer="getPopupContainer"
@@ -163,6 +173,14 @@
               :getPopupContainer="getPopupContainer"
               style="width: 190px"
               @change="onHistoryFilterChange"
+            />
+            <a-input-search
+              v-model:value="historyRuleGroup"
+              placeholder="规则组名称（精确匹配）"
+              allow-clear
+              style="width: 200px"
+              @change="scheduleHistoryFilter($event.target.value)"
+              @search="onHistoryFilterChange"
             />
             <a-input-search
               v-model:value="historyKeyword"
@@ -477,6 +495,9 @@ const stateFilter = ref('all')
 const labelFilterKey = ref('')
 const labelFilterValue = ref('')
 const severityFilter = ref('all')
+const ruleGroupFilter = ref()
+const ruleGroupOptions = computed(() => [...new Set(rawRows.value.map(row => row.rule_group).filter(Boolean))]
+  .sort().map(value => ({ label: value, value })))
 const notificationFilter = ref('all')
 
 const notificationFilterOptions = [
@@ -639,6 +660,7 @@ const filteredRows = computed(() => {
     if (labelFilterKey.value.trim() && String(row.labels?.[labelFilterKey.value.trim()] ?? '') !== labelFilterValue.value.trim()) return false
     if (stateFilter.value !== 'all' && row.state !== stateFilter.value) return false
     if (severityFilter.value !== 'all' && row.severity !== severityFilter.value) return false
+    if (ruleGroupFilter.value && row.rule_group !== ruleGroupFilter.value) return false
     if (notificationFilter.value !== 'all' && row.notification_status !== notificationFilter.value) return false
     if (kw === '') return true
     return (
@@ -703,10 +725,11 @@ const historyLoading = ref(false)
 const historyLoadError = ref('')
 const historyRows = ref([])
 const historyKeyword = ref('')
+const historyRuleGroup = ref('')
 const historyLabelKey = ref('')
 const historyLabelValue = ref('')
 // 定时刷新与翻页只读上一次已提交的文本，不提前发送输入中的标签条件。
-const appliedHistoryText = reactive({ keyword: '', label_key: '', label_value: '' })
+const appliedHistoryText = reactive({ keyword: '', rule_group: '', label_key: '', label_value: '' })
 let historyRequest = 0
 const historyState = ref('all')
 const historySeverity = ref('all')
@@ -896,6 +919,7 @@ function buildHistoryQueryParams() {
     page: historyPagination.current,
     page_size: historyPagination.pageSize,
     keyword: appliedHistoryText.keyword || undefined,
+    rule_group: appliedHistoryText.rule_group || undefined,
     label_key: appliedHistoryText.label_key || undefined,
     label_value: appliedHistoryText.label_value || undefined,
     state: historyState.value !== 'all' ? historyState.value : undefined,
@@ -934,6 +958,7 @@ async function loadAlertHistory() {
 
 const { schedule: scheduleHistoryFilter, submitNow: onHistoryFilterChange } = useListFilter(() => {
   appliedHistoryText.keyword = historyKeyword.value.trim()
+  appliedHistoryText.rule_group = historyRuleGroup.value.trim()
   appliedHistoryText.label_key = historyLabelKey.value.trim()
   appliedHistoryText.label_value = historyLabelValue.value.trim()
   historyPagination.current = 1
@@ -992,7 +1017,7 @@ watch(() => autoRefreshEnabled.value, restartRefreshTimer)
 watch(() => refreshIntervalSeconds.value, restartRefreshTimer)
 watch(() => activeTabKey.value, restartRefreshTimer)
 
-watch([keyword, stateFilter, severityFilter, notificationFilter, labelFilterKey, labelFilterValue], () => {
+watch([keyword, stateFilter, severityFilter, ruleGroupFilter, notificationFilter, labelFilterKey, labelFilterValue], () => {
   currentPagination.current = 1
 })
 watch(() => filteredRows.value.length, (total) => {

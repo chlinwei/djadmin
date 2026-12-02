@@ -151,6 +151,7 @@ WHERE (ah.id = ? OR ? IS NULL)
   AND (ah.alertname LIKE ? OR ah.instance LIKE ? OR ? IS NULL)
   AND (ah.started_at >= ? OR ? IS NULL)
   AND (ah.started_at <= ? OR ? IS NULL)
+  AND (ah.rule_group = ? OR ? IS NULL)
   AND (JSON_UNQUOTE(JSON_EXTRACT(ah.labels, CONCAT('$.', ?))) = CAST(? AS CHAR) OR ? IS NULL)
   AND (? = TRUE OR CAST(? AS CHAR) = CASE
     WHEN NOT EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id) THEN 'none'
@@ -170,6 +171,7 @@ type CountAlertHistoriesParams struct {
 	Keyword                sql.NullString `json:"keyword"`
 	StartTime              sql.NullTime   `json:"start_time"`
 	EndTime                sql.NullTime   `json:"end_time"`
+	RuleGroup              sql.NullString `json:"rule_group"`
 	LabelKey               interface{}    `json:"label_key"`
 	LabelValue             interface{}    `json:"label_value"`
 	SkipNotificationStatus interface{}    `json:"skip_notification_status"`
@@ -192,6 +194,8 @@ func (q *Queries) CountAlertHistories(ctx context.Context, arg CountAlertHistori
 		arg.StartTime,
 		arg.EndTime,
 		arg.EndTime,
+		arg.RuleGroup,
+		arg.RuleGroup,
 		arg.LabelKey,
 		arg.LabelValue,
 		arg.LabelValue,
@@ -2983,6 +2987,7 @@ WHERE (ah.id = ? OR ? IS NULL)
   AND (ah.alertname LIKE ? OR ah.instance LIKE ? OR ? IS NULL)
   AND (ah.started_at >= ? OR ? IS NULL)
   AND (ah.started_at <= ? OR ? IS NULL)
+  AND (ah.rule_group = ? OR ? IS NULL)
   AND (JSON_UNQUOTE(JSON_EXTRACT(ah.labels, CONCAT('$.', ?))) = CAST(? AS CHAR) OR ? IS NULL)
   AND (? = TRUE OR CAST(? AS CHAR) = CASE
     WHEN NOT EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id) THEN 'none'
@@ -3004,6 +3009,7 @@ type ListAlertHistoriesParams struct {
 	Keyword                sql.NullString `json:"keyword"`
 	StartTime              sql.NullTime   `json:"start_time"`
 	EndTime                sql.NullTime   `json:"end_time"`
+	RuleGroup              sql.NullString `json:"rule_group"`
 	LabelKey               interface{}    `json:"label_key"`
 	LabelValue             interface{}    `json:"label_value"`
 	SkipNotificationStatus interface{}    `json:"skip_notification_status"`
@@ -3055,6 +3061,8 @@ func (q *Queries) ListAlertHistories(ctx context.Context, arg ListAlertHistories
 		arg.StartTime,
 		arg.EndTime,
 		arg.EndTime,
+		arg.RuleGroup,
+		arg.RuleGroup,
 		arg.LabelKey,
 		arg.LabelValue,
 		arg.LabelValue,

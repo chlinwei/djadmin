@@ -62,6 +62,8 @@ HTML 邮件会转义正文并保留换行，告警值和模板内容不执行为
 
 ## 列表过滤（历史告警）
 
+当前告警可以从返回记录中的规则组选择并精确筛选。历史告警支持输入完整规则组名称，通过 GET 查询参数 `rule_group` 匹配历史行的规则组快照，计数与分页使用同一条件。两处筛选均针对表格的「规则组」列，而非 `labels.alertgroup`；清除条件后不限制规则组。
+
 `GET /monitor/alert-histories/` 支持在既有 `state/severity/keyword/start_time/end_time` 之外按 label 精确过滤：
 
 - `label_key` + `label_value`：`JSON_UNQUOTE(JSON_EXTRACT(labels, '$.{key}')) = {value}` 等值匹配；label 缺失或值不等即排除。`label_value` 为空时不过滤（WHERE 短路，`label_key` 兜底为 `alertname` 安全 path）。

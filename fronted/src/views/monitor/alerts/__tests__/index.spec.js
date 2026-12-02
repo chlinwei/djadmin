@@ -54,19 +54,42 @@ describe('告警页：当前告警与历史告警的「问题」列', () => {
     vi.clearAllMocks()
   })
 
-  it('历史筛选合并关键词和标签，定时刷新不读取尚未提交的草稿', async () => {
+  it('当前告警按规则组列筛选，不按同名 alertgroup 标签筛选', async () => {
+    const { getPrometheusAlerts } = await import('@/api/monitor')
+    getPrometheusAlerts.mockResolvedValueOnce({ data: { data: { status: 'success', results: [
+      { name: 'DiskAlert', instance: 'disk-host', rule_group: 'disk', labels: { alertgroup: 'cpu' } },
+      { name: 'CpuAlert', instance: 'cpu-host', rule_group: 'cpu', labels: { alertgroup: 'disk' } },
+    ] } } })
+    const wrapper = await mountPage()
+    try {
+      const select = wrapper.findAllComponents({ name: 'ASelect' }).find(item => item.props('placeholder') === '全部规则组')
+      expect(select.props('options').map(option => option.value)).toEqual(['cpu', 'disk'])
+      select.vm.$emit('update:value', 'disk')
+      await flushPromises()
+      expect(wrapper.get('table').text()).toContain('disk-host')
+      expect(wrapper.get('table').text()).not.toContain('cpu-host')
+      select.vm.$emit('update:value', undefined)
+      await flushPromises()
+      expect(wrapper.get('table').text()).toContain('cpu-host')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('历史筛选合并关键词、规则组和标签，定时刷新不读取尚未提交的草稿', async () => {
     const { getAlertHistories } = await import('@/api/monitor')
     const wrapper = await mountPage()
     vi.useFakeTimers()
     try {
       await wrapper.get('input[placeholder="按名称/实例搜索"]').setValue('node')
+      await wrapper.get('input[placeholder="规则组名称（精确匹配）"]').setValue('disk')
       await wrapper.findAll('input[placeholder="label 名，如 job"]').at(-1).setValue('team')
       await wrapper.vm.loadAlertHistory()
-      expect(getAlertHistories).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: undefined, label_key: undefined }))
+      expect(getAlertHistories).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: undefined, rule_group: undefined, label_key: undefined }))
       getAlertHistories.mockClear()
       await vi.advanceTimersByTimeAsync(350)
       expect(getAlertHistories).toHaveBeenCalledTimes(1)
-      expect(getAlertHistories).toHaveBeenCalledWith(expect.objectContaining({ page: 1, keyword: 'node', label_key: 'team' }))
+      expect(getAlertHistories).toHaveBeenCalledWith(expect.objectContaining({ page: 1, keyword: 'node', rule_group: 'disk', label_key: 'team' }))
     } finally {
       vi.useRealTimers()
       wrapper.unmount()

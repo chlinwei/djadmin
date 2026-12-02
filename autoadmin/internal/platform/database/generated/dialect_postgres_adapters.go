@@ -111,6 +111,7 @@ func (q *Queries) CountInspectionTasks(ctx context.Context, arg CountInspectionT
 // PG 侧 sqlc 推导成 string 与 sql.NullString，这里做一次显式转换。
 
 type CountAlertHistoriesParams struct {
+	RuleGroup              sql.NullString `json:"rule_group"`
 	ID                     sql.NullInt64  `json:"id"`
 	State                  sql.NullString `json:"state"`
 	Severity               sql.NullString `json:"severity"`
@@ -125,6 +126,7 @@ type CountAlertHistoriesParams struct {
 
 func (q *Queries) CountAlertHistories(ctx context.Context, arg CountAlertHistoriesParams) (int64, error) {
 	return q.Queries.CountAlertHistories(ctx, postgres.CountAlertHistoriesParams{
+		RuleGroup: arg.RuleGroup,
 		ID: arg.ID, State: arg.State, Severity: arg.Severity, Keyword: arg.Keyword,
 		StartTime: arg.StartTime, EndTime: arg.EndTime,
 		LabelKey: labelKeyArg(arg.LabelKey), LabelValue: nullStringArg(arg.LabelValue),
@@ -134,6 +136,7 @@ func (q *Queries) CountAlertHistories(ctx context.Context, arg CountAlertHistori
 }
 
 type ListAlertHistoriesParams struct {
+	RuleGroup              sql.NullString `json:"rule_group"`
 	ID                     sql.NullInt64  `json:"id"`
 	State                  sql.NullString `json:"state"`
 	Severity               sql.NullString `json:"severity"`
@@ -150,6 +153,7 @@ type ListAlertHistoriesParams struct {
 
 func (q *Queries) ListAlertHistories(ctx context.Context, arg ListAlertHistoriesParams) ([]ListAlertHistoriesRow, error) {
 	return q.Queries.ListAlertHistories(ctx, postgres.ListAlertHistoriesParams{
+		RuleGroup: arg.RuleGroup,
 		ID: arg.ID, State: arg.State, Severity: arg.Severity, Keyword: arg.Keyword,
 		StartTime: arg.StartTime, EndTime: arg.EndTime,
 		LabelKey: labelKeyArg(arg.LabelKey), LabelValue: nullStringArg(arg.LabelValue),

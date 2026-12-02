@@ -152,8 +152,9 @@ WHERE (ah.id = $1 OR $1 IS NULL)
   AND (ah.alertname LIKE $4 OR ah.instance LIKE $4 OR $4 IS NULL)
   AND (ah.started_at >= $5 OR $5 IS NULL)
   AND (ah.started_at <= $6 OR $6 IS NULL)
-  AND (ah.labels->>CAST($7 AS text) = CAST($8 AS text) OR $8 IS NULL)
-  AND ($9 = TRUE OR CAST($10 AS text) = CASE
+  AND (ah.rule_group = $7 OR $7 IS NULL)
+  AND (ah.labels->>CAST($8 AS text) = CAST($9 AS text) OR $9 IS NULL)
+  AND ($10 = TRUE OR CAST($11 AS text) = CASE
     WHEN NOT EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id) THEN 'none'
     WHEN EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id AND ne.status = 'failed') THEN 'failed'
     WHEN EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id AND ne.status IN ('suppressed','skipped','partial_muted','partial_skipped')) THEN
@@ -171,6 +172,7 @@ type CountAlertHistoriesParams struct {
 	Keyword                sql.NullString `json:"keyword"`
 	StartTime              sql.NullTime   `json:"start_time"`
 	EndTime                sql.NullTime   `json:"end_time"`
+	RuleGroup              sql.NullString `json:"rule_group"`
 	LabelKey               string         `json:"label_key"`
 	LabelValue             sql.NullString `json:"label_value"`
 	SkipNotificationStatus interface{}    `json:"skip_notification_status"`
@@ -186,6 +188,7 @@ func (q *Queries) CountAlertHistories(ctx context.Context, arg CountAlertHistori
 		arg.Keyword,
 		arg.StartTime,
 		arg.EndTime,
+		arg.RuleGroup,
 		arg.LabelKey,
 		arg.LabelValue,
 		arg.SkipNotificationStatus,
@@ -2895,8 +2898,9 @@ WHERE (ah.id = $3 OR $3 IS NULL)
   AND (ah.alertname LIKE $6 OR ah.instance LIKE $6 OR $6 IS NULL)
   AND (ah.started_at >= $7 OR $7 IS NULL)
   AND (ah.started_at <= $8 OR $8 IS NULL)
-  AND (ah.labels->>CAST($9 AS text) = CAST($10 AS text) OR $10 IS NULL)
-  AND ($11 = TRUE OR CAST($12 AS text) = CASE
+  AND (ah.rule_group = $9 OR $9 IS NULL)
+  AND (ah.labels->>CAST($10 AS text) = CAST($11 AS text) OR $11 IS NULL)
+  AND ($12 = TRUE OR CAST($13 AS text) = CASE
     WHEN NOT EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id) THEN 'none'
     WHEN EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id AND ne.status = 'failed') THEN 'failed'
     WHEN EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id AND ne.status IN ('suppressed','skipped','partial_muted','partial_skipped')) THEN
@@ -2918,6 +2922,7 @@ type ListAlertHistoriesParams struct {
 	Keyword                sql.NullString `json:"keyword"`
 	StartTime              sql.NullTime   `json:"start_time"`
 	EndTime                sql.NullTime   `json:"end_time"`
+	RuleGroup              sql.NullString `json:"rule_group"`
 	LabelKey               string         `json:"label_key"`
 	LabelValue             sql.NullString `json:"label_value"`
 	SkipNotificationStatus interface{}    `json:"skip_notification_status"`
@@ -2962,6 +2967,7 @@ func (q *Queries) ListAlertHistories(ctx context.Context, arg ListAlertHistories
 		arg.Keyword,
 		arg.StartTime,
 		arg.EndTime,
+		arg.RuleGroup,
 		arg.LabelKey,
 		arg.LabelValue,
 		arg.SkipNotificationStatus,

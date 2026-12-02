@@ -256,6 +256,7 @@ WHERE (ah.id = sqlc.narg(id) OR sqlc.narg(id) IS NULL)
   AND (ah.alertname LIKE sqlc.narg(keyword) OR ah.instance LIKE sqlc.narg(keyword) OR sqlc.narg(keyword) IS NULL)
   AND (ah.started_at >= sqlc.narg(start_time) OR sqlc.narg(start_time) IS NULL)
   AND (ah.started_at <= sqlc.narg(end_time) OR sqlc.narg(end_time) IS NULL)
+  AND (ah.rule_group = sqlc.narg(rule_group) OR sqlc.narg(rule_group) IS NULL)
   AND (ah.labels->>CAST(sqlc.arg(label_key) AS text) = CAST(sqlc.narg(label_value) AS text) OR sqlc.narg(label_value) IS NULL)
   AND (sqlc.arg(skip_notification_status) = TRUE OR CAST(sqlc.arg(notification_status) AS text) = CASE
     WHEN NOT EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id) THEN 'none'
@@ -284,6 +285,7 @@ WHERE (ah.id = sqlc.narg(id) OR sqlc.narg(id) IS NULL)
   AND (ah.alertname LIKE sqlc.narg(keyword) OR ah.instance LIKE sqlc.narg(keyword) OR sqlc.narg(keyword) IS NULL)
   AND (ah.started_at >= sqlc.narg(start_time) OR sqlc.narg(start_time) IS NULL)
   AND (ah.started_at <= sqlc.narg(end_time) OR sqlc.narg(end_time) IS NULL)
+  AND (ah.rule_group = sqlc.narg(rule_group) OR sqlc.narg(rule_group) IS NULL)
   AND (ah.labels->>CAST(sqlc.arg(label_key) AS text) = CAST(sqlc.narg(label_value) AS text) OR sqlc.narg(label_value) IS NULL)
   AND (sqlc.arg(skip_notification_status) = TRUE OR CAST(sqlc.arg(notification_status) AS text) = CASE
     WHEN NOT EXISTS (SELECT 1 FROM monitor_alert_notification_event ne WHERE ne.alert_id = ah.id) THEN 'none'

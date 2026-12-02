@@ -65,7 +65,7 @@ func TestAlertHistoriesGETAppliesNotificationFilterToCountAndPage(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	args := append(make([]driver.Value, 13), "alertname", nil, nil, false, "failed")
+	args := append(make([]driver.Value, 13), "disk", "disk", "alertname", nil, nil, false, "failed")
 	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM monitor_alert_history`).
 		WithArgs(args...).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery(`SELECT ah.id.*FROM monitor_alert_history`).
@@ -75,7 +75,7 @@ func TestAlertHistoriesGETAppliesNotificationFilterToCountAndPage(t *testing.T) 
 	router.GET("/monitor/alert-histories/", (&Handler{db: pool}).ListAlertHistories)
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet,
-		"/monitor/alert-histories/?notification_status=failed&page=2&page_size=10", nil))
+		"/monitor/alert-histories/?rule_group=disk&notification_status=failed&page=2&page_size=10", nil))
 	var result struct {
 		Code int `json:"code"`
 		Data struct {

@@ -74,12 +74,6 @@
         <template v-else-if="activeTab === 'applications' && column.key === 'category'">
           <a-tag>{{ categoryLabels[record.category] || record.category }}</a-tag>
         </template>
-        <template v-else-if="activeTab === 'applications' && column.key === 'versions'">
-          <a-space wrap>
-            <a-tag v-for="version in record.versions" :key="version.id" color="blue">{{ version.version }}</a-tag>
-            <span v-if="!record.versions?.length">-</span>
-          </a-space>
-        </template>
         <template v-else-if="activeTab === 'applications' && column.key === 'enabled'">
           <EnabledSwitch v-model:checked="record.enabled" :endpoint="`assets/applications/${record.id}/`" permission="assets:applications:update" />
         </template>
@@ -310,7 +304,6 @@ const applicationColumns = [
   { title: '编码', dataIndex: 'code', key: 'code', width: 150 },
   { title: '类别', key: 'category', width: 120 },
   { title: '厂商', dataIndex: 'vendor', key: 'vendor', width: 150 },
-  { title: '版本', key: 'versions', width: 240 },
   { title: '部署数', dataIndex: 'deployment_count', key: 'deployment_count', width: 90 },
   { title: '模板数', dataIndex: 'deployment_template_count', key: 'deployment_template_count', width: 90 },
   { title: '状态', key: 'enabled', width: 90 },

@@ -116,6 +116,7 @@ export function get(url, params = {}, timeout = null, options = {}) {
             url: url,
             method: 'get',
             params: params,
+            signal: options.signal,
             // 状态轮询由调用方展示失败；切换为 GET 后仍保留原来的错误提示策略。
             suppressBusinessErrorMessage: Boolean(options.suppressBusinessErrorMessage),
         }

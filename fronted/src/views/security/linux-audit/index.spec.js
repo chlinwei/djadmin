@@ -377,15 +377,85 @@ describe('Linux 审计规则', () => {
     const wrapper = mountView()
     await flushPromises()
     const rows = wrapper.findComponent(table)
+    expect(wrapper.text()).toContain('全部主机日志')
     expect(rows.text()).not.toContain('重新下发')
     expect(rows.text()).not.toContain('解除绑定')
     expect(wrapper.findComponent(table).props('rowSelection')).toBeUndefined()
     await rows.findAll('button').filter(el => el.text() === '查看日志')[1].trigger('click')
     await flushPromises()
-    expect(push).toHaveBeenCalledWith({ name: '主机审计日志', params: { ruleId: active.id, hostId: 8, auditKey: active.key } })
+    expect(push).toHaveBeenCalledWith({ name: '规则全部主机日志', params: { ruleId: active.id }, query: { host_id: '8' } })
     expect(wrapper.findComponent(HostAuditDialog).exists()).toBe(false)
     expect(api.queryAuditEvents).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('全部主机本机日志保留可读结果，标出离线和截断的主机', async () => {
+    api.getAuditRule.mockResolvedValue({ ...active, assigned_hosts: [
+      { id: 7, name: 'node-07' }, { id: 8, name: 'node-08' }, { id: 9, name: 'node-09' },
+    ] })
+    api.queryAuditEvents.mockImplementation(async (id) => {
+      if (id === 8) throw new Error('Agent 离线')
+      return { events: [{ id: 'same', time: `2026-12-01T04:0${id}:00Z` }], output: '', truncated: id === 7 }
+    })
+    const wrapper = mountView(HostAuditDialog, { mode: 'events', allHosts: true, rule: { ...active, archive_tier: '' } })
+    try {
+      expect(api.queryAuditEvents).not.toHaveBeenCalled()
+      await wrapper.find('form').trigger('submit')
+      await flushPromises()
+      expect(api.getAuditRule).toHaveBeenCalledWith(active.id, { include: 'assigned_hosts' }, expect.any(AbortSignal))
+      expect(api.queryAuditEvents.mock.calls.map(([id]) => id)).toEqual([7, 8, 9])
+      expect(wrapper.findComponent(table).props('dataSource').map(event => event.host_id)).toEqual([9, 7])
+      expect(wrapper.findAll('a-alert-stub').some(alert => alert.attributes('description')?.includes('node-08：Agent 离线'))).toBe(true)
+      expect(wrapper.findAll('a-alert-stub').some(alert => alert.attributes('description')?.includes('主机：node-07'))).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('同一规则日志页可限制到单台主机，清空后重新查全部绑定', async () => {
+    api.getAuditRule.mockResolvedValue(active)
+    api.queryAuditEvents.mockResolvedValue({ events: [], output: '' })
+    const wrapper = mountView(HostAuditDialog, { mode: 'events', allHosts: true, rule: { ...active, archive_tier: '' }, selectedRuleHost: 8 })
+    try {
+      await flushPromises()
+      expect(api.queryAuditEvents.mock.calls.map(([id]) => id)).toEqual([8])
+      expect(wrapper.find('select').attributes('placeholder')).toBe('全部主机')
+      await wrapper.find('select').setValue('')
+      expect(wrapper.emitted('change-rule-host')).toEqual([[undefined]])
+      await wrapper.setProps({ selectedRuleHost: undefined })
+      await wrapper.find('form').trigger('submit')
+      await flushPromises()
+      expect(api.queryAuditEvents.mock.calls.map(([id]) => id)).toEqual([8, 7, 8])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('全部主机归档按全局时间分页，不遗漏跨主机的同编号事件', async () => {
+    api.getAuditRule.mockResolvedValue({ ...active, assigned_hosts: [{ id: 7, name: 'A' }, { id: 8, name: 'B' }] })
+    const event = (sec) => ({ id: `${sec}`, time: new Date(Date.UTC(2026, 11, 1, 0, 0, sec)).toISOString() })
+    api.queryAuditArchiveEvents.mockImplementation(async (host, params) => {
+      if (host === 8) return { events: [event(55), event(1)], next_cursor: '' }
+      if (params.cursor) return { events: [event(7), event(6)], next_cursor: '' }
+      return { events: Array.from({ length: 50 }, (_, index) => event(57 - index)), next_cursor: 'older-a' }
+    })
+    const wrapper = mountView(HostAuditDialog, { mode: 'events', allHosts: true, rule: { ...active, archive_tier: 'hot' } })
+    const rows = () => wrapper.findComponent(table).props('dataSource')
+    try {
+      await wrapper.find('form').trigger('submit')
+      await flushPromises()
+      expect(rows()).toHaveLength(50)
+      expect(rows().filter(e => e.id === '55').map(e => e.host_id)).toEqual([7, 8])
+      await click(wrapper, '下一页')
+      await flushPromises()
+      expect(rows().map(e => [e.host_id, e.id])).toEqual([[7, '8'], [7, '7'], [7, '6'], [8, '1']])
+      expect(api.queryAuditArchiveEvents.mock.calls.map(([host, params]) => [host, params.cursor])).toEqual([
+        [7, undefined], [8, undefined], [7, 'older-a'],
+      ])
+      expect(api.getAuditRule).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('执行记录展示完整的主机操作错误，不提供审计事件链接', async () => {

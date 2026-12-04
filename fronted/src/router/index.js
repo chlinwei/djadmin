@@ -2,7 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import { getToken } from '@/api/user/index.js'
 import { getMenuList } from '@/api/menu/index.js'
 import { canViewLinuxLogin, linuxLoginPath } from '@/util/linuxLoginPermissions'
-import { canViewHostAuditEvents, hostAuditArchiveRoute, hostAuditEventsRoute } from '@/views/security/linux-audit/eventRoute'
+import { canViewHostAuditEvents, hostAuditArchiveRoute, hostAuditEventsRoute, ruleAuditEventsRoute } from '@/views/security/linux-audit/eventRoute'
 // 菜单动态入口不包含测试文件，避免组件测试及 Vitest 被打入生产懒加载包。
 export const modules = import.meta.glob(["../views/**", "!../views/**/*.{spec,test}.{js,ts}"]);
 
@@ -90,6 +90,13 @@ export const staticRouterMap = [
                 path: '/sys/security/linux-audit',
                 name: 'Linux 审计',
                 component: () => import('../views/security/linux-audit/index.vue'),
+            },
+            {
+                path: '/sys/security/linux-audit/rules/:ruleId/events',
+                name: ruleAuditEventsRoute,
+                component: () => import('../views/security/linux-audit/events.vue'),
+                props: route => ({ ruleId: route.params.ruleId, allHosts: true, hostId: route.query.host_id }),
+                beforeEnter: guardHostAuditEvents,
             },
             {
                 path: '/sys/security/linux-audit/rules/:ruleId/hosts/:hostId/events/:auditKey',

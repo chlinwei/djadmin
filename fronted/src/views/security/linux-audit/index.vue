@@ -30,6 +30,8 @@
                 <h3>{{ record.name }}</h3>
                 <a-tag v-if="record.archived">已删除（保留历史）</a-tag>
                 <a-space class="audit-rule-actions" wrap size="small">
+                  <RouterLink v-if="canEvents && record.key && record.assigned_hosts.length"
+                    :to="{ name: ruleAuditEventsRoute, params: { ruleId: record.id } }">全部主机日志</RouterLink>
                   <ViewRecordButton @click="openRule(record)" />
                   <a-button v-if="canUpdateArchive && !record.archived" size="small"
                     @click="openArchiveSettings(record)">归档设置</a-button>
@@ -72,7 +74,7 @@
                   </a-tag>
                   <a-space v-if="column.key === 'action'">
                     <a-tooltip v-if="canEvents && record.key" title="查看日志" placement="top">
-                      <a-button size="small" @click="openHostEvents(record.id, host.id, record.key)">查看日志</a-button>
+                      <a-button size="small" @click="openHostEvents(record.id, host.id)">查看日志</a-button>
                     </a-tooltip>
                     <a-tooltip v-if="canDeploy && !record.archived" title="运行" placement="top">
                       <a-button size="small" :disabled="Boolean(bindingActions.get(bindingKey(record, host)))"
@@ -259,7 +261,7 @@
 
 <script setup>
 import { computed, h, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import store from '@/store'
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
@@ -270,7 +272,7 @@ import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { applyAuditRule, batchDeleteAuditRules, createAuditRule, getAuditRule, listAuditArchiveTiers, listAuditRules, revokeAuditRule, syncAuditArchive, updateAuditArchiveTier } from '@/api/linuxAudit'
 import HostAuditDialog from './HostAuditDialog.vue'
-import { canViewHostAuditEvents, hostAuditEventsRoute } from './eventRoute'
+import { canViewHostAuditEvents, ruleAuditEventsRoute } from './eventRoute'
 import { accessOptions, accountTargets, auditError, auditOptions, auditRuleForm, auditRuleLabel, auditRulePayload,
   auditRuleTarget, commandPresets, ownershipChanges, permissionPresets, ruleTypes, syscallArchitectures, useAuditRead } from './auditState'
 
@@ -516,9 +518,9 @@ function openHostTool(mode, record) {
   }
 }
 
-function openHostEvents(ruleId, hostId, auditKey) {
+function openHostEvents(ruleId, hostId) {
   if (!canEvents.value) return
-  return router.push({ name: hostAuditEventsRoute, params: { ruleId, hostId, auditKey } })
+  return router.push({ name: ruleAuditEventsRoute, params: { ruleId }, query: { host_id: String(hostId) } })
 }
 
 async function syncArchive(rule) {

@@ -109,6 +109,10 @@ type ruleListItem struct {
 	AssignedHosts []assignedHost `json:"assigned_hosts"`
 }
 
+func assignmentHost(host db.ListLinuxAuditAssignedHostsRow) assignedHost {
+	return assignedHost{ID: host.HostID, Name: host.InstanceName, IP: host.Ip.String, ArchiveSyncStatus: host.ArchiveSyncStatus}
+}
+
 func (h *Handler) List(c *gin.Context) {
 	number, err := strconv.ParseInt(c.DefaultQuery("page", "1"), 10, 32)
 	if err != nil || number < 1 {
@@ -162,9 +166,7 @@ func (h *Handler) List(c *gin.Context) {
 		}
 		for _, host := range hosts {
 			item := &results[index[host.RuleID]]
-			item.AssignedHosts = append(item.AssignedHosts, assignedHost{
-				ID: host.HostID, Name: host.InstanceName, IP: host.Ip.String, ArchiveSyncStatus: host.ArchiveSyncStatus,
-			})
+			item.AssignedHosts = append(item.AssignedHosts, assignmentHost(host))
 		}
 	}
 	response.Paginated(c, results, count, page.Number, page.Size)
@@ -184,6 +186,7 @@ func (h *Handler) Get(c *gin.Context) {
 	}
 	var rows []db.ListLinuxAuditTasksRow
 	var versionKeys []string
+	var assignedHosts *[]assignedHost
 	claims, _ := identity.ClaimsFromContext(c)
 	if middleware.HasPermission(claims, "assets:hosts:view") {
 		rows, err = h.q.ListLinuxAuditTasks(ctx, id)
@@ -197,6 +200,18 @@ func (h *Handler) Get(c *gin.Context) {
 			if err != nil {
 				response.Error(c, err)
 				return
+			}
+			if c.Query("include") == "assigned_hosts" {
+				bindings, err := h.q.ListLinuxAuditAssignedHosts(ctx, []int64{id})
+				if err != nil {
+					response.Error(c, err)
+					return
+				}
+				hosts := make([]assignedHost, 0, len(bindings))
+				for _, host := range bindings {
+					hosts = append(hosts, assignmentHost(host))
+				}
+				assignedHosts = &hosts
 			}
 		}
 	}
@@ -215,9 +230,10 @@ func (h *Handler) Get(c *gin.Context) {
 	}
 	response.Success(c, struct {
 		ruleView
-		Tasks       []taskView `json:"tasks"`
-		VersionKeys []string   `json:"version_keys,omitempty"`
-	}{rule, tasks, versionKeys})
+		Tasks         []taskView      `json:"tasks"`
+		VersionKeys   []string        `json:"version_keys,omitempty"`
+		AssignedHosts *[]assignedHost `json:"assigned_hosts,omitempty"`
+	}{rule, tasks, versionKeys, assignedHosts})
 }
 
 func (h *Handler) Create(c *gin.Context) {

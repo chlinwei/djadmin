@@ -11,6 +11,7 @@ afterEach(() => vi.resetAllMocks())
 
 const auditKey = 'dj0123456789abcdef01234567'
 it.each([
+  ['规则全部主机日志', { ruleId: '4' }, '/sys/security/linux-audit/rules/4/events'],
   ['主机审计日志', { ruleId: '4', hostId: '8', auditKey }, `/sys/security/linux-audit/rules/4/hosts/8/events/${auditKey}`],
   ['主机跨规则归档', { hostId: '8' }, '/sys/security/linux-audit/hosts/8/archive'],
 ])('resolves bookmarked %s and requires every view permission', (name, params, path) => {

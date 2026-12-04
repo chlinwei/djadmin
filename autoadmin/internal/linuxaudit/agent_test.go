@@ -57,21 +57,30 @@ func TestRuleDetailVersionKeysRequireHostAndEventView(t *testing.T) {
 			if tt.host && tt.event {
 				want = []string{oldKey, testKey}
 				mock.ExpectQuery("ListLinuxAuditRuleVersionKeys").WithArgs(5).WillReturnRows(sqlmock.NewRows([]string{"audit_key"}).AddRow(oldKey).AddRow(testKey))
+				mock.ExpectQuery("ListLinuxAuditAssignedHosts").WillReturnRows(sqlmock.NewRows([]string{
+					"rule_id", "host_id", "instance_name", "ip", "archive_sync_status",
+				}).AddRow(5, 7, "node-07", "10.0.0.7", "configured"))
 			}
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Params = gin.Params{{Key: "id", Value: "5"}}
 			c.Set(identity.ClaimsContextKey, claims)
-			c.Request = httptest.NewRequest(http.MethodGet, "/rules/5/", nil)
+			c.Request = httptest.NewRequest(http.MethodGet, "/rules/5/?include=assigned_hosts", nil)
 			NewHandler(pool, nil).Get(c)
 			var result struct {
 				Code int
 				Data struct {
-					VersionKeys []string `json:"version_keys"`
+					VersionKeys   []string       `json:"version_keys"`
+					AssignedHosts []assignedHost `json:"assigned_hosts"`
 				}
 			}
 			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || result.Code != 200 || !slices.Equal(result.Data.VersionKeys, want) {
 				t.Fatalf("unexpected rule detail: %s", rec.Body.String())
+			}
+			hosts := result.Data.AssignedHosts
+			if (tt.host && tt.event && (len(hosts) != 1 || hosts[0].ID != 7)) ||
+				(!(tt.host && tt.event) && hosts != nil) {
+				t.Fatalf("unexpected binding access: %s", rec.Body.String())
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)

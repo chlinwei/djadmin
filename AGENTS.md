@@ -23,6 +23,11 @@
 
 **删除类 API 只保留批量删除**：列表型资源一律只提供 `POST <资源前缀>/batch-delete/`（body `{"ids":[...]}`），不新增单条删除接口。全部 API/UI/文档约定见 [docs/architecture/CONVENTIONS.md](docs/architecture/CONVENTIONS.md)（含文档组织约定：新增文档前先查 README 索引，主题已存在则并入，过程性内容进 docs/plans 或 docs/archive）。
 
+## 系统日志采集
+
+- 为 `/var/log/` 下的系统日志新增或调整采集时，先确认当前 Filebeat 版本的官方 `system` 模块是否覆盖目标日志和解析需求。认证日志（如 `auth.log`、`secure`）优先使用 `system/auth`，系统日志（如 `syslog`、`messages`）优先使用 `system/syslog`；适用时不另写自定义 input 或解析器。
+- 不按目录一刀切：`auditd` 日志、应用日志等不属于 `system` fileset 的日志，选用对应官方模块或现有专用采集链路。启用模块前检查同一文件是否已被其他 input 采集，避免重复入库；规则本身不要求自动迁移存量配置。
+
 ## 前端列表筛选（必须遵守）
 
 普通列表按[列表筛选约定](docs/architecture/CONVENTIONS.md#list-filter)实现：输入停顿自动查询，回车或清空立即生效；本地过滤不增加请求，高成本查询保留显式提交。

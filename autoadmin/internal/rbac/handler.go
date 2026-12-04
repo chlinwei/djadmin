@@ -107,7 +107,7 @@ func parsePage(context *gin.Context) (pagination.Page, error) {
 	if err != nil {
 		return pagination.Page{}, err
 	}
-	return pagination.New(number, size), nil
+	return pagination.New(number, size)
 }
 func positive(raw string, fallback int32) (int32, error) {
 	if raw == "" {

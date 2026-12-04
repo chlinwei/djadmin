@@ -57,6 +57,22 @@ dj_agent/
 
 ---
 
+## SSH 登录归档
+
+Linux 的 `configure_ssh_login_archive` 只接受自定义类型任务和四个字符串参数：
+`host_id`（正十进制 ID）、`output`（Elasticsearch HTTP(S) URL）、`stream`（`<prefix>-ssh-login-t<tierID>`）、
+`expires_at`（RFC3339，最多提前 60 秒）。停止时传空的 `stream`，`output` 不使用。成功回执为
+`{"version":2,"ssh_login_configured":true}`，只确认配置操作，不保证入库。
+
+Agent 校验已有 Filebeat 输出与路径冲突后，将官方 `system/auth` 写到 `/etc/filebeat/djadmin-modules.d/djadmin-ssh-login.yml`；
+不开 `syslog`。Filebeat 8.13.0 直接读取 `/var/log/auth.log` 和 `/var/log/secure`，registry 管理偏移；
+首次启用可能采集现有日志。第一次安装模块加载段时校验并重启 Filebeat，后续模块改动热加载。
+普通日志配置保留专用加载段和目标集群，不复用这些路径。已有外部模块配置不会被覆盖。
+
+可将 `DJ_AGENT_TEST_FILEBEAT` 指向官方 8.13.0 二进制运行 `make test`，验证真实模块发出的管道、目标数据流、主机 ID。
+后端设置 `SSH_LOGIN_TEST_ELASTICSEARCH=http://127.0.0.1:<port>` 和 `DJ_AGENT_TEST_FILEBEAT` 后，
+运行 `make test PKG=./internal/logcollect TESTFLAGS='-run TestSSHLogin'`，在一次性 Elasticsearch 实例验证管道安装与真实入库。
+
 ## 🚀 快速开始
 
 ### Ansible 安装

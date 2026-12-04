@@ -35,7 +35,7 @@ func TestListProfilesWithoutApplicationFilterReturnsRows(t *testing.T) {
 	}
 	defer database.Close()
 
-	page := pagination.New(1, 10)
+	page := pagination.Page{Number: 1, Size: 10}
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT COUNT(*) FROM assets_cluster_profile")).
 		WithArgs(clusterProfileCountArgs()...).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(1)))

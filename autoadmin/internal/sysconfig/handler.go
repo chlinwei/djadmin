@@ -94,7 +94,7 @@ func configPage(c *gin.Context) (pagination.Page, error) {
 	if err != nil || size < 1 {
 		return pagination.Page{}, apperror.ErrPageSizeInvalid
 	}
-	return pagination.New(int32(number), int32(size)), nil
+	return pagination.New(int32(number), int32(size))
 }
 func defaultText(value, fallback string) string {
 	if value == "" {

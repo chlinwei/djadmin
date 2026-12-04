@@ -2,6 +2,7 @@ package logcollect
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -26,7 +27,7 @@ func (gateway *archiveTestGateway) ReadySessionGenerations() map[string]uint64 {
 	return map[string]uint64{"node": gateway.generation}
 }
 
-func (gateway *archiveTestGateway) ExecuteOnSession(_ context.Context, instance string, generation uint64, job *pb.AutomationExecuteRequest) (*pb.AutomationExecuteResponse, error) {
+func (gateway *archiveTestGateway) ExecuteOnSession(ctx context.Context, instance string, generation uint64, job *pb.AutomationExecuteRequest) (*pb.AutomationExecuteResponse, error) {
 	if instance != "node" || generation != gateway.generation || job.Action != "configure_rule_audit_archive" || job.Type != "custom" {
 		return nil, errors.New("wrong Agent or action")
 	}
@@ -35,9 +36,12 @@ func (gateway *archiveTestGateway) ExecuteOnSession(_ context.Context, instance 
 		return nil, err
 	}
 	deadline, err := time.Parse(time.RFC3339Nano, request.ExpiresAt)
-	if err != nil || time.Until(deadline) <= 0 || time.Until(deadline) > auditArchiveBudget ||
+	if err != nil || time.Until(deadline) <= 0 || time.Until(deadline) > auditArchiveBudget || job.TimeoutSeconds != 40 ||
 		request.HostID != "8" || request.Routes == nil || (len(request.Routes) == 0) != (request.Output == "") {
 		return nil, errors.New("wrong desired-state wire format")
+	}
+	if receiptDeadline, ok := ctx.Deadline(); !ok || !receiptDeadline.Equal(deadline.Add(auditArchiveReceiptGrace)) {
+		return nil, errors.New("receipt wait must outlast the Agent expiry")
 	}
 	gateway.calls = append(gateway.calls, request)
 	return &pb.AutomationExecuteResponse{Status: "success", ResultDataJson: gateway.reply}, nil
@@ -47,7 +51,7 @@ const confirmedRuleArchive = `{"linux_audit":{"version":1,"archive_configured":t
 
 var desiredAuditColumns = []string{"rule_id", "name", "audit_key", "environment_id", "environment_code",
 	"tier_code", "retention_value", "retention_unit", "daily_size_gb", "rollover_min_index_age",
-	"assigned_instance", "current_instance", "selected_tier"}
+	"assigned_instance", "current_instance", "selected_tier", "rule_type", "rule_config", "path", "permissions"}
 
 func TestRuleAuditArchiveReconcilesLegacyHostAndReconnect(t *testing.T) {
 	pool, mock, err := sqlmock.New()
@@ -56,26 +60,41 @@ func TestRuleAuditArchiveReconcilesLegacyHostAndReconnect(t *testing.T) {
 	}
 	defer pool.Close()
 	handler := &Handler{db: pool}
-	states := make(map[int64]ruleAuditArchiveState)
 	gateway := &archiveTestGateway{generation: 1, reply: `{"linux_audit":{"version":1}}`}
 	emptySweep := func() {
 		t.Helper()
 		mock.ExpectQuery("ListLinuxAuditArchiveHosts").WillReturnRows(sqlmock.NewRows([]string{"id", "instance_name"}).AddRow(8, "node"))
 		mock.ExpectQuery("ListDesiredLinuxAuditArchives").WithArgs(8, "node").WillReturnRows(sqlmock.NewRows(desiredAuditColumns))
-		handler.reconcileRuleAuditArchives(context.Background(), gateway, states)
+		handler.reconcileRuleAuditArchives(context.Background(), gateway)
+	}
+	state := func() ruleAuditArchiveState {
+		value, _ := handler.auditArchiveStates.Load(int64(8))
+		return value.(ruleAuditArchiveState)
 	}
 	emptySweep()
-	if !states[8].refreshAt.IsZero() || states[8].retryAt.IsZero() {
+	if !state().refreshAt.IsZero() || state().retryAt.IsZero() {
 		t.Fatal("success status without archive receipt was cached")
 	}
-	states[8] = ruleAuditArchiveState{} // let the unconfirmed request expire
+	host := db.ListLinuxAuditArchiveHostsRow{ID: 8, InstanceName: sql.NullString{String: "node", Valid: true}}
+	syncNow := func() error {
+		_, err := handler.syncRuleAuditHost(context.Background(), gateway, db.New(pool), host, gateway.generation, true, nil, nil)
+		return err
+	}
+	if err := syncNow(); !errors.Is(err, errAuditArchiveBusy) || len(gateway.calls) != 1 {
+		t.Fatalf("manual request bypassed the automatic request expiry fence: %v", err)
+	}
+	handler.auditArchiveStates.Delete(int64(8)) // let the unconfirmed request expire
 	gateway.reply = confirmedRuleArchive
 	emptySweep()
 	emptySweep()
 	gateway.generation++
 	emptySweep()
-	if len(gateway.calls) != 3 || states[8].generation != 2 || states[8].refreshAt.IsZero() {
-		t.Fatalf("want empty cutoff, retry and reconnect (but no duplicate), got %+v and %+v", gateway.calls, states[8])
+	if len(gateway.calls) != 3 || state().generation != 2 || state().refreshAt.IsZero() {
+		t.Fatalf("want empty cutoff, retry and reconnect (but no duplicate), got %+v and %+v", gateway.calls, state())
+	}
+	mock.ExpectQuery("ListDesiredLinuxAuditArchives").WithArgs(8, "node").WillReturnRows(sqlmock.NewRows(desiredAuditColumns))
+	if err := syncNow(); err != nil || len(gateway.calls) != 4 {
+		t.Fatalf("manual sync must dispatch despite a recent confirmation: %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -91,15 +110,19 @@ func TestRuleAuditArchiveDispatchesFullStateThenClears(t *testing.T) {
 	const secondKey = "djfedcba9876543210fedcba98"
 	desired := []db.ListDesiredLinuxAuditArchivesRow{
 		{RuleID: 9, Name: "passwd", AuditKey: testAuditArchiveKey, EnvironmentID: 2, EnvironmentCode: "prod", TierCode: "7d",
-			RetentionValue: 7, RetentionUnit: "d", DailySizeGb: 1, SelectedTier: "7d"},
-		{RuleID: 12, Name: "shadow", AuditKey: secondKey, EnvironmentID: 2, EnvironmentCode: "prod", TierCode: "30d",
-			RetentionValue: 30, RetentionUnit: "d", DailySizeGb: 1, SelectedTier: "30d"},
+			RetentionValue: 7, RetentionUnit: "d", DailySizeGb: 1, SelectedTier: "7d", RuleType: "file", RuleConfig: "{}"},
+		{RuleID: 12, Name: "ssh", AuditKey: secondKey, EnvironmentID: 2, EnvironmentCode: "prod", TierCode: "30d",
+			RetentionValue: 30, RetentionUnit: "d", DailySizeGb: 1, SelectedTier: "30d", RuleType: "directory", RuleConfig: `{"path":"/etc/ssh","permissions":"wa"}`},
+		{RuleID: 13, Name: "root programs", AuditKey: "dj111111111111111111111111", EnvironmentID: 2, EnvironmentCode: "prod", TierCode: "30d",
+			RetentionValue: 30, RetentionUnit: "d", DailySizeGb: 1, SelectedTier: "30d", RuleType: "command", RuleConfig: `{"preset":"privileged_exec"}`},
+		{RuleID: 14, Name: "file ownership", AuditKey: "dj222222222222222222222222", EnvironmentID: 2, EnvironmentCode: "prod", TierCode: "30d",
+			RetentionValue: 30, RetentionUnit: "d", DailySizeGb: 1, SelectedTier: "30d", RuleType: "permission", RuleConfig: `{"preset":"file_ownership","path":"/etc/ssh","changes":"both"}`},
 	}
 	prepare := func() *sqlmock.Rows {
 		rows := sqlmock.NewRows(desiredAuditColumns)
 		for _, row := range desired {
 			rows.AddRow(row.RuleID, row.Name, row.AuditKey, row.EnvironmentID, row.EnvironmentCode, row.TierCode, row.RetentionValue,
-				row.RetentionUnit, row.DailySizeGb, row.RolloverMinIndexAge, "node", "node", row.SelectedTier)
+				row.RetentionUnit, row.DailySizeGb, row.RolloverMinIndexAge, "node", "node", row.SelectedTier, row.RuleType, row.RuleConfig, row.Path, row.Permissions)
 		}
 		return rows
 	}
@@ -118,7 +141,15 @@ func TestRuleAuditArchiveDispatchesFullStateThenClears(t *testing.T) {
 			t.Fatal(err)
 		}
 		streams.Store(row, func() (string, error) { return stream, nil })
-		wantRoutes = append(wantRoutes, ruleAuditRoute{Key: row.AuditKey, Stream: stream})
+		route := ruleAuditRoute{Key: row.AuditKey, Stream: stream}
+		if row.RuleID == 12 {
+			route.Directory = &ruleAuditDirectory{Path: "/etc/ssh", Permissions: "wa"}
+		} else if row.RuleID == 13 {
+			route.Command = "privileged_exec"
+		} else if row.RuleID == 14 {
+			route.Permission = json.RawMessage(row.RuleConfig)
+		}
+		wantRoutes = append(wantRoutes, route)
 		mock.ExpectExec("RecordLinuxAuditArchiveRoute").WithArgs(8, 3, stream, row.RuleID).WillReturnResult(sqlmock.NewResult(0, 1))
 	}
 	mock.ExpectQuery("ListDesiredLinuxAuditArchives").WithArgs(8, "node").WillReturnRows(prepare())

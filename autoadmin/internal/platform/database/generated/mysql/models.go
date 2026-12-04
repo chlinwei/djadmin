@@ -820,9 +820,10 @@ type LinuxAuditArchiveRoute struct {
 }
 
 type LinuxAuditAssignment struct {
-	RuleID       int64  `json:"rule_id"`
-	HostID       int64  `json:"host_id"`
-	InstanceName string `json:"instance_name"`
+	RuleID            int64  `json:"rule_id"`
+	HostID            int64  `json:"host_id"`
+	InstanceName      string `json:"instance_name"`
+	ArchiveSyncStatus string `json:"archive_sync_status"`
 }
 
 type LinuxAuditRule struct {
@@ -859,6 +860,8 @@ type LinuxAuditVersion struct {
 	Name        string `json:"name"`
 	Path        string `json:"path"`
 	Permissions string `json:"permissions"`
+	RuleType    string `json:"rule_type"`
+	RuleConfig  string `json:"rule_config"`
 }
 
 type MonitorAlertHistory struct {
@@ -1338,6 +1341,18 @@ type SecurityScanTarget struct {
 	FailedItems          int32  `json:"failed_items"`
 	ComplianceRate       string `json:"compliance_rate"`
 	ErrorMessage         string `json:"error_message"`
+}
+
+type SshLoginSetting struct {
+	HostID          int64         `json:"host_id"`
+	ProtectedHostID sql.NullInt64 `json:"protected_host_id"`
+	ClusterID       int64         `json:"cluster_id"`
+	IndexPrefix     string        `json:"index_prefix"`
+	Source          string        `json:"source"`
+	TierID          int64         `json:"tier_id"`
+	Enabled         bool          `json:"enabled"`
+	Applied         bool          `json:"applied"`
+	PendingUntil    int64         `json:"pending_until"`
 }
 
 type SysAgentToken struct {

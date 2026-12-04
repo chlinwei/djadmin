@@ -28,23 +28,27 @@ var auditArchiveRecordHead = regexp.MustCompile(`^(?:node=([^\s\x00]+) )?type=([
 var auditArchiveRecordKey = regexp.MustCompile(`(?:^|[ \t])key="(dj[0-9a-f]{24})"[ \t]*$`)
 
 type archiveGroup struct {
-	ID      string
-	Stamp   int64
-	Records []string
-	Size    int
-	Syscall bool
-	Key     string
-	Target  string
-	Host    string
-	EOE     bool
+	ID        string
+	Stamp     int64
+	Records   []string
+	Size      int
+	Syscall   bool
+	Key       string
+	Target    string
+	Host      string
+	EOE       bool
+	Exec      bool
+	Projected bool               `json:",omitempty"`
+	Command   *commandAuditEvent `json:",omitempty"`
 }
 
 type archiveDocument struct {
-	Message string `json:"message"`
-	Event   string `json:"audit_archive_event"`
-	Key     string `json:"audit_archive_key"`
-	Host    string `json:"audit_archive_host_id"`
-	DocID   string `json:"_djadmin_archive_id"`
+	Message string             `json:"message,omitempty"`
+	Command *commandAuditEvent `json:"command_event,omitempty"`
+	Event   string             `json:"audit_archive_event"`
+	Key     string             `json:"audit_archive_key"`
+	Host    string             `json:"audit_archive_host_id"`
+	DocID   string             `json:"_djadmin_archive_id"`
 }
 
 type archiveAssembler struct {
@@ -55,6 +59,7 @@ type archiveAssembler struct {
 	Pending  int
 	LastRead int64
 	Late     int
+	Partial  int `json:",omitempty"`
 }
 
 func (a *archiveAssembler) accept(line string, state *archiveState) error {
@@ -78,6 +83,11 @@ func (a *archiveAssembler) accept(line string, state *archiveState) error {
 		return nil
 	}
 	a.High = max(a.High, stamp)
+	// EXECVE can arrive before SYSCALL. Use only its identity to fence the
+	// raw route; never copy arguments or arbitrary records into pending data.
+	if head[2] != "EXECVE" && !rawArchiveRecordType(head[2]) {
+		return nil
+	}
 	if a.Groups == nil {
 		a.Groups = make(map[string]*archiveGroup)
 	}
@@ -92,6 +102,60 @@ func (a *archiveAssembler) accept(line string, state *archiveState) error {
 	if group.EOE {
 		return errors.New("audit archive found a kernel record after EOE")
 	}
+	if head[2] == "SYSCALL" {
+		if group.Syscall {
+			return errors.New("audit archive found multiple SYSCALL records for one kernel event")
+		}
+		group.Syscall = true
+	}
+	nativeExec := head[2] == "SYSCALL" && isSupportedExecAuditRecord(line[len(head[0]):])
+	if !group.Projected && (head[2] == "EXECVE" || nativeExec) {
+		a.markExecution(group)
+	}
+	if head[2] == "SYSCALL" {
+		raw, _, _ := strings.Cut(line[len(head[0]):], "\x1d")
+		match := auditArchiveRecordKey.FindStringSubmatch(raw)
+		if match != nil {
+			key := match[1]
+			if route, ok := state.Routes[key]; ok {
+				if route.Command {
+					a.markExecution(group)
+					if stamp <= route.After {
+						return nil
+					}
+					events, err := projectCommandAudit(line, key, route.CommandScope)
+					if err != nil {
+						return err
+					}
+					if len(events) == 1 {
+						group.Command = &events[0]
+						group.Key, group.Host, group.Target = key, state.Host, archiveDestination(state.Host, state.Output, route.Stream)
+					}
+				} else if (route.Syscall || route.ExecWatch && nativeExec) && stamp > route.After {
+					// Before the keyed SYSCALL no preceding records are confirmed to belong to this projection.
+					a.Pending -= group.Size
+					group.Size, group.Records = 0, nil
+					group.Projected = true
+					group.Key, group.Host, group.Target = key, state.Host, archiveDestination(state.Host, state.Output, route.Stream)
+				} else if !route.ExecWatch && !route.Syscall && !group.Exec && stamp > route.After {
+					group.Key, group.Host, group.Target = key, state.Host, archiveDestination(state.Host, state.Output, route.Stream)
+				}
+			}
+		}
+	}
+	if group.Exec {
+		group.EOE = head[2] == "EOE"
+		if !group.Projected {
+			return nil
+		}
+	}
+	if group.Projected {
+		group.EOE = head[2] == "EOE"
+		line = executionWatchLine(line, head[0], head[2])
+		if line == "" {
+			return nil
+		}
+	}
 	size := len(line) + 1
 	if group.Size+size > archiveMaxEvent || a.Pending+size > archiveMaxPending || len(group.Records) >= archiveMaxRecords {
 		return errors.New("audit archive exceeded the pending record limit")
@@ -100,25 +164,80 @@ func (a *archiveAssembler) accept(line string, state *archiveState) error {
 	a.Pending += size
 	group.Records = append(group.Records, line)
 	group.EOE = head[2] == "EOE"
-	if head[2] != "SYSCALL" {
-		return nil
-	}
-	if group.Syscall {
-		return errors.New("audit archive found multiple SYSCALL records for one kernel event")
-	}
-	group.Syscall = true
-	// Enriched auditd output appends interpreted fields after ASCII GS.
-	// Only the kernel's exact, trailing SYSCALL key can select a route.
-	raw, _, _ := strings.Cut(line[len(head[0]):], "\x1d")
-	match := auditArchiveRecordKey.FindStringSubmatch(raw)
-	if match == nil {
-		return nil
-	}
-	if route, ok := state.Routes[match[1]]; ok && stamp > route.After {
-		group.Key, group.Host = match[1], state.Host
-		group.Target = archiveDestination(state.Host, state.Output, route.Stream)
-	}
 	return nil
+}
+
+func (a *archiveAssembler) markExecution(group *archiveGroup) {
+	a.Pending -= group.Size
+	group.Size, group.Records, group.Exec = 0, nil, true
+	if group.Command == nil {
+		group.Key, group.Host, group.Target = "", "", ""
+	}
+}
+
+func (a *archiveAssembler) discardUnclassified() {
+	for _, group := range a.Groups {
+		if !group.Syscall && group.Size != 0 {
+			a.Pending -= group.Size
+			group.Size, group.Records = 0, nil
+			a.Partial++
+		}
+	}
+}
+
+func (a *archiveAssembler) redactPendingArguments() {
+	for _, group := range a.Groups {
+		if group.Projected {
+			for i, line := range group.Records {
+				head := auditArchiveRecordHead.FindStringSubmatch(line)
+				safe := ""
+				if head != nil {
+					safe = executionWatchLine(line, head[0], head[2])
+				}
+				a.Pending += len(safe) - len(line)
+				group.Size += len(safe) - len(line)
+				group.Records[i] = safe
+			}
+			group.Records = slices.DeleteFunc(group.Records, func(line string) bool {
+				if line == "" {
+					a.Pending--
+					group.Size--
+					return true
+				}
+				return false
+			})
+			continue
+		}
+		for _, line := range group.Records {
+			head := auditArchiveRecordHead.FindStringSubmatch(line)
+			if head != nil && (head[2] == "EXECVE" || head[2] == "SYSCALL" && isSupportedExecAuditRecord(line[len(head[0]):])) {
+				a.markExecution(group)
+				break
+			}
+		}
+		if group.Exec {
+			continue
+		}
+		group.Records = slices.DeleteFunc(group.Records, func(line string) bool {
+			head := auditArchiveRecordHead.FindStringSubmatch(line)
+			if head == nil || rawArchiveRecordType(head[2]) {
+				return false
+			}
+			n := len(line) + 1
+			group.Size -= n
+			a.Pending -= n
+			return true
+		})
+	}
+}
+
+func rawArchiveRecordType(kind string) bool {
+	switch kind {
+	case "SYSCALL", "PATH", "CWD", "EOE":
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *archiveAssembler) finish(now time.Time, eof bool) ([]archiveDelivery, error) {
@@ -155,6 +274,7 @@ func (a *archiveAssembler) finish(now time.Time, eof bool) ([]archiveDelivery, e
 		if group.Target != "" {
 			doc := archiveDocument{
 				Message: strings.Join(group.Records, "\n"),
+				Command: group.Command,
 				Event:   group.ID, Key: group.Key, Host: group.Host,
 				DocID: archiveHash(fmt.Sprintf("%s\x00%s\x00%s", group.Target, identity, group.Key)),
 			}

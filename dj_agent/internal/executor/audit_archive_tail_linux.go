@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	archiveReadLimit   = 1 << 20
-	archiveRecordLimit = 64 << 10
-	archiveAnchorSize  = 256
+	archiveReadLimit        = 1 << 20
+	archiveRecordLimit      = 64 << 10
+	archiveAnchorSize       = 256
+	archiveRotationInterval = time.Minute
 )
 
 type archiveCheckpoint struct {
@@ -111,6 +112,12 @@ func (a *ruleAuditArchive) tick(ctx context.Context) error {
 	state, err := loadArchiveState(dir)
 	if err != nil || state.Host == "" {
 		return err
+	}
+	if now := time.Now(); !now.Before(a.nextRotation) {
+		if err := rotateArchiveSegments(dir, state.Outbox); err != nil {
+			return err
+		}
+		a.nextRotation = now.Add(archiveRotationInterval)
 	}
 	content := renderAuditArchiveInputs(a.root, state)
 	if len(state.Routes) != 0 && a.verifiedOutput != state.Output {
@@ -205,6 +212,10 @@ func (a *ruleAuditArchive) tick(ctx context.Context) error {
 	if state.Events.Late != 0 {
 		warning = errors.Join(warning, fmt.Errorf("%d audit records arrived after their EOE or completion timeout; not re-associated", state.Events.Late))
 		state.Events.Late = 0
+	}
+	if state.Events.Partial != 0 {
+		warning = errors.Join(warning, fmt.Errorf("%d audit event fragments arrived before classification and could not be retained across the checkpoint", state.Events.Partial))
+		state.Events.Partial = 0
 	}
 	if err := state.stage(deliveries); err != nil {
 		return err

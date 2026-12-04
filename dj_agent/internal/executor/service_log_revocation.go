@@ -170,7 +170,7 @@ func revokeLogInputs(dir, id string, row logRevocation) error {
 	}
 	var remove []string
 	for _, name := range files {
-		if isAuditArchiveInput(filepath.Base(name)) {
+		if isProtectedFilebeatInput(filepath.Base(name)) {
 			continue
 		}
 		content, err := os.ReadFile(name)

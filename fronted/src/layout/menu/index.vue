@@ -17,6 +17,7 @@ import store from '@/store/index.js'
 import { h, ref, resolveComponent } from 'vue'
 import { onMounted } from 'vue'
 import { getMenuList } from '@/api/menu/index.js'
+import { canViewLinuxLogin, linuxLoginPath } from '@/util/linuxLoginPermissions'
 import { useRouter } from 'vue-router';
 import { computed } from 'vue';
 import { BookOutlined } from '@ant-design/icons-vue'
@@ -51,6 +52,7 @@ const buildMenuItems = (menus = [], parentPrefix = 'menu') => {
     }
 
     const key = normalizeMenuKey(menu, `${parentPrefix}-${index}`)
+    if (key === linuxLoginPath && !canViewLinuxLogin()) return
     const title = String(menu?.name || key)
     const iconName = String(menu?.icon || '').trim() || 'fa-folder'
     const iconVNode = () => h('span', { class: 'menu-icon-wrap' }, [h(FontAwesomeIconComp, { icon: iconName })])

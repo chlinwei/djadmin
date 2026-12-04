@@ -144,6 +144,8 @@ import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { Button, Col, Empty, Input, Row, Spin, Table, Tooltip, message } from 'ant-design-vue'
 import permission from '@/directives/permission'
 import HostPage from './index.vue'
+import BatchLoginSettings from './components/BatchLoginSettings.vue'
+import HostLoginAuditSettings from './components/HostLoginAuditSettings.vue'
 
 const flushPromises = async () => {
   await Promise.resolve()
@@ -153,6 +155,101 @@ const flushPromises = async () => {
 describe('Host Agent 凭证安装与主机编辑保存', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it('主机弹窗统一保存，审计下发未确认时保留弹窗', async () => {
+    const originalPermissions = store.state.perms
+    store.state.perms = ['assets:hosts:view', 'assets:hosts:update', 'security:linux-login:view', 'security:linux-login:configure']
+    const save = vi.fn().mockResolvedValue(false)
+    const wrapper = mount(HostPage, {
+      global: {
+        stubs: { HostLoginAuditSettings: { setup(_, { expose }) {
+          expose({ needsSave: true, validate: () => true, save })
+          return () => h('div')
+        } }, Dialog: true, FontAwesomeIcon: true },
+        directives: { permission },
+      },
+    })
+    try {
+      const state = wrapper.vm.$.setupState
+      await state.onSaveOrCreate(101)
+      await flushPromises()
+      state.formRef = { validate: vi.fn().mockResolvedValue() }
+      await state.handleOk()
+      expect(hostApi.saveOrCreateHost).toHaveBeenCalledOnce()
+      expect(save).toHaveBeenCalledOnce()
+      expect(save.mock.invocationCallOrder[0]).toBeGreaterThan(hostApi.saveOrCreateHost.mock.invocationCallOrder[0])
+      expect(state.dialogVisible).toBe(true)
+    } finally {
+      wrapper.unmount()
+      store.state.perms = originalPermissions
+    }
+  })
+
+  it('主机查看弹窗传入当前主机，新增弹窗不加载审计表单', async () => {
+    const originalPermissions = store.state.perms
+    store.state.perms = ['assets:hosts:view', 'assets:hosts:create', 'security:linux-login:view']
+    const wrapper = mount(HostPage, {
+      global: { stubs: { HostLoginAuditSettings: true, Dialog: true, FontAwesomeIcon: true }, directives: { permission } },
+    })
+    try {
+      const state = wrapper.vm.$.setupState
+      await state.onSaveOrCreate(101)
+      await flushPromises()
+      expect(state.hostReadOnly).toBe(true)
+      expect(wrapper.getComponent(HostLoginAuditSettings).props('hostId')).toBe(101)
+      state.handleCancel()
+      await state.handleAdd()
+      await flushPromises()
+      expect(wrapper.findComponent(HostLoginAuditSettings).exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      store.state.perms = originalPermissions
+    }
+  })
+
+  it.each([false, true])('配置权限=%s 时批量入口使用主机表格勾选', async (allowed) => {
+    const originalPermissions = store.state.perms
+    store.state.perms = ['assets:hosts:view', 'security:linux-login:view', ...(allowed ? ['security:linux-login:configure'] : [])]
+    hostApi.getHostList.mockResolvedValueOnce({
+      data: { code: 200, data: { results: [{ id: 7, instance_name: 'node-7', ip: '192.0.2.7' }], count: 1 } },
+    })
+    const wrapper = mount(HostPage, {
+      global: {
+        components: { AButton: Button, ACol: Col, ARow: Row, ASpin: Spin, ATable: Table, ATooltip: Tooltip, AEmpty: Empty },
+        stubs: {
+          BatchLoginSettings: true, Dialog: true, FontAwesomeIcon: true,
+          ADropdown: { template: '<div><slot /><slot name="overlay" /></div>' },
+          AMenu: { template: '<div><slot /></div>' },
+          AMenuItem: { template: '<button><slot /></button>' },
+        },
+        directives: { permission },
+      },
+    })
+    try {
+      await flushPromises()
+      const getButton = (text) => wrapper.findAll('button').find((button) => button.text() === text)
+      if (!allowed) {
+        expect(getButton('批量登录审计')).toBeUndefined()
+        expect(getButton('批量关闭')).toBeUndefined()
+        return
+      }
+      expect(getButton('批量登录审计').attributes()).toHaveProperty('disabled')
+      wrapper.vm.$.setupState.onSelectChange([7, 8])
+      await wrapper.vm.$nextTick()
+      await getButton('批量开启').trigger('click')
+      expect(wrapper.getComponent(BatchLoginSettings).props('hosts')).toEqual([
+        { value: 7, label: 'node-7 (192.0.2.7)' }, { value: 8, label: '#8' },
+      ])
+      expect(wrapper.getComponent(BatchLoginSettings).props('disable')).toBe(false)
+      wrapper.getComponent(BatchLoginSettings).vm.$emit('close')
+      await wrapper.vm.$nextTick()
+      await getButton('批量关闭').trigger('click')
+      expect(wrapper.getComponent(BatchLoginSettings).props('disable')).toBe(true)
+    } finally {
+      wrapper.unmount()
+      store.state.perms = originalPermissions
+    }
   })
 
   it('主机关键词和精确 ID 共用防抖，非法 ID 不查询，清空即时恢复', async () => {

@@ -104,7 +104,7 @@ func parsePage(context *gin.Context) (pagination.Page, error) {
 	if err != nil {
 		return pagination.Page{}, apperror.ErrPageSizeInvalid
 	}
-	return pagination.New(pageNumber, pageSize), nil
+	return pagination.New(pageNumber, pageSize)
 }
 
 func positiveQueryInt(value string, defaultValue int32) (int32, error) {

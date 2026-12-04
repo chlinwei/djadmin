@@ -43,7 +43,7 @@ func TestParsePageSupportsLegacySize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parsePage() error = %v", err)
 	}
-	if page.Number != 2 || page.Size != 30 || page.Offset != 30 {
+	if page.Number != 2 || page.Size != 100 || page.Offset != 100 {
 		t.Fatalf("unexpected page: %+v", page)
 	}
 }

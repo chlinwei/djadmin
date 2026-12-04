@@ -2,13 +2,14 @@ package logcollect
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"autoadmin/internal/identity"
 	db "autoadmin/internal/platform/database/generated"
 	"autoadmin/internal/shared/apperror"
+	"autoadmin/internal/shared/auditevent"
 
 	"github.com/gin-gonic/gin"
 )
@@ -99,7 +101,7 @@ func (handler *Handler) checkRuleAuditTemplate(ctx context.Context, cluster elas
 	return true, nil
 }
 
-func (handler *Handler) ensureRuleAuditArchive(ctx context.Context, cluster elasticsearchCluster, stream string, ruleID, environmentID int64, key string, tier retentionTierRow) error {
+func (handler *Handler) ensureRuleAuditArchive(ctx context.Context, cluster elasticsearchCluster, stream string, ruleID, environmentID int64, key string, tier retentionTierRow, command bool) error {
 	if !auditArchiveStreamName.MatchString(stream) || !strings.Contains(stream, "-host-audit-") || !auditArchiveKey.MatchString(key) {
 		return errors.New("invalid Linux audit archive identity")
 	}
@@ -119,25 +121,31 @@ func (handler *Handler) ensureRuleAuditArchive(ctx context.Context, cluster elas
 	policy := stream + "-retention"
 	// Match this exact stream at higher priority than the application-log
 	// template. Audit records must not pass through the application field guard.
-	mappings := gin.H{"dynamic": false, "properties": gin.H{
-		"@timestamp": gin.H{"type": "date"}, "message": gin.H{"type": "text", "index": false},
+	properties := gin.H{
+		"@timestamp":            gin.H{"type": "date"},
 		"audit_archive_host_id": gin.H{"type": "keyword"}, "audit_archive_event": gin.H{"type": "keyword"},
 		"audit_archive_key": gin.H{"type": "keyword"},
-	}}
-	// Verify the Agent metadata without letting ingest grok overwrite the supplied
-	// key or event ID. The kernel SYSCALL key must agree with the exact route key.
-	pipelineID := stream + "-parse"
-	pipeline := gin.H{"processors": []gin.H{
-		{"drop": gin.H{"if": "ctx.audit_archive_key != '" + key + "'", "tag": "reject_wrong_key"}},
-		{"grok": gin.H{"field": "audit_archive_event", "patterns": []string{`^(?<audit_archive_epoch>[0-9]{1,14}\.[0-9]{3}):[0-9]{1,20}\z`}}},
-		{"grok": gin.H{"field": "audit_archive_host_id", "patterns": []string{`^[1-9][0-9]{0,18}\z`}}},
-		{"script": gin.H{"lang": "painless", "params": gin.H{"key": key, "newline": "\n"}, "source": verifyRuleAuditMessage}},
-		{"date": gin.H{"field": "audit_archive_epoch", "formats": []string{"UNIX_MS"}}},
-		{"remove": gin.H{"field": "audit_archive_epoch"}},
-	}, "on_failure": []gin.H{{"drop": gin.H{}}}}
+	}
+	settings := gin.H{"index.lifecycle.name": policy}
+	var pipelineID string
+	var pipeline gin.H
+	if command {
+		pipelineID = stream + "-command-parse"
+		settings["index.final_pipeline"] = pipelineID
+		properties["command_event"] = gin.H{"type": "object", "enabled": false}
+		pipeline = commandAuditArchivePipeline(key)
+	} else {
+		if err := handler.ensureRuleAuditOfficialPipelines(ctx, cluster); err != nil {
+			return err
+		}
+		pipelineID = stream + "-parse"
+		settings["index.default_pipeline"] = pipelineID
+		properties["message"] = gin.H{"type": "text", "index": false}
+		pipeline = ruleAuditArchivePipeline(key)
+	}
 	template := gin.H{"index_patterns": []string{stream}, "priority": 300, "data_stream": gin.H{},
 		"_meta":    owner,
-		"template": gin.H{"mappings": mappings, "settings": gin.H{"index.lifecycle.name": policy, "index.default_pipeline": pipelineID}}}
+		"template": gin.H{"mappings": gin.H{"dynamic": false, "properties": properties}, "settings": settings}}
 	if !templateExists {
 		// Reserve this exact name before touching other resources. Two
 		// different rule/environment pairs must never share a colliding name.
@@ -166,10 +174,34 @@ func (handler *Handler) ensureRuleAuditArchive(ctx context.Context, cluster elas
 	return nil
 }
 
+func ruleAuditArchivePipeline(key string) gin.H {
+	// Verify the kernel SYSCALL key without letting ingest overwrite the
+	// supplied identity. Painless exposes the String overload of indexOf.
+	reject := func(name string, config gin.H) gin.H {
+		config["on_failure"] = []gin.H{{"drop": gin.H{}}}
+		return gin.H{name: config}
+	}
+	processors := []gin.H{
+		{"drop": gin.H{"if": "ctx.audit_archive_key != '" + key + "'", "tag": "reject_wrong_key"}},
+		reject("grok", gin.H{"field": "audit_archive_event", "patterns": []string{`^(?<audit_archive_epoch>[0-9]{1,14}\.[0-9]{3}):[0-9]{1,20}\z`}}),
+		reject("grok", gin.H{"field": "audit_archive_host_id", "patterns": []string{`^[1-9][0-9]{0,18}\z`}}),
+		reject("script", gin.H{"lang": "painless", "params": gin.H{
+			"key": key, "newline": "\n", "enrichment_separator": "\x1d", "tab": "\t",
+		}, "source": verifyRuleAuditMessage}),
+		reject("date", gin.H{"field": "audit_archive_epoch", "formats": []string{"UNIX_MS"}}),
+		{"remove": gin.H{"field": "audit_archive_epoch"}},
+	}
+	// Reject bad identities before parsing; an adapter failure must not
+	// silently discard an otherwise valid archive event.
+	return gin.H{"processors": append(processors, ruleAuditOfficialProcessors()...)}
+}
+
 const verifyRuleAuditMessage = `
 if (!(ctx.message instanceof String)) { throw new IllegalArgumentException('missing audit records'); }
 String marker = ' msg=audit(' + ctx.audit_archive_event + '):';
 String keyField = 'key="' + params.key + '"';
+String enrichmentSeparator = params.enrichment_separator;
+String tab = params.tab;
 String node = null;
 boolean matched = false;
 for (String line : ctx.message.splitOnToken(params.newline)) {
@@ -182,10 +214,9 @@ for (String line : ctx.message.splitOnToken(params.newline)) {
   if (node == null) { node = currentNode; }
   else if (node != currentNode) { throw new IllegalArgumentException('audit node mismatch'); }
   if (line.substring(typeStart, typeEnd) == 'type=SYSCALL') {
-    int enrichment = line.indexOf(29);
+    int enrichment = line.indexOf(enrichmentSeparator);
     String raw = (enrichment < 0 ? line : line.substring(0, enrichment)).trim();
-    int start = raw.length() - keyField.length();
-    if (matched || start < 1 || !raw.endsWith(keyField) || (raw.charAt(start - 1) != 32 && raw.charAt(start - 1) != 9)) {
+    if (matched || !(raw.endsWith(' ' + keyField) || raw.endsWith(tab + keyField))) {
       throw new IllegalArgumentException('audit rule key mismatch');
     }
     matched = true;
@@ -212,15 +243,24 @@ func (handler *Handler) putAuditArchiveResource(ctx context.Context, cluster ela
 const auditArchiveMaxHits = 1000
 
 type auditArchiveRecord struct {
-	Event   string `json:"audit_archive_event"`
-	Time    string `json:"@timestamp"`
-	Message string `json:"message"`
-	Key     string `json:"audit_archive_key"`
-	HostID  string `json:"audit_archive_host_id"`
+	Event   string                   `json:"audit_archive_event"`
+	Time    string                   `json:"@timestamp"`
+	Message string                   `json:"message"`
+	Key     string                   `json:"audit_archive_key"`
+	HostID  string                   `json:"audit_archive_host_id"`
+	Command *auditevent.CommandEvent `json:"command_event"`
 }
 
 func (handler *Handler) searchAuditArchive(ctx context.Context, cluster elasticsearchCluster, stream string, scope []gin.H, source []string) ([]auditArchiveRecord, error) {
-	body := gin.H{"query": gin.H{"bool": gin.H{"filter": scope}}, "_source": source, "size": auditArchiveMaxHits + 1}
+	hits, err := handler.searchAuditArchivePage(ctx, cluster, stream, gin.H{"filter": scope}, source, auditArchiveMaxHits+1)
+	if len(hits) > auditArchiveMaxHits {
+		return nil, apperror.New(400, "归档结果超过上限，请缩小时间范围")
+	}
+	return hits, err
+}
+
+func (handler *Handler) searchAuditArchivePage(ctx context.Context, cluster elasticsearchCluster, stream string, scope gin.H, source []string, size int) ([]auditArchiveRecord, error) {
+	body := gin.H{"query": gin.H{"bool": scope}, "_source": source, "size": size}
 	payload, err := handler.elasticsearchRequestRaw(ctx, cluster, http.MethodPost, stream+"/_search?allow_partial_search_results=false", body)
 	if err != nil {
 		return nil, err
@@ -240,9 +280,6 @@ func (handler *Handler) searchAuditArchive(ctx context.Context, cluster elastics
 		result.Shards == nil || result.Shards.Failed == nil || *result.Shards.Failed != 0 || result.Hits.Records == nil {
 		return nil, errors.New("归档查询未返回完整结果，请重试")
 	}
-	if len(result.Hits.Records) > auditArchiveMaxHits {
-		return nil, apperror.New(400, "归档结果超过上限，请缩小时间范围")
-	}
 	out := make([]auditArchiveRecord, 0, len(result.Hits.Records))
 	for _, hit := range result.Hits.Records {
 		if hit.Source.Event == "" {
@@ -253,20 +290,30 @@ func (handler *Handler) searchAuditArchive(ctx context.Context, cluster elastics
 	return out, nil
 }
 
-func (handler *Handler) ruleAuditArchiveEventRecords(ctx context.Context, cluster elasticsearchCluster, stream string, id int64, key string, from, to time.Time) ([]auditArchiveRecord, error) {
+func (handler *Handler) ruleAuditArchiveEventRecords(ctx context.Context, cluster elasticsearchCluster, stream string, id int64, key string, from, to time.Time, events []string, command bool) ([]auditArchiveRecord, error) {
 	hostID := strconv.FormatInt(id, 10)
-	hits, err := handler.searchAuditArchive(ctx, cluster, stream, []gin.H{
+	scope := []gin.H{
 		{"term": gin.H{"audit_archive_host_id": hostID}},
 		{"term": gin.H{"audit_archive_key": key}},
 		{"range": gin.H{"@timestamp": gin.H{"gte": from.UTC(), "lte": to.UTC()}}},
-	}, []string{"audit_archive_event", "@timestamp", "message", "audit_archive_host_id", "audit_archive_key"})
+	}
+	if len(events) != 0 {
+		scope = append(scope, gin.H{"terms": gin.H{"audit_archive_event": events}})
+	}
+	source := []string{"audit_archive_event", "@timestamp", "audit_archive_host_id", "audit_archive_key"}
+	if command {
+		source = append(source, "command_event")
+	} else {
+		source = append(source, "message")
+	}
+	hits, err := handler.searchAuditArchive(ctx, cluster, stream, scope, source)
 	if err != nil {
 		return nil, err
 	}
 	for _, hit := range hits {
 		stamp, err := time.Parse(time.RFC3339Nano, hit.Time)
 		if err != nil || stamp.Before(from) || stamp.After(to) || !auditArchiveEventID.MatchString(hit.Event) ||
-			hit.HostID != hostID || hit.Key != key || hit.Message == "" {
+			hit.HostID != hostID || hit.Key != key || !validArchivePayload(hit, stamp, command) {
 			return nil, errors.New("审计归档记录缺少有效的主机、规则或事件证据")
 		}
 		epoch, _, _ := strings.Cut(hit.Event, ":")
@@ -278,11 +325,14 @@ func (handler *Handler) ruleAuditArchiveEventRecords(ctx context.Context, cluste
 	return hits, nil
 }
 
-func (handler *Handler) auditArchiveEventRecords(ctx context.Context, cluster elasticsearchCluster, stream string, id int64, key string, from, to time.Time) ([]auditArchiveRecord, error) {
+func (handler *Handler) auditArchiveEventRecords(ctx context.Context, cluster elasticsearchCluster, stream string, id int64, key string, from, to time.Time, selected []string) ([]auditArchiveRecord, error) {
 	host := gin.H{"term": gin.H{"audit_archive_host_id": strconv.FormatInt(id, 10)}}
 	window := gin.H{"range": gin.H{"@timestamp": gin.H{"gte": from.UTC(), "lte": to.UTC()}}}
-	hits, err := handler.searchAuditArchive(ctx, cluster, stream,
-		[]gin.H{host, window, {"term": gin.H{"audit_archive_key": key}}}, []string{"audit_archive_event"})
+	scope := []gin.H{host, window, {"term": gin.H{"audit_archive_key": key}}}
+	if len(selected) != 0 {
+		scope = append(scope, gin.H{"terms": gin.H{"audit_archive_event": selected}})
+	}
+	hits, err := handler.searchAuditArchive(ctx, cluster, stream, scope, []string{"audit_archive_event"})
 	if err != nil || len(hits) == 0 {
 		return hits, err
 	}
@@ -298,10 +348,15 @@ func (handler *Handler) auditArchiveEventRecords(ctx context.Context, cluster el
 
 func (handler *Handler) AuditArchiveEvents(c *gin.Context) {
 	id := parseID(c.Param("hostId"))
-	key := c.Query("key")
+	key, hasKey := c.GetQuery("key")
+	keys := c.QueryArray("keys")
+	cursor, event := c.Query("cursor"), c.Query("event")
 	from, first := time.Parse(time.RFC3339, c.Query("from"))
 	to, last := time.Parse(time.RFC3339, c.Query("to"))
-	if id < 1 || !auditArchiveKey.MatchString(key) || first != nil || last != nil || !to.After(from) || to.Sub(from) > 24*time.Hour {
+	combined := len(keys) != 0
+	if id < 1 || first != nil || last != nil || !to.After(from) || to.Sub(from) > 24*time.Hour ||
+		(combined && (hasKey || event != "" || !validCombinedAuditKeys(keys))) ||
+		(!combined && !auditArchiveKey.MatchString(key)) {
 		response.Error(c, apperror.ErrInvalidRequest)
 		return
 	}
@@ -311,77 +366,65 @@ func (handler *Handler) AuditArchiveEvents(c *gin.Context) {
 		response.Error(c, apperror.ErrTokenInvalid)
 		return
 	}
-	output, err := handler.auditArchiveOutput(ctx, id, key, from, to)
-	slog.InfoContext(ctx, "Linux audit archive queried", "actor", claims.Username, "host_id", id, "audit_key", key, "from", from, "to", to, "success", err == nil)
+	var result gin.H
+	var err error
+	if combined {
+		slices.Sort(keys)
+		result, err = handler.auditArchiveList(ctx, id, keys, from, to, cursor, true)
+	} else {
+		keys = []string{key}
+		result, err = handler.auditArchiveResult(ctx, id, key, from, to, cursor, event)
+	}
+	slog.InfoContext(ctx, "Linux audit archive queried", "actor", claims.Username, "host_id", id, "audit_keys", keys, "from", from, "to", to, "success", err == nil)
 	if err != nil {
 		response.Error(c, err)
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	response.Success(c, gin.H{"output": output})
+	response.Success(c, result)
 }
 
-func (handler *Handler) auditArchiveOutput(ctx context.Context, id int64, key string, from, to time.Time) (string, error) {
+type auditArchiveProfile struct {
+	ruleType string
+	preset   string
+}
+
+func (handler *Handler) auditArchiveRoutes(ctx context.Context, id int64, instance, key string, raw bool) ([]db.ListLinuxAuditArchiveRoutesRow, auditArchiveProfile, error) {
+	var profile auditArchiveProfile
 	q := db.New(handler.db)
-	host, err := q.GetHost(ctx, id)
-	if err != nil {
-		return "", err
+	rule, err := q.GetLinuxAuditEventRuleType(ctx, db.GetLinuxAuditEventRuleTypeParams{AuditKey: key, HostID: id, HostName: instance})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, profile, apperror.New(404, "该主机没有对应的规则下发历史")
 	}
-	matches, err := q.HasLinuxAuditEventScope(ctx, db.HasLinuxAuditEventScopeParams{AuditKey: key, HostID: id, HostName: host.InstanceName.String})
 	if err != nil {
-		return "", err
+		return nil, profile, err
 	}
-	if matches == 0 {
-		return "", apperror.New(404, "该主机没有对应的规则下发历史")
+	ruleType := rule.RuleType
+	profile = auditArchiveProfile{ruleType: ruleType, preset: auditevent.PermissionPreset(rule.RuleConfig)}
+	if raw && !auditevent.SupportsRawEvents(ruleType) {
+		return nil, profile, apperror.New(409, "该规则类型不支持查询原始审计事件")
+	}
+	if !auditevent.SupportsArchive(ruleType) || ruleType == auditevent.PermissionRuleType && profile.preset == "" {
+		return nil, profile, apperror.New(409, "该规则类型或预设不支持查询归档事件")
 	}
 	routes, err := q.ListLinuxAuditArchiveRoutes(ctx, db.ListLinuxAuditArchiveRoutesParams{HostID: id, AuditKey: key})
 	if err != nil {
-		return "", err
+		return nil, profile, err
+	}
+	if ruleType == auditevent.CommandRuleType || ruleType == auditevent.PermissionRuleType {
+		// Host-level legacy streams never carried these typed rules.
+		routes = slices.DeleteFunc(routes, func(route db.ListLinuxAuditArchiveRoutesRow) bool { return route.RuleID == 0 })
 	}
 	if len(routes) == 0 {
-		return "", apperror.New(404, "该主机未配置过审计归档")
+		return nil, profile, apperror.New(404, "该主机未配置过审计归档")
 	}
 	if len(routes) > 20 {
-		return "", apperror.New(409, "该主机的历史归档流过多，请联系管理员")
+		return nil, profile, apperror.New(409, "该主机的历史归档流过多，请联系管理员")
 	}
-	var records []auditArchiveRecord
 	for _, route := range routes {
 		if !auditArchiveStreamName.MatchString(route.Stream) || !strings.Contains(route.Stream, "-host-audit-") {
-			return "", errors.New("无效的归档流归属")
-		}
-		cluster, err := handler.loadElasticsearchClusterByID(ctx, route.ClusterID)
-		if err != nil {
-			return "", err
-		}
-		search := handler.auditArchiveEventRecords
-		if route.RuleID != 0 {
-			search = handler.ruleAuditArchiveEventRecords
-		}
-		hits, err := search(ctx, cluster, route.Stream, id, key, from, to)
-		if err != nil {
-			return "", err
-		}
-		records = append(records, hits...)
-		if len(records) > auditArchiveMaxHits {
-			return "", apperror.New(400, "归档结果超过上限，请缩小时间范围")
+			return nil, profile, errors.New("无效的归档流归属")
 		}
 	}
-	sort.SliceStable(records, func(i, j int) bool {
-		if records[i].Time != records[j].Time {
-			return records[i].Time < records[j].Time
-		}
-		return records[i].Event < records[j].Event
-	})
-	var output strings.Builder
-	for _, record := range records {
-		if record.Message == "" {
-			return "", errors.New("归档中缺少审计原文")
-		}
-		if output.Len()+len(record.Message)+1 > 128*1024 {
-			return "", apperror.New(400, "归档结果超过上限，请缩小时间范围")
-		}
-		output.WriteString(record.Message)
-		output.WriteByte('\n')
-	}
-	return output.String(), nil
+	return routes, profile, nil
 }

@@ -1,6 +1,8 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { getToken } from '@/api/user/index.js'
 import { getMenuList } from '@/api/menu/index.js'
+import { canViewLinuxLogin, linuxLoginPath } from '@/util/linuxLoginPermissions'
+import { canViewHostAuditEvents, hostAuditEventsRoute } from '@/views/security/linux-audit/eventRoute'
 // 菜单动态入口不包含测试文件，避免组件测试及 Vitest 被打入生产懒加载包。
 export const modules = import.meta.glob(["../views/**", "!../views/**/*.{spec,test}.{js,ts}"]);
 
@@ -83,6 +85,25 @@ export const staticRouterMap = [
                 path: '/sys/security/linux-audit',
                 name: 'Linux 审计',
                 component: () => import('../views/security/linux-audit/index.vue'),
+            },
+            {
+                path: '/sys/security/linux-audit/rules/:ruleId/hosts/:hostId/events/:auditKey',
+                name: hostAuditEventsRoute,
+                component: () => import('../views/security/linux-audit/events.vue'),
+                props: true,
+                beforeEnter: () => {
+                    if (!getToken()) return { path: '/login' }
+                    return canViewHostAuditEvents() || { path: '/index' }
+                },
+            },
+            {
+                path: linuxLoginPath,
+                name: 'SSH 登录审计',
+                component: () => import('../views/security/linux-login/index.vue'),
+                beforeEnter: () => {
+                    if (!getToken()) return { path: '/login' }
+                    return canViewLinuxLogin() || { path: '/index' }
+                },
             },
             {
                 path: '/sys/security/baseline/scans/:id',
@@ -357,7 +378,8 @@ function collectLeafRoutes(menuList, collector = []) {
         const children = Array.isArray(item?.children) ? item.children : []
         const component = resolveMenuComponent(item?.component)
 
-        if (item?.path && component) {
+        // The static SSH audit route owns this guard even when the menu provides a component.
+        if (item?.path && item.path !== linuxLoginPath && component) {
             collector.push({
                 path: item.path,
                 name: item.name,

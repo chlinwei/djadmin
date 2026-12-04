@@ -365,9 +365,10 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	linuxAudit := engine.Group("/sys/security/linux-audit", middleware.Authenticate(tokens), middleware.RequirePermission("security:linux-audit:view"))
 	linuxAudit.GET("/rules/", linuxAuditHandler.List)
 	linuxAudit.GET("/rules/:id/", linuxAuditHandler.Get)
-	linuxAudit.POST("/rules/", middleware.RequirePermission("security:linux-audit:create"), linuxAuditHandler.Save)
-	linuxAudit.PATCH("/rules/:id/", middleware.RequirePermission("security:linux-audit:update"), linuxAuditHandler.Save)
-	linuxAudit.POST("/rules/batch-delete/", middleware.RequirePermission("security:linux-audit:delete"), linuxAuditHandler.BatchDelete)
+	linuxAudit.POST("/rules/", middleware.RequirePermission("security:linux-audit:create"), linuxAuditHandler.Create)
+	linuxAudit.PUT("/rules/:id/archive-tier/", middleware.RequirePermission("assets:hosts:view"),
+		middleware.RequirePermission("security:linux-audit:archive"), middleware.RequirePermission("security:linux-audit:update"),
+		linuxAuditHandler.UpdateArchiveTier)
 	// Any request reaching an Agent also requires asset visibility; changing a watch additionally requires deploy permission.
 	linuxAudit.POST("/rules/:id/apply/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:deploy"), linuxAuditHandler.Apply)
 	linuxAudit.POST("/rules/:id/revoke/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:deploy"), linuxAuditHandler.Revoke)
@@ -474,7 +475,18 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	// 与监控域挂在同一个 /monitor 路由组下，共用组级鉴权；两者的依赖由上面统一构造。
 	logcollectHandler := logcollect.NewHandler(database, gateway, playbookHandler, secretEncryptor, packageRoot)
 	linuxAudit.GET("/archive/tiers/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:archive"), logcollectHandler.AuditArchiveTiers)
+	linuxAudit.POST("/rules/:id/sync-archive/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:archive"), logcollectHandler.SyncRuleAuditArchive)
+	linuxAudit.POST("/rules/batch-delete/", middleware.RequirePermission("assets:hosts:view"),
+		middleware.RequirePermission("security:linux-audit:delete"), middleware.RequirePermission("security:linux-audit:archive"),
+		linuxAuditHandler.BatchDelete(logcollectHandler.PurgeRuleAuditArchive))
 	linuxAudit.GET("/hosts/:hostId/archive/events/", middleware.RequirePermission("assets:hosts:view"), middleware.RequirePermission("security:linux-audit:events"), logcollectHandler.AuditArchiveEvents)
+	linuxLogin := engine.Group("/sys/security/linux-login", middleware.Authenticate(tokens),
+		middleware.RequirePermission("security:linux-login:view"), middleware.RequirePermission("assets:hosts:view"))
+	linuxLogin.GET("/events/", logcollectHandler.SSHLoginEvents)
+	linuxLogin.GET("/hosts/", logcollectHandler.SSHLoginEnabledHosts)
+	linuxLogin.GET("/hosts/:hostId/settings/", logcollectHandler.SSHLoginSettings)
+	linuxLogin.PUT("/hosts/:hostId/settings/", middleware.RequirePermission("security:linux-login:configure"), logcollectHandler.SetSSHLoginSettings)
+	linuxLogin.POST("/hosts/:hostId/enable/", middleware.RequirePermission("security:linux-login:configure"), logcollectHandler.EnableSSHLoginIfNotEnabled)
 	logcollectHandler.ConfigureLiveTail(tokens, allowedOrigins)
 	engine.GET("/ws/monitor/log-tail/", logcollectHandler.LiveTail)
 	// Filebeat 选包同样可能在架构缺失时补采一次资产信息。

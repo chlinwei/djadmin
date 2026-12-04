@@ -12,15 +12,6 @@ import (
 	"time"
 )
 
-const archiveLinuxAuditRule = `-- name: ArchiveLinuxAuditRule :exec
-UPDATE linux_audit_rule SET archived = TRUE WHERE id = ?
-`
-
-func (q *Queries) ArchiveLinuxAuditRule(ctx context.Context, id int64) error {
-	_, err := q.db.ExecContext(ctx, archiveLinuxAuditRule, id)
-	return err
-}
-
 const countLinuxAuditAssignments = `-- name: CountLinuxAuditAssignments :one
 SELECT COUNT(*) FROM linux_audit_assignment WHERE rule_id = ?
 `
@@ -38,6 +29,21 @@ SELECT COUNT(*) FROM linux_audit_rule
 
 func (q *Queries) CountLinuxAuditRules(ctx context.Context) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countLinuxAuditRules)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countLinuxAuditUnownedPurgeRoutes = `-- name: CountLinuxAuditUnownedPurgeRoutes :one
+SELECT COUNT(*) FROM linux_audit_archive_route ar
+WHERE ar.rule_id = ? AND NOT EXISTS (
+  SELECT 1 FROM linux_audit_rule_archive_stream s
+  WHERE s.rule_id = ar.rule_id AND s.cluster_id = ar.cluster_id AND s.stream = ar.stream
+)
+`
+
+func (q *Queries) CountLinuxAuditUnownedPurgeRoutes(ctx context.Context, ruleID int64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countLinuxAuditUnownedPurgeRoutes, ruleID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -104,8 +110,8 @@ func (q *Queries) CreateLinuxAuditTask(ctx context.Context, arg CreateLinuxAudit
 }
 
 const createLinuxAuditVersion = `-- name: CreateLinuxAuditVersion :exec
-INSERT INTO linux_audit_version (rule_id, version, audit_key, name, path, permissions)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO linux_audit_version (rule_id, version, audit_key, name, path, permissions, rule_type, rule_config)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateLinuxAuditVersionParams struct {
@@ -115,6 +121,8 @@ type CreateLinuxAuditVersionParams struct {
 	Name        string `json:"name"`
 	Path        string `json:"path"`
 	Permissions string `json:"permissions"`
+	RuleType    string `json:"rule_type"`
+	RuleConfig  string `json:"rule_config"`
 }
 
 func (q *Queries) CreateLinuxAuditVersion(ctx context.Context, arg CreateLinuxAuditVersionParams) error {
@@ -125,6 +133,8 @@ func (q *Queries) CreateLinuxAuditVersion(ctx context.Context, arg CreateLinuxAu
 		arg.Name,
 		arg.Path,
 		arg.Permissions,
+		arg.RuleType,
+		arg.RuleConfig,
 	)
 	return err
 }
@@ -140,6 +150,51 @@ type DeleteLinuxAuditAssignmentParams struct {
 
 func (q *Queries) DeleteLinuxAuditAssignment(ctx context.Context, arg DeleteLinuxAuditAssignmentParams) error {
 	_, err := q.db.ExecContext(ctx, deleteLinuxAuditAssignment, arg.RuleID, arg.HostID)
+	return err
+}
+
+const deleteLinuxAuditRule = `-- name: DeleteLinuxAuditRule :exec
+DELETE FROM linux_audit_rule WHERE id = ?
+`
+
+func (q *Queries) DeleteLinuxAuditRule(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, deleteLinuxAuditRule, id)
+	return err
+}
+
+const deleteLinuxAuditRuleArchiveRoutes = `-- name: DeleteLinuxAuditRuleArchiveRoutes :exec
+DELETE FROM linux_audit_archive_route WHERE rule_id = ?
+`
+
+func (q *Queries) DeleteLinuxAuditRuleArchiveRoutes(ctx context.Context, ruleID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteLinuxAuditRuleArchiveRoutes, ruleID)
+	return err
+}
+
+const deleteLinuxAuditRuleArchiveStreams = `-- name: DeleteLinuxAuditRuleArchiveStreams :exec
+DELETE FROM linux_audit_rule_archive_stream WHERE rule_id = ?
+`
+
+func (q *Queries) DeleteLinuxAuditRuleArchiveStreams(ctx context.Context, ruleID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteLinuxAuditRuleArchiveStreams, ruleID)
+	return err
+}
+
+const deleteLinuxAuditRuleTasks = `-- name: DeleteLinuxAuditRuleTasks :exec
+DELETE FROM linux_audit_task WHERE rule_id = ?
+`
+
+func (q *Queries) DeleteLinuxAuditRuleTasks(ctx context.Context, ruleID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteLinuxAuditRuleTasks, ruleID)
+	return err
+}
+
+const deleteLinuxAuditRuleVersions = `-- name: DeleteLinuxAuditRuleVersions :exec
+DELETE FROM linux_audit_version WHERE rule_id = ?
+`
+
+func (q *Queries) DeleteLinuxAuditRuleVersions(ctx context.Context, ruleID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteLinuxAuditRuleVersions, ruleID)
 	return err
 }
 
@@ -204,7 +259,7 @@ func (q *Queries) GetLatestLinuxAuditTask(ctx context.Context, arg GetLatestLinu
 }
 
 const getLinuxAuditAssignment = `-- name: GetLinuxAuditAssignment :one
-SELECT rule_id, host_id, instance_name FROM linux_audit_assignment
+SELECT rule_id, host_id, instance_name, archive_sync_status FROM linux_audit_assignment
 WHERE rule_id = ? AND host_id = ?
 `
 
@@ -216,12 +271,45 @@ type GetLinuxAuditAssignmentParams struct {
 func (q *Queries) GetLinuxAuditAssignment(ctx context.Context, arg GetLinuxAuditAssignmentParams) (LinuxAuditAssignment, error) {
 	row := q.db.QueryRowContext(ctx, getLinuxAuditAssignment, arg.RuleID, arg.HostID)
 	var i LinuxAuditAssignment
-	err := row.Scan(&i.RuleID, &i.HostID, &i.InstanceName)
+	err := row.Scan(
+		&i.RuleID,
+		&i.HostID,
+		&i.InstanceName,
+		&i.ArchiveSyncStatus,
+	)
+	return i, err
+}
+
+const getLinuxAuditEventRuleType = `-- name: GetLinuxAuditEventRuleType :one
+SELECT v.rule_type, v.rule_config, v.permissions FROM linux_audit_version v
+WHERE v.audit_key = ? AND EXISTS (
+  SELECT 1 FROM linux_audit_task t
+  WHERE t.rule_id = v.rule_id AND t.version = v.version AND t.host_id = ?
+    AND t.host_name = ? AND t.action = 'apply'
+)
+`
+
+type GetLinuxAuditEventRuleTypeParams struct {
+	AuditKey string `json:"audit_key"`
+	HostID   int64  `json:"host_id"`
+	HostName string `json:"host_name"`
+}
+
+type GetLinuxAuditEventRuleTypeRow struct {
+	RuleType    string `json:"rule_type"`
+	RuleConfig  string `json:"rule_config"`
+	Permissions string `json:"permissions"`
+}
+
+func (q *Queries) GetLinuxAuditEventRuleType(ctx context.Context, arg GetLinuxAuditEventRuleTypeParams) (GetLinuxAuditEventRuleTypeRow, error) {
+	row := q.db.QueryRowContext(ctx, getLinuxAuditEventRuleType, arg.AuditKey, arg.HostID, arg.HostName)
+	var i GetLinuxAuditEventRuleTypeRow
+	err := row.Scan(&i.RuleType, &i.RuleConfig, &i.Permissions)
 	return i, err
 }
 
 const getLinuxAuditRule = `-- name: GetLinuxAuditRule :one
-SELECT r.id, r.archived, v.version, v.audit_key, v.name, v.path, v.permissions, r.archive_tier
+SELECT r.id, r.archived, v.version, v.audit_key, v.name, v.path, v.permissions, r.archive_tier, v.rule_type, v.rule_config
 FROM linux_audit_rule r JOIN linux_audit_version v ON v.rule_id = r.id
 WHERE r.id = ?
 ORDER BY v.version DESC LIMIT 1
@@ -236,6 +324,8 @@ type GetLinuxAuditRuleRow struct {
 	Path        string `json:"path"`
 	Permissions string `json:"permissions"`
 	ArchiveTier string `json:"archive_tier"`
+	RuleType    string `json:"rule_type"`
+	RuleConfig  string `json:"rule_config"`
 }
 
 func (q *Queries) GetLinuxAuditRule(ctx context.Context, id int64) (GetLinuxAuditRuleRow, error) {
@@ -250,6 +340,8 @@ func (q *Queries) GetLinuxAuditRule(ctx context.Context, id int64) (GetLinuxAudi
 		&i.Path,
 		&i.Permissions,
 		&i.ArchiveTier,
+		&i.RuleType,
+		&i.RuleConfig,
 	)
 	return i, err
 }
@@ -272,32 +364,11 @@ func (q *Queries) GetLinuxAuditRuleArchiveStream(ctx context.Context, arg GetLin
 	return stream, err
 }
 
-const hasLinuxAuditEventScope = `-- name: HasLinuxAuditEventScope :one
-SELECT COUNT(*) FROM linux_audit_version v
-WHERE v.audit_key = ? AND EXISTS (
-  SELECT 1 FROM linux_audit_task t
-  WHERE t.rule_id = v.rule_id AND t.version = v.version AND t.host_id = ?
-    AND t.host_name = ? AND t.action = 'apply'
-)
-`
-
-type HasLinuxAuditEventScopeParams struct {
-	AuditKey string `json:"audit_key"`
-	HostID   int64  `json:"host_id"`
-	HostName string `json:"host_name"`
-}
-
-func (q *Queries) HasLinuxAuditEventScope(ctx context.Context, arg HasLinuxAuditEventScopeParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, hasLinuxAuditEventScope, arg.AuditKey, arg.HostID, arg.HostName)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
 const listDesiredLinuxAuditArchives = `-- name: ListDesiredLinuxAuditArchives :many
 SELECT a.rule_id, initial.name, v.audit_key, e.id AS environment_id, e.code AS environment_code,
        tier.code AS tier_code, tier.retention_value, tier.retention_unit, tier.daily_size_gb, tier.rollover_min_index_age,
-       a.instance_name AS assigned_instance, h.instance_name AS current_instance, r.archive_tier AS selected_tier
+       a.instance_name AS assigned_instance, h.instance_name AS current_instance, r.archive_tier AS selected_tier,
+       v.rule_type, v.rule_config, v.path, v.permissions
 FROM linux_audit_assignment a
 JOIN assets_host h ON h.id = a.host_id AND h.instance_name = a.instance_name
 JOIN assets_business_environment e ON e.id = h.environment_id
@@ -307,12 +378,20 @@ JOIN linux_audit_version v ON v.rule_id = r.id
 JOIN monitor_log_retention_tier tier ON tier.code = r.archive_tier AND tier.enabled = TRUE
 WHERE a.host_id = ? AND a.instance_name = ?
   AND h.is_deleted_in_cloud = FALSE AND r.archived = FALSE AND r.archive_tier <> ''
+  AND v.rule_type IN ('file', 'directory', 'command', 'permission', 'syscall')
   AND v.version = (SELECT MAX(prior.version) FROM linux_audit_version prior WHERE prior.rule_id = r.id)
   AND EXISTS (
     SELECT 1 FROM linux_audit_task t
     WHERE t.rule_id = r.id AND t.version = v.version AND t.host_id = a.host_id
       AND t.host_name = a.instance_name AND t.action = 'apply' AND t.status IN ('applied', 'applied_runtime')
   )
+  AND (v.rule_type = 'file' OR EXISTS (
+    SELECT 1 FROM linux_audit_task t
+    WHERE t.id = (SELECT MAX(last.id) FROM linux_audit_task last
+                  WHERE last.rule_id = r.id AND last.version = v.version
+                    AND last.host_id = a.host_id AND last.host_name = a.instance_name)
+      AND t.action = 'apply' AND t.status = 'applied_runtime'
+  ))
 ORDER BY a.rule_id
 `
 
@@ -335,6 +414,10 @@ type ListDesiredLinuxAuditArchivesRow struct {
 	AssignedInstance    string         `json:"assigned_instance"`
 	CurrentInstance     sql.NullString `json:"current_instance"`
 	SelectedTier        string         `json:"selected_tier"`
+	RuleType            string         `json:"rule_type"`
+	RuleConfig          string         `json:"rule_config"`
+	Path                string         `json:"path"`
+	Permissions         string         `json:"permissions"`
 }
 
 func (q *Queries) ListDesiredLinuxAuditArchives(ctx context.Context, arg ListDesiredLinuxAuditArchivesParams) ([]ListDesiredLinuxAuditArchivesRow, error) {
@@ -360,6 +443,10 @@ func (q *Queries) ListDesiredLinuxAuditArchives(ctx context.Context, arg ListDes
 			&i.AssignedInstance,
 			&i.CurrentInstance,
 			&i.SelectedTier,
+			&i.RuleType,
+			&i.RuleConfig,
+			&i.Path,
+			&i.Permissions,
 		); err != nil {
 			return nil, err
 		}
@@ -516,7 +603,7 @@ func (q *Queries) ListLinuxAuditArchiveRoutes(ctx context.Context, arg ListLinux
 }
 
 const listLinuxAuditAssignedHosts = `-- name: ListLinuxAuditAssignedHosts :many
-SELECT a.rule_id, a.host_id, a.instance_name, h.ip
+SELECT a.rule_id, a.host_id, a.instance_name, h.ip, a.archive_sync_status
 FROM linux_audit_assignment a
 LEFT JOIN assets_host h ON h.id = a.host_id AND h.instance_name = a.instance_name
 WHERE a.rule_id IN (/*SLICE:rule_ids*/?)
@@ -524,10 +611,11 @@ ORDER BY a.rule_id, a.instance_name, a.host_id
 `
 
 type ListLinuxAuditAssignedHostsRow struct {
-	RuleID       int64          `json:"rule_id"`
-	HostID       int64          `json:"host_id"`
-	InstanceName string         `json:"instance_name"`
-	Ip           sql.NullString `json:"ip"`
+	RuleID            int64          `json:"rule_id"`
+	HostID            int64          `json:"host_id"`
+	InstanceName      string         `json:"instance_name"`
+	Ip                sql.NullString `json:"ip"`
+	ArchiveSyncStatus string         `json:"archive_sync_status"`
 }
 
 func (q *Queries) ListLinuxAuditAssignedHosts(ctx context.Context, ruleIds []int64) ([]ListLinuxAuditAssignedHostsRow, error) {
@@ -554,6 +642,7 @@ func (q *Queries) ListLinuxAuditAssignedHosts(ctx context.Context, ruleIds []int
 			&i.HostID,
 			&i.InstanceName,
 			&i.Ip,
+			&i.ArchiveSyncStatus,
 		); err != nil {
 			return nil, err
 		}
@@ -568,8 +657,107 @@ func (q *Queries) ListLinuxAuditAssignedHosts(ctx context.Context, ruleIds []int
 	return items, nil
 }
 
+const listLinuxAuditRuleLegacyPurgeRoutes = `-- name: ListLinuxAuditRuleLegacyPurgeRoutes :many
+SELECT DISTINCT ar.cluster_id, ar.stream, t.host_id
+FROM linux_audit_task t
+JOIN linux_audit_archive_route ar ON ar.host_id = t.host_id AND ar.rule_id = 0
+WHERE t.rule_id = ? AND t.action = 'apply'
+ORDER BY ar.cluster_id, ar.stream, t.host_id
+`
+
+type ListLinuxAuditRuleLegacyPurgeRoutesRow struct {
+	ClusterID int64  `json:"cluster_id"`
+	Stream    string `json:"stream"`
+	HostID    int64  `json:"host_id"`
+}
+
+func (q *Queries) ListLinuxAuditRuleLegacyPurgeRoutes(ctx context.Context, ruleID int64) ([]ListLinuxAuditRuleLegacyPurgeRoutesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listLinuxAuditRuleLegacyPurgeRoutes, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLinuxAuditRuleLegacyPurgeRoutesRow{}
+	for rows.Next() {
+		var i ListLinuxAuditRuleLegacyPurgeRoutesRow
+		if err := rows.Scan(&i.ClusterID, &i.Stream, &i.HostID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLinuxAuditRulePurgeStreams = `-- name: ListLinuxAuditRulePurgeStreams :many
+SELECT cluster_id, stream, environment_id
+FROM linux_audit_rule_archive_stream WHERE rule_id = ?
+ORDER BY cluster_id, stream
+`
+
+type ListLinuxAuditRulePurgeStreamsRow struct {
+	ClusterID     int64  `json:"cluster_id"`
+	Stream        string `json:"stream"`
+	EnvironmentID int64  `json:"environment_id"`
+}
+
+func (q *Queries) ListLinuxAuditRulePurgeStreams(ctx context.Context, ruleID int64) ([]ListLinuxAuditRulePurgeStreamsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listLinuxAuditRulePurgeStreams, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLinuxAuditRulePurgeStreamsRow{}
+	for rows.Next() {
+		var i ListLinuxAuditRulePurgeStreamsRow
+		if err := rows.Scan(&i.ClusterID, &i.Stream, &i.EnvironmentID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLinuxAuditRuleVersionKeys = `-- name: ListLinuxAuditRuleVersionKeys :many
+SELECT audit_key FROM linux_audit_version WHERE rule_id = ? ORDER BY version
+`
+
+func (q *Queries) ListLinuxAuditRuleVersionKeys(ctx context.Context, ruleID int64) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listLinuxAuditRuleVersionKeys, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var audit_key string
+		if err := rows.Scan(&audit_key); err != nil {
+			return nil, err
+		}
+		items = append(items, audit_key)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLinuxAuditRules = `-- name: ListLinuxAuditRules :many
-SELECT r.id, r.archived, v.version, v.audit_key, v.name, v.path, v.permissions, r.archive_tier
+SELECT r.id, r.archived, v.version, v.audit_key, v.name, v.path, v.permissions, r.archive_tier, v.rule_type, v.rule_config
 FROM linux_audit_rule r JOIN linux_audit_version v ON v.rule_id = r.id
 WHERE v.version = (SELECT MAX(prior.version) FROM linux_audit_version prior WHERE prior.rule_id = r.id)
 ORDER BY r.archived, r.id DESC
@@ -590,6 +778,8 @@ type ListLinuxAuditRulesRow struct {
 	Path        string `json:"path"`
 	Permissions string `json:"permissions"`
 	ArchiveTier string `json:"archive_tier"`
+	RuleType    string `json:"rule_type"`
+	RuleConfig  string `json:"rule_config"`
 }
 
 func (q *Queries) ListLinuxAuditRules(ctx context.Context, arg ListLinuxAuditRulesParams) ([]ListLinuxAuditRulesRow, error) {
@@ -610,6 +800,8 @@ func (q *Queries) ListLinuxAuditRules(ctx context.Context, arg ListLinuxAuditRul
 			&i.Path,
 			&i.Permissions,
 			&i.ArchiveTier,
+			&i.RuleType,
+			&i.RuleConfig,
 		); err != nil {
 			return nil, err
 		}
@@ -727,6 +919,38 @@ func (q *Queries) RecordLinuxAuditRuleArchiveStream(ctx context.Context, arg Rec
 		arg.EnvironmentID,
 		arg.ClusterID,
 		arg.Stream,
+	)
+	return err
+}
+
+const setLinuxAuditAssignmentArchiveSyncStatus = `-- name: SetLinuxAuditAssignmentArchiveSyncStatus :exec
+UPDATE linux_audit_assignment
+SET archive_sync_status = ?
+WHERE linux_audit_assignment.rule_id = ?
+  AND linux_audit_assignment.host_id = ?
+  AND linux_audit_assignment.instance_name = ?
+  AND NOT EXISTS (
+    SELECT 1 FROM linux_audit_task t
+    WHERE t.rule_id = linux_audit_assignment.rule_id AND t.host_id = linux_audit_assignment.host_id
+      AND t.started_at >= ?
+  )
+`
+
+type SetLinuxAuditAssignmentArchiveSyncStatusParams struct {
+	Status        string    `json:"status"`
+	RuleID        int64     `json:"rule_id"`
+	HostID        int64     `json:"host_id"`
+	InstanceName  string    `json:"instance_name"`
+	SyncStartedAt time.Time `json:"sync_started_at"`
+}
+
+func (q *Queries) SetLinuxAuditAssignmentArchiveSyncStatus(ctx context.Context, arg SetLinuxAuditAssignmentArchiveSyncStatusParams) error {
+	_, err := q.db.ExecContext(ctx, setLinuxAuditAssignmentArchiveSyncStatus,
+		arg.Status,
+		arg.RuleID,
+		arg.HostID,
+		arg.InstanceName,
+		arg.SyncStartedAt,
 	)
 	return err
 }

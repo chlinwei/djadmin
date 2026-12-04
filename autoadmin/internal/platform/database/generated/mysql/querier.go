@@ -19,7 +19,6 @@ type Querier interface {
 	AddSharedLogSourceLink(ctx context.Context, arg AddSharedLogSourceLinkParams) error
 	AddUserRole(ctx context.Context, arg AddUserRoleParams) error
 	AdvanceSharedLogSourceGeneration(ctx context.Context, id int64) error
-	ArchiveLinuxAuditRule(ctx context.Context, id int64) error
 	ArchiveSharedLogSource(ctx context.Context, id int64) error
 	CancelAgentJobHostLogsByExecution(ctx context.Context, arg CancelAgentJobHostLogsByExecutionParams) error
 	// 用户在运行记录中心取消 Agent 安装/更新作业时，同步把对应的 assets_agent_job 与主机日志
@@ -57,6 +56,7 @@ type Querier interface {
 	CloseMaintenanceWindow(ctx context.Context, arg CloseMaintenanceWindowParams) error
 	CompleteNotificationIntent(ctx context.Context, arg CompleteNotificationIntentParams) error
 	CompleteScheduledTask(ctx context.Context, arg CompleteScheduledTaskParams) error
+	ConfirmSSHLoginSetting(ctx context.Context, arg ConfirmSSHLoginSettingParams) (int64, error)
 	CountAPITokensByApiID(ctx context.Context, apiID string) (int64, error)
 	CountActiveAgentInstallJobs(ctx context.Context, hostIds []sql.NullInt64) (int64, error)
 	CountAlertGroupBindings(ctx context.Context, groupID string) (int64, error)
@@ -129,6 +129,7 @@ type Querier interface {
 	CountJobs(ctx context.Context, arg CountJobsParams) (int64, error)
 	CountLinuxAuditAssignments(ctx context.Context, ruleID int64) (int64, error)
 	CountLinuxAuditRules(ctx context.Context) (int64, error)
+	CountLinuxAuditUnownedPurgeRoutes(ctx context.Context, ruleID int64) (int64, error)
 	CountLogCollectionFilterRules(ctx context.Context, arg CountLogCollectionFilterRulesParams) (int64, error)
 	// ---- 日志解析规则 / 采集过滤规则的引用计数与应用名称（读路径的补充列）----
 	CountLogDefinitionReferences(ctx context.Context, processingRuleID sql.NullInt64) (int64, error)
@@ -284,6 +285,7 @@ type Querier interface {
 	CreateOperationAudit(ctx context.Context, arg CreateOperationAuditParams) error
 	CreateProject(ctx context.Context, arg CreateProjectParams) (sql.Result, error)
 	CreateRole(ctx context.Context, arg CreateRoleParams) (sql.Result, error)
+	CreateSSHLoginSetting(ctx context.Context, arg CreateSSHLoginSettingParams) error
 	CreateScheduledTaskLog(ctx context.Context, arg CreateScheduledTaskLogParams) error
 	CreateSchedulerExecution(ctx context.Context, arg CreateSchedulerExecutionParams) error
 	CreateSecurityIssue(ctx context.Context, arg CreateSecurityIssueParams) (int64, error)
@@ -366,6 +368,11 @@ type Querier interface {
 	DeleteInspectionTask(ctx context.Context, id int64) (int64, error)
 	DeleteInspectionTaskGroups(ctx context.Context, taskID int64) error
 	DeleteLinuxAuditAssignment(ctx context.Context, arg DeleteLinuxAuditAssignmentParams) error
+	DeleteLinuxAuditRule(ctx context.Context, id int64) error
+	DeleteLinuxAuditRuleArchiveRoutes(ctx context.Context, ruleID int64) error
+	DeleteLinuxAuditRuleArchiveStreams(ctx context.Context, ruleID int64) error
+	DeleteLinuxAuditRuleTasks(ctx context.Context, ruleID int64) error
+	DeleteLinuxAuditRuleVersions(ctx context.Context, ruleID int64) error
 	DeleteLogCollectionFilterRule(ctx context.Context, id int64) (sql.Result, error)
 	DeleteLogCollectionTarget(ctx context.Context, id int64) (sql.Result, error)
 	DeleteLogProcessingRule(ctx context.Context, id int64) (sql.Result, error)
@@ -592,6 +599,7 @@ type Querier interface {
 	GetLatestSecurityRuleObservation(ctx context.Context, arg GetLatestSecurityRuleObservationParams) (GetLatestSecurityRuleObservationRow, error)
 	GetLatestTargetInstallHistory(ctx context.Context, targetID sql.NullInt64) (GetLatestTargetInstallHistoryRow, error)
 	GetLinuxAuditAssignment(ctx context.Context, arg GetLinuxAuditAssignmentParams) (LinuxAuditAssignment, error)
+	GetLinuxAuditEventRuleType(ctx context.Context, arg GetLinuxAuditEventRuleTypeParams) (GetLinuxAuditEventRuleTypeRow, error)
 	GetLinuxAuditRule(ctx context.Context, id int64) (GetLinuxAuditRuleRow, error)
 	GetLinuxAuditRuleArchiveStream(ctx context.Context, arg GetLinuxAuditRuleArchiveStreamParams) (string, error)
 	GetLogBatchJob(ctx context.Context, id int64) (GetLogBatchJobRow, error)
@@ -640,6 +648,7 @@ type Querier interface {
 	GetProject(ctx context.Context, id int64) (GetProjectRow, error)
 	GetProjectNameByID(ctx context.Context, id int64) (string, error)
 	GetRoleByID(ctx context.Context, id int32) (SysRole, error)
+	GetSSHLoginSetting(ctx context.Context, hostID int64) (SshLoginSetting, error)
 	// 扫描头（不含目标与明细）。原来用 JSON_OBJECT 在库里拼响应体，PG 没有该函数，
 	// 改为取出各列、由应用层组装 JSON（见 docs/architecture/SQL_DESIGN.md §4.2）。
 	GetScanHeader(ctx context.Context, id int64) (GetScanHeaderRow, error)
@@ -677,7 +686,6 @@ type Querier interface {
 	GetUsernameByID(ctx context.Context, id int32) (string, error)
 	GetWebSSHAuditID(ctx context.Context, id int64) (int64, error)
 	GetWebSSHSessionContent(ctx context.Context, id int64) (GetWebSSHSessionContentRow, error)
-	HasLinuxAuditEventScope(ctx context.Context, arg HasLinuxAuditEventScopeParams) (int64, error)
 	// 作业实时输出块（运行期间才存在，结束时由执行方删除）：
 	InsertAutomationJobLogChunk(ctx context.Context, arg InsertAutomationJobLogChunkParams) error
 	InterruptBaselineDispatchTargets(ctx context.Context, arg InterruptBaselineDispatchTargetsParams) error
@@ -776,6 +784,7 @@ type Querier interface {
 	// 保留档位列表（下拉/管理路径用：只列启用的）。
 	// 识别流名要的是**全部**档位码，用 ListRetentionTierCodes：停用一个档位不该让既有流变成"未识别"。
 	ListEnabledRetentionTiers(ctx context.Context) ([]ListEnabledRetentionTiersRow, error)
+	ListEnabledSSHLoginHosts(ctx context.Context) ([]ListEnabledSSHLoginHostsRow, error)
 	// 服务维度元数据（编码维度，便于与流名对齐）：存储水位页要"把每一层的成员都列出来（含没有任何
 	// 日志的）"，光靠流里解析出的服务码做不到——那样没日志的服务就不出现在统计里。
 	// 环境是**服务上的属性**（assets_business_environment 不挂在业务系统下），所以"某业务系统下的环境"
@@ -842,6 +851,9 @@ type Querier interface {
 	ListLinuxAuditArchivePolicies(ctx context.Context) ([]ListLinuxAuditArchivePoliciesRow, error)
 	ListLinuxAuditArchiveRoutes(ctx context.Context, arg ListLinuxAuditArchiveRoutesParams) ([]ListLinuxAuditArchiveRoutesRow, error)
 	ListLinuxAuditAssignedHosts(ctx context.Context, ruleIds []int64) ([]ListLinuxAuditAssignedHostsRow, error)
+	ListLinuxAuditRuleLegacyPurgeRoutes(ctx context.Context, ruleID int64) ([]ListLinuxAuditRuleLegacyPurgeRoutesRow, error)
+	ListLinuxAuditRulePurgeStreams(ctx context.Context, ruleID int64) ([]ListLinuxAuditRulePurgeStreamsRow, error)
+	ListLinuxAuditRuleVersionKeys(ctx context.Context, ruleID int64) ([]string, error)
 	ListLinuxAuditRules(ctx context.Context, arg ListLinuxAuditRulesParams) ([]ListLinuxAuditRulesRow, error)
 	ListLinuxAuditTasks(ctx context.Context, ruleID int64) ([]ListLinuxAuditTasksRow, error)
 	// 应用实例名只在同一主机内唯一；按服务、实例与事件已有的主机 IP 联查，
@@ -914,6 +926,8 @@ type Querier interface {
 	// 对账用：仍在 running 的作业（含各自超时与开始时间），由对账循环判断是否已失联。
 	// 超时在任务表上、作业行只存 task_id，口径与 GetJobTyped 一致（无任务时回落 600s）。
 	ListRunningAutomationJobs(ctx context.Context) ([]ListRunningAutomationJobsRow, error)
+	ListSSHLoginSettings(ctx context.Context) ([]ListSSHLoginSettingsRow, error)
+	ListSSHLoginTiers(ctx context.Context) ([]ListSSHLoginTiersRow, error)
 	ListScanTargets(ctx context.Context, scanID int64) ([]ListScanTargetsRow, error)
 	ListScans(ctx context.Context, arg ListScansParams) ([]ListScansRow, error)
 	ListScheduledDeploymentChecks(ctx context.Context) ([]ListScheduledDeploymentChecksRow, error)
@@ -1052,6 +1066,7 @@ type Querier interface {
 	LockManagedAlertDraft(ctx context.Context) (json.RawMessage, error)
 	LockOwnAlertMediaBindingEnabled(ctx context.Context, arg LockOwnAlertMediaBindingEnabledParams) (LockOwnAlertMediaBindingEnabledRow, error)
 	LockProjectEnabled(ctx context.Context, id int64) (bool, error)
+	LockSSHLoginHost(ctx context.Context, id int64) (int64, error)
 	LockSchedulerConfig(ctx context.Context) (SysConfig, error)
 	LockSchedulerTask(ctx context.Context, id int64) (SchedulerScheduledtask, error)
 	LockSecurityIssueHost(ctx context.Context, id int64) (int64, error)
@@ -1136,6 +1151,7 @@ type Querier interface {
 	SetAutomationTaskEnabled(ctx context.Context, arg SetAutomationTaskEnabledParams) error
 	// 仅改状态 + 报错文案（失败/跳过两类终态），不动计数列。
 	SetBaselineScanTargetStatus(ctx context.Context, arg SetBaselineScanTargetStatusParams) error
+	SetLinuxAuditAssignmentArchiveSyncStatus(ctx context.Context, arg SetLinuxAuditAssignmentArchiveSyncStatusParams) error
 	SetLinuxAuditRuleArchiveTier(ctx context.Context, arg SetLinuxAuditRuleArchiveTierParams) error
 	SetLogTargetLastError(ctx context.Context, arg SetLogTargetLastErrorParams) error
 	SetLogTargetRuntimeStatus(ctx context.Context, arg SetLogTargetRuntimeStatusParams) error
@@ -1214,6 +1230,7 @@ type Querier interface {
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) error
 	UpdateProjectEnabled(ctx context.Context, arg UpdateProjectEnabledParams) error
 	UpdateRole(ctx context.Context, arg UpdateRoleParams) error
+	UpdateSSHLoginSetting(ctx context.Context, arg UpdateSSHLoginSettingParams) error
 	UpdateScheduledTask(ctx context.Context, arg UpdateScheduledTaskParams) error
 	UpdateSecurityIssue(ctx context.Context, arg UpdateSecurityIssueParams) error
 	// 迟到失败仅补全发现时间，不覆盖较新的检查结论。

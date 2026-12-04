@@ -4,15 +4,21 @@ package executor
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -29,8 +35,12 @@ var archiveTempName = regexp.MustCompile(`^\.write-[A-Z2-7]{26}$`)
 var archiveDestinationName = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type archiveRoute struct {
-	Stream string
-	After  int64
+	Stream       string
+	After        int64
+	Command      bool   `json:",omitempty"`
+	CommandScope string `json:",omitempty"`
+	ExecWatch    bool   `json:",omitempty"`
+	Syscall      bool   `json:",omitempty"`
 }
 
 type archiveDelivery struct {
@@ -165,6 +175,8 @@ func loadArchiveState(dir *os.File) (*archiveState, error) {
 	if json.Unmarshal(raw, &state) != nil || !state.valid() {
 		return nil, errors.New("Linux rule audit archive checkpoint is invalid")
 	}
+	state.Events.redactPendingArguments()
+	state.Events.discardUnclassified()
 	return &state, nil
 }
 
@@ -176,10 +188,17 @@ func (s *archiveState) valid() bool {
 		(s.Source.Path != "" && (!validAuditPath(s.Source.Path) || s.Source.Offset < 0)) {
 		return false
 	}
+	profiles := make(map[string]bool)
 	for k, route := range s.Routes {
-		if !auditKeyPattern.MatchString(k) || !validArchiveStream(route.Stream) {
+		if !auditKeyPattern.MatchString(k) || !validArchiveStream(route.Stream) ||
+			route.Command && (route.ExecWatch || route.Syscall) || route.ExecWatch && route.Syscall ||
+			route.CommandScope != "" && (!route.Command || !validAuditCommandPreset(route.CommandScope) || route.CommandScope == "privileged_exec") {
 			return false
 		}
+		if profile, exists := profiles[route.Stream]; exists && (profile || route.Command) {
+			return false
+		}
+		profiles[route.Stream] = route.Command
 	}
 	pending := 0
 	for _, group := range s.Events.Groups {
@@ -188,6 +207,12 @@ func (s *archiveState) valid() bool {
 		}
 		if group.Target != "" && (!archiveDestinationName.MatchString(group.Target) ||
 			!auditKeyPattern.MatchString(group.Key) || group.Host != s.Host || !group.Syscall) {
+			return false
+		}
+		if group.Command != nil && (!group.Exec || group.Target == "" || group.Command.ID != group.ID || len(group.Records) != 0 || group.Size != 0) {
+			return false
+		}
+		if group.Projected && (group.Target == "" || group.Command != nil) {
 			return false
 		}
 		pending += group.Size
@@ -204,6 +229,9 @@ func (s *archiveState) valid() bool {
 }
 
 func storeArchiveState(dir *os.File, state *archiveState) error {
+	// A command rule can already be live before it has an archive route.
+	// Keep unclassified PATH/CWD in the current batch only, not on disk.
+	state.Events.discardUnclassified()
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return err
@@ -223,6 +251,9 @@ func (s *archiveState) stage(deliveries []archiveDelivery) error {
 		if !archiveDestinationName.MatchString(delivery.destination) {
 			return errors.New("invalid Linux rule audit spool destination")
 		}
+		if (delivery.document.Command == nil) == (delivery.document.Message == "") {
+			return errors.New("Linux rule audit spool document must contain exactly one event format")
+		}
 		batch := batches[delivery.destination]
 		if batch == nil {
 			batch = new(bytes.Buffer)
@@ -241,10 +272,9 @@ func (s *archiveState) stage(deliveries []archiveDelivery) error {
 	return nil
 }
 
-// Filebeat 8.x does not expose a supported per-file Elasticsearch ACK to the
-// Agent. Retain all published segments, never evict on age/size, and fail closed
-// with explicit backpressure until an operator verifies delivery and frees space.
-func checkArchiveCapacity(dir *os.File, additional map[string][]byte) error {
+// Rotate only published segments. The checkpoint may reference a partially
+// published batch; preserve every file in that batch until publication commits.
+func rotateArchiveSegments(dir *os.File, outbox map[string][]byte) (err error) {
 	fd, err := unix.Openat(int(dir.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -259,9 +289,23 @@ func checkArchiveCapacity(dir *os.File, additional map[string][]byte) error {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	if len(names) >= archiveMaxFiles+4 {
+		return errors.New("audit archive spool exceeds the directory inspection limit")
+	}
+	type segment struct {
+		name  string
+		size  int64
+		mtime unix.Timespec
+	}
+	var published []segment
 	var bytesUsed int64
-	count := 0
-	seen := make(map[string]bool)
+	var batchBytes int64
+	for _, raw := range outbox {
+		batchBytes += int64(len(raw))
+	}
+	if len(outbox) > archiveMaxFiles || batchBytes > archiveMaxSpool {
+		return errors.New("Linux rule audit archive batch exceeds spool capacity")
+	}
 	for _, name := range names {
 		if name == archiveStateName {
 			continue
@@ -287,19 +331,50 @@ func checkArchiveCapacity(dir *os.File, additional map[string][]byte) error {
 		if !archiveSegmentName.MatchString(name) {
 			return errors.New("audit archive spool contains an unexpected entry")
 		}
-		count++
-		bytesUsed += stat.Size
-		seen[name] = true
-	}
-	for name, raw := range additional {
-		if !seen[name] {
-			count++
-			bytesUsed += int64(len(raw))
+		if raw, pending := outbox[name]; pending {
+			if stat.Size != int64(len(raw)) {
+				return errors.New("audit archive spool segment differs from its durable outbox")
+			}
+			continue
 		}
+		published = append(published, segment{name, stat.Size, stat.Mtim})
+		bytesUsed += stat.Size
 	}
-	if len(names) >= archiveMaxFiles+4 || count > archiveMaxFiles || bytesUsed > archiveMaxSpool ||
-		(len(additional) == 0 && (count >= archiveMaxFiles || bytesUsed >= archiveMaxSpool)) {
-		return errors.New("Linux rule audit archive spool is full; verify delivery before removing retained segments")
+	count := len(published) + len(outbox)
+	bytesUsed += batchBytes
+	if count <= archiveMaxFiles && bytesUsed <= archiveMaxSpool {
+		return nil
+	}
+	slices.SortFunc(published, func(a, b segment) int {
+		if a.mtime.Sec != b.mtime.Sec {
+			return cmp.Compare(a.mtime.Sec, b.mtime.Sec)
+		}
+		if a.mtime.Nsec != b.mtime.Nsec {
+			return cmp.Compare(a.mtime.Nsec, b.mtime.Nsec)
+		}
+		return cmp.Compare(a.name, b.name)
+	})
+	var removed int
+	var freed int64
+	defer func() {
+		if removed != 0 {
+			err = errors.Join(err, dir.Sync())
+			slog.Warn("Linux rule audit archive rotated old segments without ingestion confirmation",
+				"segments", removed, "bytes", freed)
+		}
+	}()
+	for _, file := range published {
+		if count <= archiveMaxFiles && bytesUsed <= archiveMaxSpool {
+			break
+		}
+		if err := unix.Unlinkat(fd, file.name, 0); err == nil {
+			removed++
+			freed += file.size
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("rotate Linux audit archive segment %q: %w", file.name, err)
+		}
+		count--
+		bytesUsed -= file.size
 	}
 	return nil
 }
@@ -308,10 +383,107 @@ func flushArchiveOutbox(dir *os.File, state *archiveState) error {
 	if len(state.Outbox) == 0 {
 		return nil
 	}
-	if err := checkArchiveCapacity(dir, state.Outbox); err != nil {
+	if err := publishArchiveOutbox(dir, state.Outbox); err != nil {
 		return err
 	}
-	for name, raw := range state.Outbox {
+	state.Outbox = nil
+	return storeArchiveState(dir, state)
+}
+
+// Filter by the embedded key, not the filename: old streams may contain
+// several rules, and the same rule may have used several destinations.
+func filterRevokedArchiveSegment(name string, raw []byte, keys map[string]bool) (string, []byte, error) {
+	var keep []byte
+	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
+		if len(line) == 0 {
+			continue
+		}
+		var doc struct {
+			Key string `json:"audit_archive_key"`
+		}
+		if json.Unmarshal(line, &doc) != nil || !auditKeyPattern.MatchString(doc.Key) {
+			return "", nil, fmt.Errorf("invalid audit archive record in %q", name)
+		}
+		if !keys[doc.Key] {
+			keep = append(append(keep, line...), '\n')
+		}
+	}
+	if bytes.Equal(raw, keep) {
+		return name, raw, nil
+	}
+	if len(keep) == 0 {
+		return "", nil, nil
+	}
+	// Filebeat tracks immutable segments by path. A deterministic new path
+	// lets a retry find the same replacement without overwriting it.
+	hash := sha256.New()
+	io.WriteString(hash, name)
+	hash.Write(keep)
+	id := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hash.Sum(nil)[:16])
+	return name[:64] + "-" + id + ".ndjson", keep, nil
+}
+
+func cleanRevokedArchiveSegments(ctx context.Context, dir *os.File, keys map[string]bool) error {
+	list, err := dir.Readdirnames(archiveMaxFiles + 4)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if len(list) >= archiveMaxFiles+4 {
+		return errors.New("audit archive spool exceeds the directory inspection limit")
+	}
+	for _, name := range list {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !archiveSegmentName.MatchString(name) {
+			if strings.HasSuffix(name, ".ndjson") {
+				return fmt.Errorf("unexpected audit archive segment %q", name)
+			}
+			continue
+		}
+		raw, err := readArchiveTrusted(dir, name, archiveMaxState, true)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		replacement, keep, err := filterRevokedArchiveSegment(name, raw, keys)
+		if err != nil {
+			return err
+		}
+		if replacement == name {
+			continue
+		}
+		if replacement != "" {
+			err := archiveAtomicWrite(dir, replacement, keep, true)
+			if errors.Is(err, os.ErrExist) {
+				existing, err := readArchiveTrusted(dir, replacement, len(keep), true)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(existing, keep) {
+					return fmt.Errorf("replacement audit archive segment %q differs", replacement)
+				}
+			} else if err != nil {
+				return err
+			}
+		}
+		if err := unix.Unlinkat(int(dir.Fd()), name, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := dir.Sync(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func publishArchiveOutbox(dir *os.File, outbox map[string][]byte) error {
+	if err := rotateArchiveSegments(dir, outbox); err != nil {
+		return err
+	}
+	for name, raw := range outbox {
 		existing, err := readArchiveTrusted(dir, name, len(raw), true)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
@@ -326,6 +498,5 @@ func flushArchiveOutbox(dir *os.File, state *archiveState) error {
 	}
 	// A crash between segment publication and this checkpoint replays the
 	// same names, verifies existing bytes, and never overwrites a segment.
-	state.Outbox = nil
-	return storeArchiveState(dir, state)
+	return nil
 }

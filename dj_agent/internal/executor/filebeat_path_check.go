@@ -55,7 +55,7 @@ func decodeFilebeatFiles(params map[string]any, inputsDir string) ([]filebeatCon
 		path, pathOK := row["path"].(string)
 		content, contentOK := row["content"].(string)
 		if !pathOK || !contentOK || content == "" || filepath.Dir(path) != inputsDir ||
-			filepath.Clean(path) != path || !strings.HasSuffix(path, ".yml") || isAuditArchiveInput(filepath.Base(path)) || seen[path] {
+			filepath.Clean(path) != path || !strings.HasSuffix(path, ".yml") || isProtectedFilebeatInput(filepath.Base(path)) || seen[path] {
 			return nil, fmt.Errorf("invalid or duplicate managed Filebeat path %q", path)
 		}
 		total += len(content)
@@ -247,6 +247,10 @@ func checkFilebeatPathsWithArchive(ctx context.Context, files []filebeatConfigFi
 			if !isRuleArchive && strings.HasPrefix(input.ID, "djadmin-linux-rule-audit-") {
 				return receipt, errors.New("Filebeat input ID is reserved for Linux audit archive")
 			}
+			isSSHArchive := filepath.Base(file.Path) == sshLoginArchiveInput
+			if !isSSHArchive && (input.ID == sshLoginArchiveID || strings.HasPrefix(input.ID, sshLoginArchiveID+"-")) {
+				return receipt, errors.New("Filebeat input ID is reserved for SSH login archive")
+			}
 			ids[input.ID] = true
 			receipt.InputsChecked++
 			if receipt.InputsChecked > maxFilebeatCheckInputs {
@@ -259,6 +263,10 @@ func checkFilebeatPathsWithArchive(ctx context.Context, files []filebeatConfigFi
 				resolvedDir, _ := filepath.EvalSymlinks(filepath.Dir(pattern))
 				if !isRuleArchive && (matchesSpool || resolvedDir == spool) {
 					return receipt, errors.New("Filebeat input path is reserved for Linux audit archive")
+				}
+				matchesSSHSpool, _ := filepath.Match(filepath.Dir(pattern), sshLoginArchiveRoot)
+				if !isSSHArchive && (matchesSSHSpool || resolvedDir == sshLoginArchiveRoot) {
+					return receipt, errors.New("Filebeat input path is reserved for SSH login archive")
 				}
 				if !filepath.IsAbs(pattern) || filepath.Clean(pattern) != pattern ||
 					strings.Contains(pattern, "**") || strings.Contains(pattern, "${") {

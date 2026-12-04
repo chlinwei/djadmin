@@ -49,7 +49,7 @@ func auditPage(context *gin.Context) (pagination.Page, error) {
 	if err != nil {
 		return pagination.Page{}, apperror.ErrPageSizeInvalid
 	}
-	return pagination.New(number, size), nil
+	return pagination.New(number, size)
 }
 
 func auditFilter(context *gin.Context) (Filter, error) {

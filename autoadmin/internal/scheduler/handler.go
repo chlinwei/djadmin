@@ -192,7 +192,7 @@ func parsePage(c *gin.Context) (pagination.Page, error) {
 	if err != nil {
 		return pagination.Page{}, apperror.ErrPageSizeInvalid
 	}
-	return pagination.New(number, size), nil
+	return pagination.New(number, size)
 }
 func positive(raw string) (int32, error) {
 	value, err := strconv.ParseInt(raw, 10, 32)

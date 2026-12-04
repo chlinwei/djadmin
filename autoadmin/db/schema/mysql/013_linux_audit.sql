@@ -10,6 +10,8 @@ CREATE TABLE linux_audit_version (
   `name` VARCHAR(120) NOT NULL,
   `path` VARCHAR(512) NOT NULL,
   `permissions` VARCHAR(2) NOT NULL,
+  `rule_type` VARCHAR(16) NOT NULL DEFAULT 'file',
+  `rule_config` VARCHAR(2048) NOT NULL DEFAULT '{}',
   PRIMARY KEY (rule_id, version),
   CONSTRAINT linux_audit_version_rule_fk FOREIGN KEY (rule_id) REFERENCES linux_audit_rule(id)
 );
@@ -17,6 +19,7 @@ CREATE TABLE linux_audit_assignment (
   `rule_id` BIGINT NOT NULL,
   `host_id` BIGINT NOT NULL,
   `instance_name` VARCHAR(255) NOT NULL,
+  `archive_sync_status` VARCHAR(16) NOT NULL DEFAULT '',
   PRIMARY KEY (rule_id, host_id),
   CONSTRAINT linux_audit_assignment_rule_fk FOREIGN KEY (rule_id) REFERENCES linux_audit_rule(id),
   CONSTRAINT linux_audit_assignment_host_fk FOREIGN KEY (host_id) REFERENCES assets_host(id)
@@ -51,4 +54,16 @@ CREATE TABLE linux_audit_rule_archive_stream (
   `stream` VARCHAR(200) NOT NULL,
   PRIMARY KEY (rule_id, environment_id, cluster_id),
   UNIQUE KEY linux_audit_rule_archive_stream_name (cluster_id, stream)
+);
+CREATE TABLE ssh_login_settings (
+  `host_id` BIGINT NOT NULL PRIMARY KEY,
+  `protected_host_id` BIGINT NULL,
+  `cluster_id` BIGINT NOT NULL,
+  `index_prefix` VARCHAR(150) NOT NULL,
+  `source` VARCHAR(8) NOT NULL,
+  `tier_id` BIGINT NOT NULL,
+  `enabled` BOOLEAN NOT NULL,
+  `applied` BOOLEAN NOT NULL,
+  `pending_until` BIGINT NOT NULL,
+  CONSTRAINT ssh_login_host_fk FOREIGN KEY (protected_host_id) REFERENCES assets_host(id) ON DELETE RESTRICT
 );

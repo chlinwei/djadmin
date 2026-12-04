@@ -23,4 +23,11 @@ describe('shared PUT requests', () => {
     mocks.http.mockRejectedValue(failure)
     await expect(put('assets/service-dependencies/4/', {})).rejects.toBe(failure)
   })
+  it('lets applications coordinate longer actions and display their own business errors', async () => {
+    const options = { timeout: 75_000, suppressBusinessErrorMessage: true }
+    await put('sys/security/linux-login/hosts/7/settings/', { enabled: false }, options)
+    expect(mocks.http).toHaveBeenCalledWith({
+      url: 'sys/security/linux-login/hosts/7/settings/', method: 'put', data: { enabled: false }, ...options,
+    })
+  })
 })

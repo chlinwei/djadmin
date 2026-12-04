@@ -31,6 +31,7 @@ const (
 	actionControlApplication       = "control_application"
 	actionApplyFilebeatConfig      = "apply_filebeat_config"
 	actionConfigureAuditArchive    = "configure_rule_audit_archive"
+	actionConfigureSSHLoginArchive = "configure_ssh_login_archive"
 	actionCheckFilebeatPaths       = "check_filebeat_paths"
 	actionRevokeServiceLogs        = "revoke_service_logs"
 	actionRevokeSharedLogSource    = "revoke_shared_log_source"
@@ -43,6 +44,10 @@ const (
 	filebeatDataDir        = "/opt/filebeat/data"
 	auditArchiveInput      = "djadmin-linux-audit.yml"
 	ruleAuditArchiveInput  = "djadmin-linux-rule-audit.yml"
+	sshLoginArchiveInput   = "djadmin-ssh-login.yml"
+	sshLoginModuleDir      = "/etc/filebeat/djadmin-modules.d"
+	sshLoginArchiveID      = "djadmin-ssh-login"
+	sshLoginArchiveRoot    = "/var/lib/dj-agent/ssh-login-archive"
 	archiveRoot            = "/var/lib/dj-agent/audit-archive"
 	// 官方便携 tar.gz 解压后的二进制路径；PATH 里没有时兜底用它做 test config。
 	filebeatBinaryPath = "/opt/filebeat/filebeat"
@@ -50,6 +55,10 @@ const (
 
 func isAuditArchiveInput(name string) bool {
 	return name == auditArchiveInput || name == ruleAuditArchiveInput
+}
+
+func isProtectedFilebeatInput(name string) bool {
+	return isAuditArchiveInput(name) || name == sshLoginArchiveInput
 }
 
 const (
@@ -85,6 +94,8 @@ func (e *Executor) runBuiltinAction(ctx context.Context, job protocol.Job) (prot
 		return e.applyFilebeatConfig(ctx, job), true
 	case actionConfigureAuditArchive:
 		return configureAuditArchive(ctx, job), true
+	case actionConfigureSSHLoginArchive:
+		return configureSSHLoginArchive(ctx, job), true
 	case "configure_audit_archive":
 		return failedJobResult(job, time.Now(), errors.New("whole-file Linux audit archive actions are no longer supported")), true
 	case actionCheckFilebeatPaths:
@@ -151,9 +162,15 @@ func filebeatExecutable() string {
 
 // validateFilebeatConfig 用 `filebeat test config` 校验主配置，避免带病重启。
 func validateFilebeatConfig(ctx context.Context, path string) error {
-	output, err := exec.CommandContext(ctx, filebeatExecutable(), "test", "config", "-c", path).CombinedOutput()
+	output, err := exec.CommandContext(ctx, filebeatExecutable(), "test", "config", "-c", path, "-e").CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("filebeat test config failed: %s", strings.TrimSpace(string(output)))
+		if ctx.Err() != nil {
+			return fmt.Errorf("filebeat test config interrupted: %w", ctx.Err())
+		}
+		if detail := strings.TrimSpace(string(output)); detail != "" {
+			return fmt.Errorf("filebeat test config failed: %w: %s", err, detail)
+		}
+		return fmt.Errorf("filebeat test config failed: %w (no command output)", err)
 	}
 	return nil
 }
@@ -174,6 +191,10 @@ func renderFilebeatMainConfig(url, username, password, verification string) stri
 		"  ssl.verification_mode: " + verification,
 		"",
 	}, "\n")
+}
+
+func renderSSHLoginModuleLoader() string {
+	return "filebeat.config.modules:\n  path: " + sshLoginModuleDir + "/*.yml\n  reload.enabled: true\n  reload.period: 10s\n"
 }
 
 // applyFilebeatConfig 写入 backend 渲染好的 inputs.d/*.yml；目录由 backend 全量托管，
@@ -232,7 +253,8 @@ func (e *Executor) applyFilebeatConfigAt(ctx context.Context, job protocol.Job, 
 	// Audit routes are tied to the current output. An ordinary reconciliation
 	// must not redirect them to a different cluster or overwrite their input.
 	protected := append([]filebeatConfigFile(nil), applicable...)
-	for _, name := range []string{auditArchiveInput, ruleAuditArchiveInput} {
+	sshLoginActive := false
+	for _, name := range []string{auditArchiveInput, ruleAuditArchiveInput, sshLoginArchiveInput} {
 		archivePath := filepath.Join(inputsDir, name)
 		if _, err := os.Lstat(archivePath); errors.Is(err, os.ErrNotExist) {
 			continue
@@ -244,6 +266,7 @@ func (e *Executor) applyFilebeatConfigAt(ctx context.Context, job protocol.Job, 
 			return failedJobResult(job, started, err)
 		}
 		protected = append(protected, filebeatConfigFile{Path: archivePath, Content: string(archive)})
+		sshLoginActive = sshLoginActive || name == sshLoginArchiveInput
 	}
 	archiveActive := len(protected) != len(applicable)
 	if inputsDir == filebeatInputsDir {
@@ -252,13 +275,28 @@ func (e *Executor) applyFilebeatConfigAt(ctx context.Context, job protocol.Job, 
 			return failedJobResult(job, started, fmt.Errorf("check audit archive output ownership: %w", err))
 		}
 		archiveActive = archiveActive || configured
+		configured, err = hasConfiguredSSHLoginArchive()
+		if err != nil {
+			return failedJobResult(job, started, fmt.Errorf("check SSH login archive output ownership: %w", err))
+		}
+		sshLoginActive = sshLoginActive || configured
+		archiveActive = archiveActive || sshLoginActive
+		if configured {
+			protected = append(protected, sshLoginConflictInput(inputsDir))
+		}
+	}
+	current, currentErr := os.ReadFile(mainPath)
+	if currentErr == nil && bytes.HasSuffix(current, []byte(renderSSHLoginModuleLoader())) {
+		mainConfig = append(mainConfig, renderSSHLoginModuleLoader()...)
 	}
 	if archiveActive {
 		if _, err := checkFilebeatPaths(ctx, protected); err != nil {
 			return failedJobResult(job, started, err)
 		}
-		current, err := os.ReadFile(mainPath)
-		if err != nil || !bytes.Equal(current, mainConfig) {
+		if currentErr != nil || !bytes.Equal(current, mainConfig) {
+			if sshLoginActive {
+				return failedJobResult(job, started, errors.New("请先停止 SSH 登录归档，再修改 Filebeat 主配置"))
+			}
 			return failedJobResult(job, started, fmt.Errorf("请先停止 Linux 审计归档，再修改 Filebeat 主配置"))
 		}
 	}
@@ -290,7 +328,7 @@ func (e *Executor) applyFilebeatConfigAt(ctx context.Context, job protocol.Job, 
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".yml") || delivered[name] || isAuditArchiveInput(name) {
+		if entry.IsDir() || !strings.HasSuffix(name, ".yml") || delivered[name] || isProtectedFilebeatInput(name) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(inputsDir, name)); err != nil {
@@ -316,6 +354,13 @@ func (e *Executor) applyFilebeatConfigAt(ctx context.Context, job protocol.Job, 
 		CostMS: finished.Sub(started).Milliseconds(),
 		Data:   map[string]any{"changed_files": changed, "removed_files": removed, "restarted": restarted, "path_check": receipt},
 	}
+}
+
+func sshLoginConflictInput(inputsDir string) filebeatConfigFile {
+	// The overlap checker consumes one path per input; Filebeat's module uses both.
+	return filebeatConfigFile{Path: filepath.Join(inputsDir, "djadmin-ssh-auth-check.yml"),
+		Content: "- type: filestream\n  id: djadmin-ssh-auth-log-check\n  paths: ['/var/log/auth.log']\n" +
+			"- type: filestream\n  id: djadmin-ssh-secure-log-check\n  paths: ['/var/log/secure']\n"}
 }
 
 // applyAgentUpdate 处理在线自更新：backend 已经通过 gRPC 文件通道把新二进制暂存到

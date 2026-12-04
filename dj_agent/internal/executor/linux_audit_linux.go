@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,13 +36,14 @@ type auditCommandResult struct {
 
 type linuxAuditHost struct {
 	run          func(context.Context, string, ...string) (auditCommandResult, error)
-	release      func() map[string]string
 	checkLoader  func(string) error
 	openRules    func() (*auditRulesDirectory, error)
 	checkTarget  func(string, bool) (auditTarget, error)
+	checkTree    func(string, bool) (auditTarget, error)
 	logSnapshot  func(context.Context, bool) (auditLogSnapshot, error)
 	runWithInput func(context.Context, io.Reader, string, ...string) (auditCommandResult, error)
 	now          func() time.Time
+	cleanArchive func(context.Context, map[string]bool) error
 }
 
 func runLinuxAudit(ctx context.Context, job protocol.Job) protocol.JobResult {
@@ -51,8 +53,9 @@ func runLinuxAudit(ctx context.Context, job protocol.Job) protocol.JobResult {
 		return auditJobResult(ctx, job, started, nil, err)
 	}
 	host := linuxAuditHost{
-		run: runAuditCommand, release: readOSRelease, checkLoader: checkAuditLoader, openRules: openAuditRules,
-		checkTarget: checkAuditTarget, logSnapshot: snapshotAuditLogs, runWithInput: runAuditCommandWithInput, now: time.Now,
+		run: runAuditCommand, checkLoader: checkAuditLoader, openRules: openAuditRules,
+		checkTarget: checkAuditTarget, checkTree: checkAuditTree, logSnapshot: snapshotAuditLogs, runWithInput: runAuditCommandWithInput, now: time.Now,
+		cleanArchive: linuxRuleArchive.revoke,
 	}
 	ctx, cancel := context.WithTimeout(ctx, auditTimeout)
 	defer cancel()
@@ -71,13 +74,24 @@ func (h linuxAuditHost) execute(ctx context.Context, req auditRequest) (map[stri
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"enabled": enabled, "rules": rules}, ctx.Err()
+		return map[string]any{"enabled": enabled, "rules": rules, "directory_supported": true,
+			"command_supported": nativeAuditSyscallsSupported(), "command_scopes_supported": nativeAuditSyscallsSupported(),
+			"exec_watch_supported": nativeAuditSyscallsSupported(), "syscall_architecture": nativeAuditArchitecture(),
+			"account_audit_supported":   true,
+			"ownership_audit_supported": nativeAuditSyscallsSupported()}, ctx.Err()
 	case actionLinuxAuditSearch:
 		output, err := h.search(ctx, req)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"output": output}, ctx.Err()
+		if req.command {
+			events, err := projectCommandAudit(output, req.key, req.commandPreset)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"command_events": events}, ctx.Err()
+		}
+		return map[string]any{"output": fileAuditOutput(output, req.key, req.execWatch, req.syscallProjection)}, ctx.Err()
 	case actionLinuxAuditApply, actionLinuxAuditRevoke:
 		if err := h.freshMutation(ctx, req); err != nil {
 			return map[string]any{"no_change": true}, err
@@ -97,6 +111,13 @@ func (h linuxAuditHost) execute(ctx context.Context, req auditRequest) (map[stri
 				return map[string]any{"no_change": true}, err
 			}
 			return nil, err
+		}
+		if !applied {
+			// A verified, already-absent rule still needs cleanup on retry.
+			if err := h.cleanArchive(ctx, req.archiveKeys); err != nil {
+				return nil, fmt.Errorf("rule revoked but local audit archive cleanup was not confirmed: %w", err)
+			}
+			return map[string]any{"applied": false, "archive_cleaned": true}, ctx.Err()
 		}
 		return map[string]any{"applied": applied, "runtime_only": applied && mutation.ownership == auditRuntimeOnly}, ctx.Err()
 	default:
@@ -152,6 +173,11 @@ func runAuditCommandWithInput(ctx context.Context, input io.Reader, tool string,
 		}
 	case systemctl:
 		program = "/usr/bin/systemctl"
+	case "ausyscall":
+		program = "/usr/bin/ausyscall"
+		if _, err := os.Stat(program); errors.Is(err, os.ErrNotExist) {
+			program = "/usr/sbin/ausyscall"
+		}
 	default:
 		return auditCommandResult{}, errors.New("unsupported Linux audit command")
 	}
@@ -243,18 +269,14 @@ func (h linuxAuditHost) runtimeRules(ctx context.Context) ([]string, error) {
 var auditSystemdCommand = regexp.MustCompile(`^\{ path=([^ ]+) ; argv\[\]=([^;]+) ;[^{}]*\}$`)
 
 func (h linuxAuditHost) checkPersistenceLoader(ctx context.Context) error {
-	out, err := h.checkedCommand(ctx, systemctl, "show", "auditd.service",
-		"--property=LoadState,ActiveState,NeedDaemonReload,ExecCondition,ExecStartPre,ExecStart,ExecStartPost")
+	// Older systemctl can return a failure for a requested property it
+	// doesn't implement (e.g. ExecCondition). Read the unit snapshot instead
+	// and still reject any nonempty custom hooks that it reports.
+	out, err := h.checkedCommand(ctx, systemctl, "--no-pager", "--full", "show", "auditd.service")
 	if err != nil {
 		return err
 	}
-	props := make(map[string]string)
-	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if ok {
-			props[k] = v
-		}
-	}
+	props := systemdUnitProperties(out)
 	loader := standardAuditServiceCommand(props["ExecStartPost"], "augenrules", " --load")
 	if props["LoadState"] != "loaded" || props["ActiveState"] != "active" || props["NeedDaemonReload"] != "no" ||
 		props["ExecCondition"] != "" || props["ExecStartPre"] != "" ||
@@ -262,6 +284,16 @@ func (h linuxAuditHost) checkPersistenceLoader(ctx context.Context) error {
 		return errors.New("auditd must be active and use the standard augenrules start hook")
 	}
 	return h.checkLoader(loader)
+}
+
+func systemdUnitProperties(snapshot string) map[string]string {
+	props := make(map[string]string)
+	for line := range strings.SplitSeq(strings.TrimSpace(snapshot), "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			props[key] = value
+		}
+	}
+	return props
 }
 
 func standardAuditServiceCommand(value, program, suffix string) string {
@@ -313,24 +345,64 @@ type auditMutation struct {
 	effectAttempted bool
 }
 
-func (h linuxAuditHost) mutate(ctx context.Context, req auditRequest, apply bool, mutation *auditMutation) error {
+func (h linuxAuditHost) mutate(ctx context.Context, req auditRequest, apply bool, mutation *auditMutation) (err error) {
 	if err := h.freshMutation(ctx, req); err != nil {
 		return err
 	}
-	release := h.release()
-	distro, version := release["ID"], release["VERSION_ID"]
-	major, _, _ := strings.Cut(version, ".")
-	if !(distro == "ubuntu" && (version == "22.04" || version == "24.04") ||
-		(distro == "rhel" || distro == "rocky") && (major == "8" || major == "9")) {
-		return errors.New("Linux audit mutations require Ubuntu 22.04/24.04 or RHEL/Rocky 8/9")
+	if (req.command || req.permissions == "x" || req.ownershipChanges != "") && !nativeAuditSyscallsSupported() {
+		return errors.New("主机架构不支持此系统调用审计规则")
 	}
+	if req.syscall != nil {
+		if req.syscall.architecture != nativeAuditArchitecture() {
+			return errors.New("系统调用审计规则的架构与目标主机不符")
+		}
+		if apply {
+			for _, name := range req.syscall.names {
+				out, err := h.checkedCommand(ctx, "ausyscall", req.syscall.architecture, name, "--exact")
+				number := strings.TrimSpace(out)
+				if _, parseErr := strconv.ParseUint(number, 10, 32); err != nil || parseErr != nil {
+					return fmt.Errorf("无法在目标主机核验系统调用 %s；请核对架构和 ausyscall 版本", name)
+				}
+				canonical, err := h.checkedCommand(ctx, "ausyscall", req.syscall.architecture, number)
+				if err != nil || strings.TrimSpace(canonical) != name {
+					return fmt.Errorf("系统调用 %s 不是目标主机可核验的规范名称", name)
+				}
+			}
+		}
+	}
+	// The live loader and kernel state determine whether audit rules can be changed.
 	if err := h.checkPersistenceLoader(ctx); err != nil {
 		return err
 	}
 	if err := h.checkMutable(ctx); err != nil {
 		return err
 	}
-	target, err := h.checkTarget(req.path, !apply)
+	parts := req.ruleParts()
+	account := len(req.accountTargets) != 0
+	runtimeOnly := req.command || req.directory || req.syscall != nil || account
+	checkTargets := func() ([]auditTarget, error) {
+		targets := make([]auditTarget, len(parts))
+		for i, part := range parts {
+			// Typed revocation is scoped by ownership, even if a target disappeared.
+			if part.command || part.syscall != nil || !apply && runtimeOnly {
+				continue
+			}
+			var err error
+			if part.directory {
+				targets[i], err = h.checkTree(part.path, part.accountPart || part.ownershipChanges != "")
+			} else {
+				targets[i], err = h.checkTarget(part.path, !apply)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if account && (targets[i].missing || !targets[i].trusted) {
+				return nil, fmt.Errorf("account audit target must exist and be trusted: %s", part.path)
+			}
+		}
+		return targets, nil
+	}
+	targets, err := checkTargets()
 	if err != nil {
 		return err
 	}
@@ -340,27 +412,33 @@ func (h linuxAuditHost) mutate(ctx context.Context, req auditRequest, apply bool
 	}
 	defer dir.Close()
 
-	observe := func() (owned auditOwnership, active bool, err error) {
-		owned, err = dir.inspect(ctx, req, apply)
+	observe := func(applying bool) (owned auditOwnership, active []bool, err error) {
+		owned, err = dir.inspect(ctx, req, applying)
 		if err != nil {
 			return
 		}
 		rules, listErr := h.runtimeRules(ctx)
 		if listErr != nil {
-			return auditUnowned, false, listErr
+			return auditUnowned, nil, listErr
 		}
-		active, err = inspectAuditRules(rules, req, true, apply)
+		active, err = inspectAuditRuleSet(rules, parts, true, applying)
 		return
 	}
-	owned, active, err := observe()
+	owned, active, err := observe(apply)
 	if err != nil {
 		return err
 	}
-	if active && owned == auditUnowned {
+	if slices.Contains(active, true) && owned == auditUnowned {
 		return errors.New("exact runtime rule exists without platform ownership")
 	}
-	if apply && owned == auditPersistent && !target.trusted {
+	if runtimeOnly && owned == auditPersistent {
+		return errors.New("typed audit rule is runtime-only; unexpected persistent fragment")
+	}
+	if apply && owned == auditPersistent && !targets[0].trusted {
 		return errors.New("persistent target path is now untrusted; revoke the rule before reapplying")
+	}
+	if apply && owned == auditPersistent && targets[0].missing {
+		return errors.New("持久化规则的目标文件已不存在；如需监控重新创建，请先撤销再下发")
 	}
 	if apply && owned == auditUnowned {
 		// Commit ownership before the kernel call. Even if its outcome is ambiguous,
@@ -369,54 +447,92 @@ func (h linuxAuditHost) mutate(ctx context.Context, req auditRequest, apply bool
 			return err
 		}
 		mode := auditPersistent
-		if !target.trusted {
+		// At boot auditctl would interpret a directory created at this path
+		// as a directory watch, so an absent target must not be persisted.
+		// A directory's mount boundaries must be checked before activation,
+		// which the boot loader cannot do.
+		if runtimeOnly || !targets[0].trusted || targets[0].missing {
 			mode = auditRuntimeOnly
 		}
 		mutation.effectAttempted = true
 		if err := dir.install(req, mode, func() error {
-			if current, err := h.checkTarget(req.path, false); err != nil || current != target {
+			if current, err := checkTargets(); err != nil || !slices.Equal(current, targets) {
 				return errors.New("audit target changed before recording rule ownership")
 			}
 			return h.freshMutation(ctx, req)
 		}); err != nil {
 			return err
 		}
-		owned, active, err = observe()
+		owned, active, err = observe(apply)
 		if err != nil {
 			return err
 		}
 		if owned != mode {
 			return errors.New("audit rule ownership could not be verified")
 		}
+		if slices.Contains(active, true) {
+			return errors.New("an unmanaged runtime rule appeared while recording ownership")
+		}
 	}
-	if active != apply {
+	attempted := make([]bool, len(parts))
+	if apply && len(parts) > 1 {
+		defer func() {
+			if err == nil || !slices.Contains(attempted, true) {
+				return
+			}
+			// Reconcile against the original set, not just command exits: an
+			// unsuccessful command can still have changed the kernel state.
+			owner, current, rollbackErr := observe(false)
+			if rollbackErr == nil && owner == owned {
+				for i := len(parts) - 1; i >= 0; i-- {
+					if !attempted[i] || !current[i] || active[i] {
+						continue
+					}
+					if rollbackErr = h.freshMutation(ctx, req); rollbackErr != nil {
+						break
+					}
+					if rollbackErr = h.checkMutable(ctx); rollbackErr != nil {
+						break
+					}
+					if _, rollbackErr = h.checkedCommand(ctx, auditctl, parts[i].mutationArgs(false)...); rollbackErr != nil {
+						break
+					}
+				}
+				owner, current, rollbackErr = observe(false)
+			}
+			if rollbackErr != nil || owner != owned || !slices.Equal(current, active) {
+				err = errors.Join(err, errors.New("partial audit rule rollback could not be verified; ownership retained"), rollbackErr)
+			}
+		}()
+	}
+	for i, part := range parts {
+		if active[i] == apply {
+			continue
+		}
 		if err := h.checkMutable(ctx); err != nil {
 			return err
 		}
-		if current, err := h.checkTarget(req.path, !apply); err != nil || (apply && current != target) {
+		if current, err := checkTargets(); err != nil || apply && !slices.Equal(current, targets) {
 			return errors.New("audit target changed before runtime mutation")
-		}
-		option := "-W"
-		if apply {
-			option = "-w"
 		}
 		if err := h.freshMutation(ctx, req); err != nil {
 			return err
 		}
 		mutation.effectAttempted = true
-		if _, err := h.checkedCommand(ctx, auditctl, option, req.path, "-p", req.permissions, "-k", req.key); err != nil {
+		attempted[i] = true
+		if _, err := h.checkedCommand(ctx, auditctl, part.mutationArgs(apply)...); err != nil {
 			return fmt.Errorf("runtime audit mutation could not be confirmed; ownership record retained: %w", err)
 		}
 	}
-	ownedAfter, activeAfter, err := observe()
+	ownedAfter, activeAfter, err := observe(apply)
 	if err != nil {
 		return err
 	}
-	if ownedAfter != owned || activeAfter != apply {
+	if ownedAfter != owned || slices.Contains(activeAfter, !apply) {
 		return errors.New("audit rule state changed or runtime mutation could not be verified")
 	}
 	if apply {
-		if current, err := h.checkTarget(req.path, false); err != nil || current != target {
+		if current, err := checkTargets(); err != nil || !slices.Equal(current, targets) {
 			return errors.New("audit target changed during runtime verification; ownership record retained")
 		}
 	}
@@ -429,11 +545,11 @@ func (h linuxAuditHost) mutate(ctx context.Context, req auditRequest, apply bool
 		if err := dir.remove(req, owned, func() error { return h.freshMutation(ctx, req) }); err != nil {
 			return err
 		}
-		ownedAfter, activeAfter, err = observe()
+		ownedAfter, activeAfter, err = observe(apply)
 		if err != nil {
 			return err
 		}
-		if ownedAfter != auditUnowned || activeAfter {
+		if ownedAfter != auditUnowned || slices.Contains(activeAfter, true) {
 			return errors.New("audit rule revocation could not be verified")
 		}
 	}

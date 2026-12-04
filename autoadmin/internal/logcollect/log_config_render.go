@@ -213,7 +213,7 @@ func renderHostLogConfig(entries []hostLogRenderInput, instances []hostInstanceI
 			}
 		}
 		indexName := LogDataStreamName(entry.Prefix, entry.Project, entry.Environment, entry.BusinessSystem, entry.Service, entry.Tier)
-		if isAuditArchiveStream(safeIndexSegment(entry.Prefix), indexName) {
+		if isSecurityArchiveStream(safeIndexSegment(entry.Prefix), indexName) {
 			recordHardProblem(fmt.Sprintf("服务 %s 日志 %s 与 Linux 审计归档流命名冲突", entry.Service, entry.LogName))
 			continue
 		}

@@ -165,6 +165,19 @@
                         <span>&nbsp;重置</span>
                     </a-button>
                 </a-col>
+                <a-col v-if="canConfigureLoginAudit" class="tool-item">
+                    <a-dropdown trigger="click" :disabled="!state.selectedRowKeys.length" :getPopupContainer="getPopupContainer">
+                        <a-button size="large" :disabled="!state.selectedRowKeys.length">
+                            批量登录审计&nbsp;<FontAwesomeIcon :icon="['fas', 'angle-down']" />
+                        </a-button>
+                        <template #overlay>
+                            <a-menu>
+                                <a-menu-item key="enable" @click="openBatchLoginAudit(false)">批量开启</a-menu-item>
+                                <a-menu-item key="disable" @click="openBatchLoginAudit(true)">批量关闭</a-menu-item>
+                            </a-menu>
+                        </template>
+                    </a-dropdown>
+                </a-col>
                 <a-col class="BatchDelBtn tool-item" v-if="state.selectedRowKeys.length >= 1" v-permission="'assets:hosts:delete'">
                     <a-button size="large" type="primary" :loading="state.loading" danger @click="openBatchDeleteHostConfirm">
                         <FontAwesomeIcon :icon="['fas', 'trash-can']" />批量删除
@@ -291,7 +304,10 @@
         </a-col>
     </a-row>
 
-            <a-modal
+            <BatchLoginSettings v-if="canConfigureLoginAudit && loginAuditHosts.length" :hosts="loginAuditHosts"
+                :disable="batchLoginAuditDisable" @close="loginAuditHosts = []" />
+
+                    <a-modal
                 v-model:open="agentManageVisible"
                 title="批量管理 Agent"
                 ok-text="提交任务"
@@ -426,11 +442,16 @@
         destroyOnClose
         :open="dialogVisible"
         :title="dialogTitle"
+        :confirm-loading="hostSaving"
+        :cancel-button-props="{ disabled: hostSaving }"
+        :closable="!hostSaving"
+        :keyboard="!hostSaving"
+        :mask-closable="!hostSaving"
         @ok="handleOk"
         @cancel="handleCancel"
         width="680px"
     >
-        <a-spin :spinning="dialogLoading">
+        <a-spin :spinning="dialogLoading || hostSaving">
             <a-form
                 v-if="!dialogLoading"
                 :label-col="{ span: 6 }"
@@ -495,9 +516,11 @@
                 <a-form-item name="remark" label="备注">
                     <a-textarea v-model:value="form.remark" :readonly="hostReadOnly" :rows="3" placeholder="可填写业务用途、负责人等信息" />
                 </a-form-item>
+                <HostLoginAuditSettings v-if="dialogVisible && form.id !== -1 && canViewLoginAudit"
+                    ref="loginAuditSettings" :key="form.id" :host-id="form.id" />
             </a-form>
         </a-spin>
-        <template v-if="hostReadOnly" #footer><a-button @click="handleCancel">关闭</a-button></template>
+        <template v-if="hostReadOnly && !canConfigureLoginAudit" #footer><a-button @click="handleCancel">关闭</a-button></template>
     </a-modal>
 
     <a-modal
@@ -567,6 +590,9 @@ import { getBusinessEnvironmentList } from '@/api/assets/application'
 import { assertBatchDeleteSucceeded, openDeleteConfirm } from '@/util/deleteConfirm'
 import { useKeepAliveRefreshLifecycle } from '@/util/keepAliveRefresh'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
+import { canConfigureLinuxLogin, canViewLinuxLogin } from '@/util/linuxLoginPermissions'
+import BatchLoginSettings from './components/BatchLoginSettings.vue'
+import HostLoginAuditSettings from './components/HostLoginAuditSettings.vue'
 import Dialog from './components/HostGroupDialog/index.vue'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import store from '@/store'
@@ -616,6 +642,12 @@ const agentPackageManagerLoading = ref(false)
 const agentPackageDownloadLoading = ref(false)
 const agentPackageUploading = ref(false)
 const agentPackageFileInputRef = ref(null)
+const canConfigureLoginAudit = computed(canConfigureLinuxLogin)
+const canViewLoginAudit = computed(canViewLinuxLogin)
+const loginAuditSettings = ref(null)
+const hostSaving = ref(false)
+const loginAuditHosts = ref([])
+const batchLoginAuditDisable = ref(false)
 
 let hostListAutoRefreshTimer = null
 let hostPageActive = true
@@ -1446,36 +1478,52 @@ const onSaveOrCreate = async (id) => {
         })
 }
 
-const handleOk = () => {
-    if (!dialogVisible.value || hostReadOnly.value || dialogLoading.value) return
+const handleOk = async () => {
+    if (!dialogVisible.value || dialogLoading.value || hostSaving.value) return
     if (form.id === -1 && !checkPermission('assets:hosts:create')) return
-    formRef.value?.validate().then(() => {
-        if (!dialogVisible.value || hostReadOnly.value) return
-        dialogLoading.value = true
-        const payload = { ...form }
-        normalizeFormWebSshUserSettings()
-        payload.webssh_default_username = form.webssh_default_username
-        payload.webssh_login_users = form.webssh_login_users
-        delete payload.name
-        saveOrCreateHost(payload)
-            .then((res) => {
-                if (res.data.code === 200) {
-                    message.success(form.id === -1 ? '新增主机成功' : '保存主机成功')
-                    dialogVisible.value = false
-                    refreshGroups()
-                } else {
-                    // 任何非 200 的返回都认为是错误
-                    handleApiError({data: res.data})
-                }
-            })
-            .catch(handleApiError)
-            .finally(() => {
-                dialogLoading.value = false
-            })
-    }).catch(() => {})
+    const audit = loginAuditSettings.value
+    const saveAudit = Boolean(audit?.needsSave)
+    if (hostReadOnly.value && !saveAudit) return
+    if (saveAudit && !audit.validate()) return
+    hostSaving.value = true
+    let hostSaved = false
+    try {
+        if (!hostReadOnly.value) {
+            try {
+                await formRef.value.validate()
+            } catch {
+                return // Ant Design displays the validation errors on the form.
+            }
+            if (hostReadOnly.value || !dialogVisible.value) return
+            normalizeFormWebSshUserSettings()
+            const payload = { ...form }
+            delete payload.name
+            const res = await saveOrCreateHost(payload)
+            if (res.data.code !== 200) {
+                handleApiError({ data: res.data })
+                return
+            }
+            hostSaved = true
+            refreshGroups()
+        }
+        // Host persistence and Agent confirmation are separate; keep the draft open on partial success.
+        if (saveAudit && (!canConfigureLoginAudit.value || loginAuditSettings.value !== audit || !await audit.save())) {
+            message.warning(hostSaved ? '主机资料已保存，登录审计设置未确认' : '登录审计设置未确认')
+            return
+        }
+        message.success(saveAudit
+            ? (hostSaved ? '主机资料和登录审计设置已保存' : '登录审计设置已保存')
+            : (form.id === -1 ? '新增主机成功' : '保存主机成功'))
+        dialogVisible.value = false
+    } catch (error) {
+        handleApiError(error)
+    } finally {
+        hostSaving.value = false
+    }
 }
 
 const handleCancel = () => {
+    if (hostSaving.value) return
     hostFormGeneration++
     dialogVisible.value = false
 }
@@ -1554,6 +1602,17 @@ const handleTableChange = async (pageConfig, filters, sorter) => {
 
 const onSelectChange = (selectedRowKeys) => {
     state.selectedRowKeys = selectedRowKeys
+}
+
+function openBatchLoginAudit(disable) {
+    if (!canConfigureLoginAudit.value || !state.selectedRowKeys.length) return
+    batchLoginAuditDisable.value = disable
+    const visibleHosts = new Map(datasources.value.map((host) => [host.id, host]))
+    loginAuditHosts.value = state.selectedRowKeys.map((id) => {
+        const host = visibleHosts.get(id)
+        const name = host ? getHostDisplayName(host) : `#${id}`
+        return { value: id, label: host?.ip && host.ip !== name ? `${name} (${host.ip})` : name }
+    })
 }
 
 const cancel = () => {}
@@ -1717,6 +1776,7 @@ const formatDateTime = (value) => {
 function pauseHostPolling() {
     hostPageActive = false
     stopHostListAutoRefresh()
+    loginAuditHosts.value = []
 }
 useKeepAliveRefreshLifecycle(() => {
     hostPageActive = true

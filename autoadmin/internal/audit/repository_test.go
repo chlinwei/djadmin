@@ -33,7 +33,8 @@ func TestWebSSHSessionListPreservesCurrentStatus(t *testing.T) {
 			if params := webSSHParams(filter); !params.ExactStatus.Valid || params.ExactStatus.String != status {
 				t.Fatalf("status filter was rewritten: %+v", params)
 			}
-			rows, count, err := NewRepository(pool).ListWebSSHSessions(context.Background(), filter, pagination.New(1, 10))
+			page := pagination.Page{Number: 1, Size: 10}
+			rows, count, err := NewRepository(pool).ListWebSSHSessions(context.Background(), filter, page)
 			if err != nil || count != 1 || len(rows) != 1 || rows[0].Status != status {
 				t.Fatalf("live session status was rewritten: %+v, %d, %v", rows, count, err)
 			}

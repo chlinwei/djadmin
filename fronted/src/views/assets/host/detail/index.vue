@@ -15,10 +15,14 @@
                 </a-space>
             </template>
             <template #extra>
-                <a-button type="primary" ghost @click="handleRefreshClick" :loading="loading || collectDispatching">
-                    <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" />
-                    <span>&nbsp;刷新</span>
-                </a-button>
+                <a-space>
+                    <router-link v-if="detailHost?.id && canViewLinuxLogin()"
+                        :to="{ path: linuxLoginPath, query: { host_id: detailHost.id } }">SSH 登录审计</router-link>
+                    <a-button type="primary" ghost @click="handleRefreshClick" :loading="loading || collectDispatching">
+                        <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" />
+                        <span>&nbsp;刷新</span>
+                    </a-button>
+                </a-space>
             </template>
 
             <a-spin :spinning="loading">
@@ -216,6 +220,7 @@ import { refreshHostInfo, getHostById } from '@/api/assets/host/index.js'
 import { queryPrometheusRange } from '@/api/monitor'
 import { getConfigByKey, CONFIG_KEYS } from '@/api/sys/sysconfig'
 import { checkPermission } from '@/directives/permission/permission'
+import { canViewLinuxLogin, linuxLoginPath } from '@/util/linuxLoginPermissions'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime, toUtcQueryISOStringByUserTimezone } from '@/util/timezoneRange'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'

@@ -358,7 +358,7 @@ Transport, malformed HTTP and unavailable dependency errors may use an appropria
 
 ### Pagination
 
-List endpoints accept `page` and `page_size`. The compatibility default is 10 and the maximum is 30.
+List endpoints accept `page` and `page_size`. Shared pagination defaults to 10 per page and does not cap or silently reduce a valid page size. Endpoints with their own limits retain those limits. For shared pagination, the page size and computed SQL offset must fit in a signed 32-bit integer; a request whose offset exceeds this range returns an invalid-argument error.
 
 ```json
 {

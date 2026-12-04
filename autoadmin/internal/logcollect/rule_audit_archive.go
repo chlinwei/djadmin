@@ -14,16 +14,26 @@ import (
 	"time"
 
 	"autoadmin/internal/agent/pb"
+	"autoadmin/internal/api/response"
+	platformdb "autoadmin/internal/platform/database"
 	db "autoadmin/internal/platform/database/generated"
+	"autoadmin/internal/shared/apperror"
+	"autoadmin/internal/shared/auditevent"
 
+	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/errgroup"
 )
 
 const (
-	auditArchivePoll      = 10 * time.Second
-	auditArchiveRefresh   = 5 * time.Minute
-	auditArchiveBudget    = 25 * time.Second
-	auditArchiveMaxRoutes = 256
+	auditArchivePoll    = 10 * time.Second
+	auditArchiveRefresh = 5 * time.Minute
+	// Filebeat startup probes can take over 20 seconds on slow hosts.
+	// Leave room for the rest of the Agent work without exceeding its 60s expiry limit.
+	auditArchiveBudget       = 40 * time.Second
+	auditArchivePrepareTime  = 30 * time.Second
+	auditArchiveReceiptGrace = 3 * time.Second
+	auditArchiveMaxRoutes    = 256
+	auditArchiveManualBudget = auditArchivePrepareTime + auditArchiveBudget + auditArchiveReceiptGrace + 7*time.Second
 )
 
 type ruleAuditArchiveGateway interface {
@@ -32,8 +42,18 @@ type ruleAuditArchiveGateway interface {
 }
 
 type ruleAuditRoute struct {
-	Key    string `json:"key"`
-	Stream string `json:"stream"`
+	Key        string              `json:"key"`
+	Stream     string              `json:"stream"`
+	ExecFile   string              `json:"exec_file,omitempty"`
+	Directory  *ruleAuditDirectory `json:"directory,omitempty"`
+	Command    string              `json:"command,omitempty"`
+	Permission json.RawMessage     `json:"permission,omitempty"`
+	Syscall    json.RawMessage     `json:"syscall,omitempty"`
+}
+
+type ruleAuditDirectory struct {
+	Path        string `json:"path"`
+	Permissions string `json:"permissions"`
 }
 
 type ruleAuditArchiveRequest struct {
@@ -56,12 +76,11 @@ type ruleAuditArchiveState struct {
 // RunRuleAuditArchiveReconciler only runs on the API role that owns the Agent
 // sessions. SQL is authoritative; receipt caching only suppresses repeat writes.
 func (handler *Handler) RunRuleAuditArchiveReconciler(ctx context.Context, gateway ruleAuditArchiveGateway) {
-	states := make(map[int64]ruleAuditArchiveState)
 	policies := make(map[db.ListLinuxAuditArchivePoliciesRow]time.Time)
 	ticker := time.NewTicker(auditArchivePoll)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		handler.reconcileRuleAuditArchives(ctx, gateway, states)
+		handler.reconcileRuleAuditArchives(ctx, gateway)
 		handler.reconcileRuleAuditPolicies(ctx, policies)
 		select {
 		case <-ctx.Done():
@@ -71,9 +90,9 @@ func (handler *Handler) RunRuleAuditArchiveReconciler(ctx context.Context, gatew
 	}
 }
 
-func (handler *Handler) reconcileRuleAuditArchives(ctx context.Context, gateway ruleAuditArchiveGateway, states map[int64]ruleAuditArchiveState) {
+func (handler *Handler) reconcileRuleAuditArchives(ctx context.Context, gateway ruleAuditArchiveGateway) {
 	sessions := gateway.ReadySessionGenerations()
-	if len(sessions) == 0 && len(states) == 0 {
+	if len(sessions) == 0 {
 		return
 	}
 	q := db.New(handler.db)
@@ -84,13 +103,7 @@ func (handler *Handler) reconcileRuleAuditArchives(ctx context.Context, gateway 
 		slog.WarnContext(ctx, "cannot load Linux audit archive hosts", "error", err)
 		return
 	}
-	next := make(map[int64]ruleAuditArchiveState)
-	var nextMu sync.Mutex
-	loadCluster := sync.OnceValues(func() (elasticsearchCluster, error) {
-		clusterCtx, cancel := context.WithTimeout(ctx, auditArchivePoll)
-		defer cancel()
-		return handler.defaultElasticsearchCluster(clusterCtx)
-	})
+	loadCluster := handler.ruleAuditClusterLoader(ctx)
 	// Many hosts share the same rule and environment. Provision once per
 	// distinct storage revision per pass, not once per bound host.
 	var prepared sync.Map
@@ -101,34 +114,193 @@ func (handler *Handler) reconcileRuleAuditArchives(ctx context.Context, gateway 
 			break
 		}
 		generation := sessions[host.InstanceName.String]
-		previous := states[host.ID]
-		if generation == 0 && !time.Now().Before(previous.retryAt) {
+		if generation == 0 {
 			continue
 		}
 		group.Go(func() error {
-			state := previous
-			if generation != 0 && !time.Now().Before(previous.retryAt) {
-				var err error
-				state, err = handler.reconcileRuleAuditHost(ctx, gateway, q, host, generation, previous, loadCluster, &prepared)
-				if err != nil && ctx.Err() == nil {
-					slog.WarnContext(ctx, "Linux audit archive reconciliation failed", "host_id", host.ID, "error", err)
-				}
+			_, err := handler.syncRuleAuditHost(ctx, gateway, q, host, generation, false, loadCluster, &prepared)
+			if err != nil && !errors.Is(err, errAuditArchiveBusy) && ctx.Err() == nil {
+				slog.WarnContext(ctx, "Linux audit archive reconciliation failed", "host_id", host.ID, "error", err)
 			}
-			nextMu.Lock()
-			next[host.ID] = state
-			nextMu.Unlock()
 			return nil
 		})
 	}
 	_ = group.Wait()
-	clear(states)
-	for id, state := range next {
-		states[id] = state
+}
+
+var errAuditArchiveBusy = errors.New("主机归档同步正在进行，或上一次下发尚未确认，请稍后重试")
+
+func (handler *Handler) ruleAuditClusterLoader(ctx context.Context) func() (elasticsearchCluster, error) {
+	return sync.OnceValues(func() (elasticsearchCluster, error) {
+		clusterCtx, cancel := context.WithTimeout(ctx, auditArchivePoll)
+		defer cancel()
+		return handler.defaultElasticsearchCluster(clusterCtx)
+	})
+}
+
+func (handler *Handler) syncRuleAuditHost(ctx context.Context, gateway ruleAuditArchiveGateway, q *db.Queries, host db.ListLinuxAuditArchiveHostsRow, generation uint64, force bool, loadCluster func() (elasticsearchCluster, error), prepared *sync.Map) (ruleAuditArchiveState, error) {
+	if !handler.auditArchivePurge.TryRLock() {
+		return ruleAuditArchiveState{}, errAuditArchiveBusy
 	}
+	defer handler.auditArchivePurge.RUnlock()
+	// Both triggers share the receipt and expiry fence: a manual retry must
+	// not race a periodic write or replace a command that might still execute.
+	if _, busy := handler.auditArchiveActive.LoadOrStore(host.ID, struct{}{}); busy {
+		return ruleAuditArchiveState{}, errAuditArchiveBusy
+	}
+	defer handler.auditArchiveActive.Delete(host.ID)
+	var previous ruleAuditArchiveState
+	if cached, ok := handler.auditArchiveStates.Load(host.ID); ok {
+		previous = cached.(ruleAuditArchiveState)
+	}
+	if time.Now().Before(previous.retryAt) {
+		return previous, errAuditArchiveBusy
+	}
+	if force {
+		previous.refreshAt = time.Time{}
+	}
+	state, err := handler.reconcileRuleAuditHost(ctx, gateway, q, host, generation, previous, loadCluster, prepared)
+	handler.auditArchiveStates.Store(host.ID, state)
+	return state, err
+}
+
+type ruleAuditSyncResult struct {
+	HostID int64  `json:"host_id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
+func (handler *Handler) SyncRuleAuditArchive(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id < 1 {
+		response.Error(c, apperror.New(400, "审计规则 ID 无效"))
+		return
+	}
+	if !handler.auditArchiveManual.TryLock() {
+		response.Error(c, apperror.New(409, "正在处理另一次归档同步，请稍后重试"))
+		return
+	}
+	defer handler.auditArchiveManual.Unlock()
+	started := time.Now().UTC()
+	ctx, cancel := context.WithTimeout(c.Request.Context(), auditArchiveManualBudget)
+	defer cancel()
+	q := db.New(handler.db)
+	rule, err := q.GetLinuxAuditRule(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = apperror.New(404, "审计规则不存在")
+	}
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	if rule.Archived {
+		response.Error(c, apperror.New(409, "已归档规则不可同步"))
+		return
+	}
+	if !auditevent.SupportsArchive(rule.RuleType) ||
+		rule.RuleType == auditevent.PermissionRuleType && auditevent.PermissionPreset(rule.RuleConfig) == "" {
+		response.Error(c, apperror.New(409, "该规则类型当前只支持保存，尚不支持归档同步"))
+		return
+	}
+	bindings, err := q.ListLinuxAuditAssignedHosts(ctx, []int64{id})
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	var gateway ruleAuditArchiveGateway
+	if handler.gateway != nil {
+		gateway = handler.gateway
+	}
+	results := handler.syncRuleAuditBindings(ctx, gateway, q, rule, bindings)
+	// Reserve a short separate window to store even timed-out host results.
+	saveCtx, stop := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer stop()
+	err = platformdb.InTransaction(saveCtx, handler.db, func(q *db.Queries) error {
+		for _, result := range results {
+			// A binding recreated during this sync must not inherit the old binding's receipt.
+			if err := q.SetLinuxAuditAssignmentArchiveSyncStatus(saveCtx, db.SetLinuxAuditAssignmentArchiveSyncStatusParams{
+				RuleID: id, HostID: result.HostID, InstanceName: result.Name, Status: result.Status, SyncStartedAt: started,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		response.Error(c, apperror.WithCause(apperror.New(500, "同步已结束，但未能保存主机同步状态"), err))
+		return
+	}
+	response.Success(c, gin.H{"results": results})
+}
+
+func (handler *Handler) syncRuleAuditBindings(ctx context.Context, gateway ruleAuditArchiveGateway, q *db.Queries, rule db.GetLinuxAuditRuleRow, bindings []db.ListLinuxAuditAssignedHostsRow) []ruleAuditSyncResult {
+	var sessions map[string]uint64
+	if gateway != nil {
+		sessions = gateway.ReadySessionGenerations()
+	}
+	loadCluster := handler.ruleAuditClusterLoader(ctx)
+	var prepared sync.Map
+	var group errgroup.Group
+	group.SetLimit(8)
+	results := make([]ruleAuditSyncResult, len(bindings))
+	for i, binding := range bindings {
+		results[i] = ruleAuditSyncResult{HostID: binding.HostID, Name: binding.InstanceName, Status: "failed", Detail: "同步超时，未确认归档配置"}
+		if ctx.Err() != nil {
+			continue
+		}
+		group.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
+			}
+			result := &results[i]
+			generation := sessions[binding.InstanceName]
+			if generation == 0 {
+				result.Status, result.Detail = "offline", "当前 API 未连接到该主机的 Agent"
+				return nil
+			}
+			host, err := q.GetHost(ctx, binding.HostID)
+			if err == nil && (!host.InstanceName.Valid || host.InstanceName.String != binding.InstanceName) {
+				result.Detail = "主机 Agent 标识已变更，请先核验绑定"
+				return nil
+			}
+			if err == nil {
+				target := db.ListLinuxAuditArchiveHostsRow{ID: binding.HostID, InstanceName: host.InstanceName}
+				state, syncErr := handler.syncRuleAuditHost(ctx, gateway, q, target, generation, true, loadCluster, &prepared)
+				err = syncErr
+				if err == nil {
+					switch {
+					case slices.ContainsFunc(state.desired, func(row db.ListDesiredLinuxAuditArchivesRow) bool { return row.RuleID == rule.ID }):
+						result.Status, result.Detail = "configured", "Agent 已确认应用归档配置"
+					case rule.ArchiveTier == "":
+						result.Status, result.Detail = "disabled", "未设置归档档位，Agent 已确认配置不含此规则"
+					default:
+						result.Status, result.Detail = "inactive", "此规则未进入归档配置，请检查业务环境、保留档位及规则下发记录"
+					}
+					return nil
+				}
+			}
+			var agentErr ruleAuditAgentError
+			switch {
+			case errors.Is(err, errAuditArchiveBusy):
+				result.Status, result.Detail = "busy", errAuditArchiveBusy.Error()
+			case errors.As(err, &agentErr):
+				result.Detail = agentErr.Error()
+			case ctx.Err() == nil:
+				result.Detail = "归档同步未确认，请检查 API 归档对账日志"
+			}
+			if !errors.Is(err, errAuditArchiveBusy) {
+				slog.WarnContext(ctx, "Linux audit archive reconciliation failed", "rule_id", rule.ID, "host_id", binding.HostID, "error", err)
+			}
+			return nil
+		})
+	}
+	_ = group.Wait()
+	return results
 }
 
 func (handler *Handler) reconcileRuleAuditHost(ctx context.Context, gateway ruleAuditArchiveGateway, q *db.Queries, host db.ListLinuxAuditArchiveHostsRow, generation uint64, previous ruleAuditArchiveState, loadCluster func() (elasticsearchCluster, error), prepared *sync.Map) (ruleAuditArchiveState, error) {
-	prepareCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	prepareCtx, cancel := context.WithTimeout(ctx, auditArchivePrepareTime)
 	defer cancel()
 	scope := db.ListDesiredLinuxAuditArchivesParams{HostID: host.ID, InstanceName: host.InstanceName.String}
 	desired, err := loadDesiredRuleAuditArchives(prepareCtx, q, scope)
@@ -156,6 +328,10 @@ func (handler *Handler) reconcileRuleAuditHost(ctx context.Context, gateway rule
 	if err == nil && len(desired) > 0 {
 		request.Output = target.output
 		for _, row := range desired {
+			if row.RuleType == auditevent.PermissionRuleType && auditevent.PermissionPreset(row.RuleConfig) == "" {
+				err = errors.New("invalid or unsupported permission audit archive preset")
+				break
+			}
 			prepare := sync.OnceValues(func() (string, error) {
 				return handler.prepareRuleAuditStream(prepareCtx, q, cluster, row)
 			})
@@ -174,7 +350,32 @@ func (handler *Handler) reconcileRuleAuditHost(ctx context.Context, gateway rule
 			if err != nil {
 				break
 			}
-			request.Routes = append(request.Routes, ruleAuditRoute{Key: row.AuditKey, Stream: stream})
+			route := ruleAuditRoute{Key: row.AuditKey, Stream: stream}
+			if row.RuleType == auditevent.FileRuleType && row.Permissions == "x" {
+				route.ExecFile = row.Path
+			} else if row.RuleType == auditevent.DirectoryRuleType {
+				var directory ruleAuditDirectory
+				if err = json.Unmarshal([]byte(row.RuleConfig), &directory); err != nil {
+					break
+				}
+				route.Directory = &directory
+			} else if row.RuleType == auditevent.CommandRuleType {
+				var command struct {
+					Preset string `json:"preset"`
+				}
+				if err = json.Unmarshal([]byte(row.RuleConfig), &command); err == nil && !auditevent.ValidCommandPreset(command.Preset) {
+					err = errors.New("invalid command audit archive preset")
+				}
+				if err != nil {
+					break
+				}
+				route.Command = command.Preset
+			} else if row.RuleType == auditevent.PermissionRuleType {
+				route.Permission = json.RawMessage(row.RuleConfig)
+			} else if row.RuleType == auditevent.SyscallRuleType {
+				route.Syscall = json.RawMessage(row.RuleConfig)
+			}
+			request.Routes = append(request.Routes, route)
 		}
 		if err == nil {
 			// Provisioning can take longer than a binding or environment change.
@@ -202,7 +403,7 @@ func (handler *Handler) reconcileRuleAuditHost(ctx context.Context, gateway rule
 	started := time.Now().UTC()
 	deadline := started.Add(auditArchiveBudget)
 	request.ExpiresAt = deadline.Format(time.RFC3339Nano)
-	runCtx, stop := context.WithDeadline(ctx, deadline.Add(3*time.Second))
+	runCtx, stop := context.WithDeadline(ctx, deadline.Add(auditArchiveReceiptGrace))
 	defer stop()
 	if err := dispatchRuleAuditArchive(runCtx, gateway, host.InstanceName.String, generation, request, started); err != nil {
 		// A lost receipt may mean the old command is still runnable. Wait for
@@ -271,6 +472,10 @@ func (handler *Handler) reconcileRuleAuditPolicies(ctx context.Context, previous
 }
 
 func (handler *Handler) refreshRuleAuditPolicy(ctx context.Context, row db.ListLinuxAuditArchivePoliciesRow) error {
+	if !handler.auditArchivePurge.TryRLock() {
+		return errAuditArchiveBusy
+	}
+	defer handler.auditArchivePurge.RUnlock()
 	if !auditArchiveStreamName.MatchString(row.Stream) || !strings.Contains(row.Stream, "-host-audit-") || row.SelectedTier != row.TierCode {
 		return errors.New("invalid Linux audit archive policy identity")
 	}
@@ -316,7 +521,7 @@ func (handler *Handler) prepareRuleAuditStream(ctx context.Context, q *db.Querie
 	}
 	tier := retentionTierRow{Code: row.TierCode, RetentionValue: int64(row.RetentionValue), RetentionUnit: row.RetentionUnit,
 		DailySizeGB: row.DailySizeGb, RolloverMinIndexAge: row.RolloverMinIndexAge}
-	return stream, handler.ensureRuleAuditArchive(ctx, cluster, stream, row.RuleID, row.EnvironmentID, row.AuditKey, tier)
+	return stream, handler.ensureRuleAuditArchive(ctx, cluster, stream, row.RuleID, row.EnvironmentID, row.AuditKey, tier, row.RuleType == auditevent.CommandRuleType)
 }
 
 func ruleAuditStreamName(prefix, environment, ruleName string, ruleID int64) (string, error) {
@@ -343,6 +548,10 @@ func ruleAuditStreamName(prefix, environment, ruleName string, ruleID int64) (st
 	return base + slug + suffix, nil
 }
 
+type ruleAuditAgentError string
+
+func (err ruleAuditAgentError) Error() string { return string(err) }
+
 func dispatchRuleAuditArchive(ctx context.Context, gateway ruleAuditArchiveGateway, instance string, generation uint64, request ruleAuditArchiveRequest, started time.Time) error {
 	payload, err := json.Marshal(request)
 	if err != nil {
@@ -356,6 +565,11 @@ func dispatchRuleAuditArchive(ctx context.Context, gateway ruleAuditArchiveGatew
 	if err != nil {
 		return fmt.Errorf("rule audit archive Agent receipt missing: %w", err)
 	}
+	if result != nil && (result.Status != "success" || result.ExitCode != 0) {
+		if text := []rune(strings.TrimSpace(result.ErrorMessage)); len(text) != 0 {
+			return ruleAuditAgentError(string(text[:min(400, len(text))]))
+		}
+	}
 	var receipt struct {
 		Audit struct {
 			Version    int  `json:"version"`
@@ -364,7 +578,7 @@ func dispatchRuleAuditArchive(ctx context.Context, gateway ruleAuditArchiveGatew
 	}
 	if result == nil || result.Status != "success" || result.ExitCode != 0 || len(result.ResultDataJson) > 64*1024 ||
 		json.Unmarshal([]byte(result.ResultDataJson), &receipt) != nil || receipt.Audit.Version != 1 || !receipt.Audit.Configured {
-		return errors.New("missing or invalid rule audit archive Agent receipt")
+		return ruleAuditAgentError("未收到有效归档回执，请检查 Agent 版本与运行状态")
 	}
 	return nil
 }

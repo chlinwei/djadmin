@@ -2,7 +2,7 @@
   <a-alert v-if="!canView" type="warning" show-icon message="没有 Linux 审计查看权限" />
   <a-card v-else title="Linux 审计规则" size="small">
     <div class="audit-rule-toolbar">
-      <a-button v-if="canCreate" size="large" @click="openCreate">
+      <a-button v-if="canCreate" size="large" @click="openCreate()">
         <FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />
         <span>&nbsp新增</span>
       </a-button>
@@ -15,8 +15,8 @@
         <aside class="audit-rule-pane" aria-label="规则列表">
           <h3>审计规则</h3>
           <a-menu mode="inline" :selected-keys="record ? [record.id] : []" @select="({ key }) => selectedId = key">
-            <a-menu-item v-for="item in ruleRows" :key="item.id" :title="`${item.name} · ${item.path}`">
-              {{ item.name }} <a-tag v-if="item.archived">已归档</a-tag>
+            <a-menu-item v-for="item in ruleRows" :key="item.id" :title="auditRuleLabel(item)">
+              {{ item.name }} <a-tag v-if="item.archived">已删除</a-tag>
             </a-menu-item>
           </a-menu>
           <a-empty v-if="!ruleRows.length && !rules.state.loading" description="暂无审计规则" />
@@ -25,41 +25,60 @@
         </aside>
         <section class="audit-host-pane" aria-label="所选规则">
           <template v-if="record">
-            <h3>{{ record.name }}</h3>
-            <div class="audit-rule-summary">{{ record.path }} · 权限 {{ record.permissions }} · 版本 {{ record.version }} · {{ record.archived ? '已归档' : '未归档' }}</div>
-            <div class="audit-rule-summary">审计键：{{ record.key }}</div>
-            <div class="audit-rule-summary">归档档位：{{ record.archive_tier || '未配置' }}</div>
-            <a-space wrap size="small">
-          <a-tooltip v-if="canEdit && !record.archived" title="编辑" placement="top">
-            <a-button size="small" type="primary" aria-label="编辑" @click="openRule(record)">
-              <FontAwesomeIcon :icon="['fas', 'pen-to-square']" />
-            </a-button>
-          </a-tooltip>
-          <ViewRecordButton v-else @click="openRule(record)" />
-          <a-tooltip v-if="canDelete && !record.archived" title="删除" placement="top">
-            <a-button class="delBtn" size="small" danger type="primary" aria-label="删除"
-              :loading="deletingId === record.id" @click="deleteRule(record)">
-              <FontAwesomeIcon :icon="['fas', 'trash-can']" />
-            </a-button>
-          </a-tooltip>
-            </a-space>
+            <header class="audit-rule-overview">
+              <div class="audit-section-heading">
+                <h3>{{ record.name }}</h3>
+                <a-tag v-if="record.archived">已删除（保留历史）</a-tag>
+                <a-space class="audit-rule-actions" wrap size="small">
+                  <ViewRecordButton @click="openRule(record)" />
+                  <a-button v-if="canUpdateArchive && !record.archived" size="small"
+                    @click="openArchiveSettings(record)">归档设置</a-button>
+                  <a-button v-if="canArchive && !record.archived && record.assigned_hosts.length" size="small"
+                    :disabled="archiveSync.loading" @click="syncArchive(record)">同步归档配置</a-button>
+                  <a-tooltip v-if="canDelete" title="删除" placement="top">
+                    <a-button class="delBtn" size="small" danger type="primary" aria-label="删除"
+                      :loading="deletingId === record.id" @click="deleteRule(record)">
+                      <FontAwesomeIcon :icon="['fas', 'trash-can']" />
+                    </a-button>
+                  </a-tooltip>
+                </a-space>
+              </div>
+              <dl class="audit-rule-summary">
+                <div><dt>类型</dt><dd>{{ ruleTypes[record.rule_type] }}</dd></div>
+                <div><dt>目标</dt><dd>{{ auditRuleTarget(record) }}</dd></div>
+                <div v-if="record.permissions || record.rule_config?.permissions"><dt>权限</dt><dd>{{ record.permissions || record.rule_config.permissions }}</dd></div>
+                <div v-if="record.rule_config?.changes"><dt>变更</dt><dd>{{ ownershipChanges[record.rule_config.changes] }}</dd></div>
+                <div><dt>版本</dt><dd>{{ record.version }}</dd></div>
+                <div><dt>审计键</dt><dd><code>{{ record.key }}</code></dd></div>
+                <div><dt>归档档位</dt><dd>{{ record.archive_tier || '未配置' }}</dd></div>
+              </dl>
+            </header>
             <template v-if="canInspect">
-              <h4>绑定主机（{{ record.assigned_hosts.length }}）</h4>
-              <div v-if="canDeploy && !record.archived" class="audit-rule-toolbar">
-                <a-button @click="openHostTool('deploy', record)">创建绑定</a-button>
+              <div class="audit-section-heading audit-binding-heading">
+                <h4>绑定主机（{{ record.assigned_hosts.length }}）</h4>
+                <a-button v-if="canDeploy && !record.archived" class="audit-rule-actions" @click="openHostTool('deploy', record)">创建绑定</a-button>
               </div>
               <a-table :columns="hostColumns" :data-source="record.assigned_hosts" row-key="id" size="small"
-                :scroll="{ x: 620 }" :pagination="false" :locale="{ emptyText: '此规则尚未绑定主机' }">
+                :scroll="{ x: 816 }" :pagination="false" :locale="{ emptyText: '此规则尚未绑定主机' }">
                 <template #bodyCell="{ column, record: host }">
+                  <a-tag v-if="column.key === 'archive_sync_status'" :color="archiveSyncColors[host.archive_sync_status]">
+                    {{ archiveSyncLabels[host.archive_sync_status] ?? '未同步' }}
+                  </a-tag>
                   <a-space v-if="column.key === 'action'">
                     <a-tooltip v-if="canEvents && record.key" title="查看日志" placement="top">
-                      <a-button size="small" @click="openHostTool('events', record, host)">查看日志</a-button>
+                      <a-button size="small" @click="openHostEvents(record.id, host.id, record.key)">查看日志</a-button>
                     </a-tooltip>
                     <a-tooltip v-if="canDeploy && !record.archived" title="运行" placement="top">
-                      <a-button size="small" @click="changeBinding(record, host, false)">重新下发</a-button>
+                      <a-button size="small" :disabled="Boolean(bindingActions.get(bindingKey(record, host)))"
+                        :loading="bindingActions.get(bindingKey(record, host)) === '重新下发'"
+                        @click="changeBinding(record, host, false)">重新下发</a-button>
                     </a-tooltip>
                     <a-tooltip v-if="canDeploy && !record.archived" title="取消" placement="top">
-                      <a-button size="small" @click="changeBinding(record, host, true)">解除绑定</a-button>
+                      <a-button size="small" :disabled="Boolean(bindingActions.get(bindingKey(record, host)))"
+                        :loading="bindingActions.get(bindingKey(record, host)) === '解除绑定'"
+                        @click="changeBinding(record, host, true)">
+                        {{ bindingActions.get(bindingKey(record, host)) === '解除绑定' ? '解除绑定中' : '解除绑定' }}
+                      </a-button>
                     </a-tooltip>
                   </a-space>
                 </template>
@@ -82,13 +101,64 @@
           <a-form-item label="规则名称" required>
             <a-input v-model:value="form.name" :disabled="!formEditable || saving" aria-label="规则名称" />
           </a-form-item>
-          <a-form-item label="文件路径" required>
-            <a-input v-model:value="form.path" :disabled="!formEditable || saving" aria-label="文件路径" placeholder="/etc/ssh/sshd_config" />
+          <a-form-item label="规则类型" required :extra="creating ? '规则创建后，审计条件不可修改。' : undefined">
+            <a-select v-model:value="form.type" :options="ruleTypeOptions" :disabled="!formEditable || saving"
+              aria-label="规则类型" :getPopupContainer="getPopupContainer" @change="resetRuleFields" />
           </a-form-item>
-          <a-form-item label="文件审计权限" required>
-            <a-select v-model:value="form.permissions" :options="accessOptions" :disabled="!formEditable || saving" aria-label="文件审计权限"
+          <a-form-item v-if="form.type === 'permission'" label="权限审计预设" required>
+            <a-select v-model:value="form.preset" :options="permissionOptions" :disabled="!formEditable || saving"
+              aria-label="权限审计预设" :getPopupContainer="getPopupContainer" />
+          </a-form-item>
+          <a-form-item v-if="form.type === 'command'" label="命令审计预设" required>
+            <a-select v-model:value="form.commandPreset" :options="commandOptions" :disabled="!formEditable || saving"
+              aria-label="命令审计预设" :getPopupContainer="getPopupContainer" />
+          </a-form-item>
+          <template v-if="form.type === 'syscall'">
+            <a-form-item label="目标架构" required>
+              <a-select v-model:value="form.architecture" :options="syscallArchitectureOptions" :disabled="!formEditable || saving"
+                aria-label="目标架构" :getPopupContainer="getPopupContainer" />
+            </a-form-item>
+            <a-form-item label="系统调用" required extra="填写 1–8 个名称，用空格或逗号分隔；下发时在目标主机验证。">
+              <a-input v-model:value="form.syscalls" :maxlength="520" :disabled="!formEditable || saving" aria-label="系统调用" placeholder="mount, umount2" />
+            </a-form-item>
+            <a-form-item label="登录 UID" extra="留空不限；4294967295 表示未设置登录身份。">
+              <a-input v-model:value="form.syscallAuid" :maxlength="10" :disabled="!formEditable || saving" aria-label="登录 UID" />
+            </a-form-item>
+            <a-form-item label="可执行文件">
+              <a-input v-model:value="form.syscallExe" :maxlength="512" :disabled="!formEditable || saving"
+                aria-label="可执行文件" placeholder="留空不限，填写时用绝对路径" />
+            </a-form-item>
+            <a-form-item label="调用结果">
+              <a-select v-model:value="form.syscallSuccess" :options="syscallSuccessOptions" :disabled="!formEditable || saving"
+                aria-label="调用结果" placeholder="不限" allow-clear :getPopupContainer="getPopupContainer" />
+            </a-form-item>
+            <a-form-item label="内核返回码" extra="例如 -13 表示 EACCES。所有已填写的条件必须同时匹配。">
+              <a-input v-model:value="form.syscallExit" :maxlength="11" :disabled="!formEditable || saving" aria-label="内核返回码" />
+            </a-form-item>
+            <a-alert type="info" show-icon class="audit-toolbar" message="高频 syscall 建议添加过滤条件。平台不返回系统调用参数或命令参数。" />
+          </template>
+          <a-form-item v-if="form.type === 'permission' && form.preset === 'account_config'" label="审计目标" required>
+            <a-select v-model:value="form.targets" :options="accountOptions" mode="multiple" :disabled="!formEditable || saving"
+              aria-label="审计目标" :getPopupContainer="getPopupContainer" />
+          </a-form-item>
+          <a-form-item v-if="hasWatchPath || ownershipRule" :label="pathLabel" required>
+            <a-input v-model:value="form.path" :disabled="!formEditable || saving" :aria-label="pathLabel"
+              :placeholder="form.type === 'file' ? '/etc/ssh/sshd_config' : '/srv/app'" />
+          </a-form-item>
+          <a-form-item v-if="hasWatchPath" :label="accessLabel" required>
+            <a-select v-model:value="form.permissions" :options="accessOptions" :disabled="!formEditable || saving" :aria-label="accessLabel"
               :getPopupContainer="getPopupContainer" />
           </a-form-item>
+          <a-alert v-if="hasWatchPath && ['r', 'x'].includes(form.permissions)" type="info" show-icon class="audit-toolbar"
+            :message="form.permissions === 'r' ? '读取请求不证明文件内容已读取；繁忙目录可能产生大量日志。' : '执行审计只记录原生 64 位执行事件的路径、身份和结果，不提供命令参数。'" />
+          <a-form-item v-if="ownershipRule" label="审计变更" required>
+            <a-select v-model:value="form.changes" :options="ownershipOptions" :disabled="!formEditable || saving"
+              aria-label="审计变更" :getPopupContainer="getPopupContainer" />
+          </a-form-item>
+          <a-alert v-if="form.type === 'command'" type="info" show-icon class="audit-toolbar"
+            message="平台只展示和归档结构化事件，不提供命令参数或原文。无登录身份并不等于已确认服务身份。" />
+          <a-alert v-if="form.type !== 'file'" type="info" show-icon class="audit-toolbar"
+            message="此类型仅在运行态生效，主机重启或审计规则重载后需重新下发。" />
           <a-form-item label="归档保留档位"
             extra="不选择则不启动规则归档。保存只提交配置，不代表采集已经生效。">
             <a-select v-model:value="form.archiveTier" aria-label="归档保留档位" allow-clear
@@ -104,21 +174,20 @@
               <a-descriptions-item label="版本">{{ detail.state.result.version }}</a-descriptions-item>
             </a-descriptions>
             <a-alert v-if="detail.state.result.archived" type="info" show-icon class="audit-toolbar"
-              message="此规则已归档，仅供查看；原审计键仍可用于查询历史日志。" />
+              message="此规则已删除，仅供查看；原审计键仍可用于查询历史日志。" />
             <template v-if="canInspect">
               <h4>执行记录</h4>
               <a-table :columns="taskColumns" :scroll="{ x: 1010 }" :data-source="taskRows"
                 :pagination="false" :locale="tableLocale" row-key="rowKey" size="small">
                 <template #bodyCell="{ column, record }">
-                  <a-tooltip v-if="column.key === 'action' && record.key" title="查看日志" placement="top">
-                    <a-button size="small" @click="viewTaskEvents(record)">查看日志</a-button>
-                  </a-tooltip>
+                  <span v-if="column.key === 'task_error'" class="audit-task-error">{{ record.error || '—' }}</span>
                 </template>
               </a-table>
             </template>
           </template>
           <a-space class="audit-footer">
             <a-button :disabled="saving" @click="closeRule">{{ formEditable ? '取消' : '关闭' }}</a-button>
+            <a-button v-if="!creating && canCreate" @click="openCreate(detail.state.result)">复制为新规则</a-button>
             <a-button v-if="formEditable" type="primary" html-type="submit" :loading="saving">保存</a-button>
           </a-space>
         </a-form>
@@ -126,12 +195,49 @@
     </a-spin>
   </a-modal>
 
+  <a-modal v-if="archiveSettings.rule" :open="true" :title="`归档设置 · ${archiveSettings.rule.name}`"
+    :footer="null" :closable="!archiveSettings.saving" :mask-closable="false" :keyboard="!archiveSettings.saving"
+    centered @cancel="closeArchiveSettings">
+    <a-form layout="vertical" @submit.prevent="saveArchiveSettings">
+      <a-alert v-if="archiveSettings.error" type="error" show-icon :message="archiveSettings.error" class="audit-toolbar" />
+      <a-form-item label="归档保留档位" extra="清空档位将停用后续归档，不删除已归档的日志。">
+        <a-select v-model:value="archiveSettings.tier" aria-label="归档保留档位" allow-clear
+          :options="tierOptions" :loading="tiers.state.loading" :disabled="!canUpdateArchive || archiveSettings.saving"
+          :virtual="false" placeholder="不归档" :getPopupContainer="getPopupContainer">
+          <template #option="{ label }"><span class="audit-tier-option">{{ label }}</span></template>
+        </a-select>
+        <a-alert v-if="tiers.state.error" type="error" show-icon message="加载归档档位失败" :description="tiers.state.error" />
+      </a-form-item>
+      <a-space class="audit-footer">
+        <a-button :disabled="archiveSettings.saving" @click="closeArchiveSettings">取消</a-button>
+        <a-button type="primary" html-type="submit" :loading="archiveSettings.saving"
+          :disabled="!canUpdateArchive || (archiveSettings.tier || '') === (archiveSettings.rule.archive_tier || '')">保存</a-button>
+      </a-space>
+    </a-form>
+  </a-modal>
+
+  <a-modal :open="archiveSync.open" :title="`同步归档配置 · ${archiveSync.name}`" :footer="null" centered
+    @cancel="archiveSync.open = false">
+    <a-spin :spinning="archiveSync.loading">
+      <a-alert v-if="archiveSync.error" type="error" show-icon :message="archiveSync.error" />
+      <p v-else-if="archiveSync.loading">正在同步各主机的归档配置…</p>
+      <a-empty v-else-if="!archiveSync.results.length" description="此规则当前没有绑定主机" />
+      <ul v-else>
+        <li v-for="host in archiveSync.results" :key="host.host_id">
+          <strong>{{ host.name || `#${host.host_id}` }}</strong>：
+          {{ archiveSyncLabels[host.status] }} · {{ host.detail }}
+        </li>
+      </ul>
+    </a-spin>
+  </a-modal>
+
   <HostAuditDialog v-if="hostTool" :key="hostTool.mode" :mode="hostTool.mode" :rule="hostTool.rule"
-    :target-host="hostTool.host" @deployment-finished="loadRules" @close="hostTool = null" />
+    @deployment-finished="loadRules" @close="hostTool = null" />
 </template>
 
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import store from '@/store'
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
@@ -140,39 +246,44 @@ import { tableLocale } from '@/util/tableStyle'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { formatTimeWithTimezone } from '@/util/timezone'
-import { applyAuditRule, batchDeleteAuditRules, createAuditRule, getAuditRule, listAuditArchiveTiers, listAuditRules, revokeAuditRule, updateAuditRule } from '@/api/linuxAudit'
+import { applyAuditRule, batchDeleteAuditRules, createAuditRule, getAuditRule, listAuditArchiveTiers, listAuditRules, revokeAuditRule, syncAuditArchive, updateAuditArchiveTier } from '@/api/linuxAudit'
 import HostAuditDialog from './HostAuditDialog.vue'
-import { accessOptions, auditError, auditRulePayload, useAuditRead } from './auditState'
+import { canViewHostAuditEvents, hostAuditEventsRoute } from './eventRoute'
+import { accessOptions, accountTargets, auditError, auditOptions, auditRuleForm, auditRuleLabel, auditRulePayload,
+  auditRuleTarget, commandPresets, ownershipChanges, permissionPresets, ruleTypes, syscallArchitectures, useAuditRead } from './auditState'
 
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
+const router = useRouter()
 const canView = computed(() => checkPermission('security:linux-audit:view'))
 const canAction = (action) => computed(() => canView.value && checkPermission(`security:linux-audit:${action}`))
 const canCreate = canAction('create')
-const canEdit = canAction('update')
-const canDelete = canAction('delete')
 const canInspect = computed(() => canView.value && checkPermission('assets:hosts:view'))
 const canDeploy = computed(() => canInspect.value && checkPermission('security:linux-audit:deploy'))
-const canEvents = computed(() => canInspect.value && checkPermission('security:linux-audit:events'))
+const canEvents = computed(canViewHostAuditEvents)
 const canArchive = computed(() => canInspect.value && checkPermission('security:linux-audit:archive'))
+const canUpdateArchive = computed(() => canArchive.value && checkPermission('security:linux-audit:update'))
+const canDelete = computed(() => canArchive.value && checkPermission('security:linux-audit:delete'))
 
 const hostColumns = computed(() => [
   { title: '主机名称', dataIndex: 'name', customRender: ({ record }) => record.name || `#${record.id}` },
   { title: 'IP 地址', dataIndex: 'ip', customRender: ({ text }) => text || '—' },
+  { title: '归档同步状态', key: 'archive_sync_status', width: 144 },
   ...(canEvents.value && record.value?.key || canDeploy.value && !record.value?.archived
-    ? [{ title: '操作', key: 'action', fixed: 'right', width: 256 }] : []),
+    ? [{ title: '操作', key: 'action', fixed: 'right', width: 292 }] : []),
 ])
 const formatTaskTime = ({ text }) => text ? formatTimeWithTimezone(text, store.state.user?.timezone || 'Asia/Shanghai') : '-'
 const taskStatusLabels = { running: '运行中', applied: '已应用', applied_runtime: '已应用（仅运行态）', revoked: '已撤销', failed: '失败', unknown: '未知' }
-const taskColumns = computed(() => [
+const archiveSyncLabels = { configured: '已配置', disabled: '未启用', inactive: '未生效', offline: 'Agent 离线', busy: '待重试', failed: '未确认' }
+const archiveSyncColors = { configured: 'green', inactive: 'orange', busy: 'orange', failed: 'red' }
+const taskColumns = [
   { title: '主机', dataIndex: 'host_name', width: 100, ellipsis: true, customRender: ({ record }) => record.host_name || `#${record.host_id}` },
   { title: '审计键', dataIndex: 'key', width: 105, ellipsis: true },
   { title: '动作', dataIndex: 'action', width: 68, customRender: ({ text }) => ({ apply: '应用', revoke: '撤销' })[text] || text },
   { title: '状态', dataIndex: 'status', width: 150, customRender: ({ text }) => taskStatusLabels[text] || text },
-  { title: '错误', dataIndex: 'error', width: 130, ellipsis: true },
+  { title: '错误', key: 'task_error', dataIndex: 'error', width: 250 },
   { title: '开始时间', dataIndex: 'started_at', width: 166, customRender: formatTaskTime },
   { title: '结束时间', dataIndex: 'finished_at', width: 166, customRender: formatTaskTime },
-  ...(canEvents.value ? [{ title: '操作', key: 'action', fixed: 'right', width: 96 }] : []),
-])
+]
 
 const rules = useAuditRead()
 const detail = useAuditRead()
@@ -187,25 +298,39 @@ watch(() => record.value?.id, id => { if (id != null) selectedId.value = id })
 const deletingId = ref(null)
 const ruleOpen = ref(false)
 const creating = ref(false)
-const form = reactive({ name: '', path: '', permissions: 'wa', archiveTier: undefined })
+const form = reactive(auditRuleForm())
+const ruleTypeOptions = auditOptions(ruleTypes)
+const permissionOptions = auditOptions(permissionPresets)
+const commandOptions = auditOptions(commandPresets)
+const syscallArchitectureOptions = auditOptions(syscallArchitectures)
+const syscallSuccessOptions = auditOptions({ yes: '成功', no: '失败' })
+const ownershipOptions = auditOptions(ownershipChanges)
+const accountOptions = accountTargets.map(target => ({ value: target, label: target }))
+const hasWatchPath = computed(() => ['file', 'directory'].includes(form.type))
+const ownershipRule = computed(() => form.type === 'permission' && form.preset === 'file_ownership')
+const pathLabel = computed(() => form.type === 'file' ? '文件路径' : '目录路径')
+const accessLabel = computed(() => form.type === 'file' ? '文件审计权限' : '目录审计权限')
 const saving = ref(false)
 const saveError = ref('')
 const hostTool = ref(null)
-const formEditable = computed(() => creating.value
-  ? canCreate.value
-  : Boolean(canEdit.value && detail.state.result && !detail.state.result.archived))
-const ruleTitle = computed(() => creating.value ? '新增审计规则' : formEditable.value ? '编辑审计规则' : '查看审计规则')
+const bindingActions = reactive(new Map())
+const bindingKey = (rule, host) => `${rule.id}:${host.id}`
+const archiveSync = reactive({ open: false, name: '', loading: false, error: '', results: [] })
+const archiveSettings = reactive({ rule: null, tier: undefined, saving: false, error: '' })
+const formEditable = computed(() => creating.value && canCreate.value)
+const ruleTitle = computed(() => creating.value ? '新增审计规则' : '查看审计规则')
 const tierOptions = computed(() => {
   const options = tiers.state.result ?? []
-  const code = detail.state.result?.archive_tier
+  const code = (archiveSettings.rule ?? detail.state.result)?.archive_tier
   return code && !options.some(option => option.value === code)
     ? [...options, { value: code, label: code, disabled: true }]
     : options
 })
 
-watch([ruleOpen, formEditable, canArchive], ([open, editable, allowed]) => {
+watch(() => (ruleOpen.value && formEditable.value && canArchive.value) ||
+  (Boolean(archiveSettings.rule) && canUpdateArchive.value), (enabled) => {
   tiers.reset()
-  if (!open || !editable || !allowed) return
+  if (!enabled) return
   tiers.run(async () => {
     const data = await listAuditArchiveTiers()
     if (!Array.isArray(data) || data.some(option => typeof option?.code !== 'string' || !option.code || typeof option.label !== 'string')) {
@@ -230,13 +355,19 @@ function changePage(next) {
   return loadRules()
 }
 
-function openCreate() {
+function openCreate(source) {
   if (!canCreate.value) return
   detail.reset()
-  Object.assign(form, { name: '', path: '', permissions: 'wa', archiveTier: undefined })
+  Object.assign(form, auditRuleForm(source), { name: '', archiveTier: undefined })
   creating.value = true
   saveError.value = ''
   ruleOpen.value = true
+}
+
+function resetRuleFields() {
+  const { type, name, archiveTier } = form
+  Object.assign(form, auditRuleForm(), { type, name, archiveTier })
+  saveError.value = ''
 }
 
 function openRule(record) {
@@ -252,10 +383,7 @@ function openRule(record) {
 }
 
 watch(() => detail.state.result, (record) => {
-  if (record) {
-    const { name, path, permissions, archive_tier } = record
-    Object.assign(form, { name, path, permissions, archiveTier: archive_tier || undefined })
-  }
+  if (record) Object.assign(form, auditRuleForm(record))
 }, { flush: 'sync' })
 
 function closeRule() {
@@ -270,13 +398,8 @@ async function saveRule() {
   saving.value = true
   try {
     const payload = auditRulePayload(form)
-    const archiveTier = form.archiveTier || ''
-    if (canArchive.value && archiveTier !== (detail.state.result?.archive_tier || '')) payload.archive_tier = archiveTier
-    if (creating.value) await createAuditRule(payload)
-    else {
-      const { id, version } = detail.state.result
-      await updateAuditRule(id, { ...payload, version })
-    }
+    if (canArchive.value && form.archiveTier) payload.archive_tier = form.archiveTier
+    await createAuditRule(payload)
     message.success('保存成功')
     saving.value = false
     closeRule()
@@ -288,65 +411,134 @@ async function saveRule() {
   }
 }
 
+function openArchiveSettings(record) {
+  if (!canUpdateArchive.value || record.archived) return
+  Object.assign(archiveSettings, { rule: record, tier: record.archive_tier || undefined, error: '' })
+}
+
+function closeArchiveSettings() {
+  if (!archiveSettings.saving) archiveSettings.rule = null
+}
+
+async function saveArchiveSettings() {
+  const { rule, tier } = archiveSettings
+  const value = tier || ''
+  if (!canUpdateArchive.value || !rule || archiveSettings.saving || value === (rule.archive_tier || '')) return
+  archiveSettings.saving = true
+  archiveSettings.error = ''
+  try {
+    await updateAuditArchiveTier(rule.id, value)
+    message.success('归档设置已保存')
+    archiveSettings.rule = null
+    await loadRules()
+  } catch (error) {
+    archiveSettings.error = auditError(error, '保存归档设置失败')
+  } finally {
+    archiveSettings.saving = false
+  }
+}
+
 function deleteRule(record) {
-  if (!canDelete.value || record.archived || deletingId.value != null) return
+  if (!canDelete.value || deletingId.value != null) return
   return openDeleteConfirm({
-    summary: '删除前须在目标主机完成撤销。删除后规则将归档，原审计键仍可用于历史日志查询。',
-    items: [`${record.name}（${record.path}）`],
+    title: '永久删除审计规则',
+    okText: '确认永久删除',
+    summary: '删除前须在目标主机完成撤销。删除将清理该规则的全部版本、审计键、执行记录和归档日志，不可恢复；不会清理主机上的原始 auditd 日志。',
+    items: [`#${record.id} ${auditRuleLabel(record)}`],
     onConfirm: async () => {
       if (!canDelete.value || deletingId.value != null) return
       deletingId.value = record.id
       try {
-        await batchDeleteAuditRules([record.id])
-        message.success('规则已归档')
+        const result = await batchDeleteAuditRules([record.id])
+        if (result?.count !== 1 || !Array.isArray(result.results) || !result.results.some(item => item?.id === record.id && item.ok === true)) {
+          throw new Error('未确认删除结果，请刷新列表后重试')
+        }
+        message.success('规则已永久删除')
+      } catch (error) {
+        if (!error?.isAxiosError) message.error(auditError(error, '永久删除失败'))
+        throw error
       } finally {
         deletingId.value = null
+        const requestedPage = page.value
         await loadRules()
+        if (page.value === requestedPage && rules.state.result) {
+          const lastPage = Math.max(1, Math.ceil(rules.state.result.count / pageSize.value))
+          if (requestedPage > lastPage) await changePage(lastPage)
+        }
       }
     },
   })
 }
 
-function openHostTool(mode, record, host) {
+function openHostTool(mode, record) {
   if (mode === 'inspect' && canInspect.value ||
-      mode === 'events' && canEvents.value && record?.key ||
       mode === 'deploy' && canDeploy.value && record && !record.archived) {
-    hostTool.value = { mode, rule: record, host }
+    hostTool.value = { mode, rule: record }
+  }
+}
+
+function openHostEvents(ruleId, hostId, auditKey) {
+  if (!canEvents.value) return
+  return router.push({ name: hostAuditEventsRoute, params: { ruleId, hostId, auditKey } })
+}
+
+async function syncArchive(rule) {
+  if (!canArchive.value || rule.archived || archiveSync.loading) return
+  Object.assign(archiveSync, { open: true, name: rule.name, loading: true, error: '', results: [] })
+  try {
+    const data = await syncAuditArchive(rule.id)
+    if (!Array.isArray(data?.results) || data.results.some(host => !host ||
+      !Object.hasOwn(archiveSyncLabels, host.status) || typeof host.detail !== 'string')) {
+      throw new Error('归档同步结果无效')
+    }
+    archiveSync.results = data.results
+    await loadRules()
+  } catch (error) {
+    archiveSync.error = auditError(error, '同步归档配置失败')
+  } finally {
+    archiveSync.loading = false
   }
 }
 
 function changeBinding(rule, host, revoke) {
-  if (!canDeploy.value || rule.archived) return
+  const key = bindingKey(rule, host)
+  if (!canDeploy.value || rule.archived || bindingActions.has(key)) return
   const action = revoke ? '解除绑定' : '重新下发'
   const target = host.ip ? `${host.name}（${host.ip}）` : host.name
-  Modal.confirm({
-    centered: true, title: `确认${action}`, content: `规则：${rule.name}（${rule.path}）；主机：${target}`,
+  const confirm = Modal.confirm({
+    centered: true, title: `确认${action}`, content: `规则：${auditRuleLabel(rule)}；主机：${target}` +
+      (revoke ? '。解除绑定会清理该规则在此主机的本地归档副本，尚未入库的归档日志可能丢失。' : ''),
     async onOk() {
+      if (bindingActions.has(key)) return
+      bindingActions.set(key, action)
+      confirm.update({ title: `${action}中`, cancelButtonProps: { disabled: true }, keyboard: false })
       try {
         if (!canDeploy.value) throw new Error('没有操作权限')
         const run = revoke ? revokeAuditRule : applyAuditRule
-        const result = await run(rule.id, host.id, rule.version)
+        const result = await run(rule.id, host.id, rule.version, rule.rule_type)
         if (!(revoke ? ['revoked'] : ['applied', 'applied_runtime']).includes(result?.status)) throw new Error('未确认主机状态，请核对执行记录')
         message.success(`${target}：${action}成功${result.status === 'applied_runtime' ? '（仅运行态）' : ''}`)
       } catch (error) {
         message.error(`${target}：${action}未完成。${auditError(error, '请检查执行记录')}`)
       } finally {
-        await loadRules()
+        try {
+          await loadRules()
+        } finally {
+          bindingActions.delete(key)
+        }
       }
     },
   })
-}
-
-function viewTaskEvents(task) {
-  const record = detail.state.result
-  // 旧版本的执行记录必须使用执行时的键，不能用规则当前版本的键。
-  if (record && task.key) openHostTool('events', { name: record.name, key: task.key }, { id: task.host_id, name: task.host_name })
 }
 
 onMounted(loadRules)
 </script>
 
 <style scoped>
+.audit-task-error {
+  overflow-wrap: anywhere;
+}
+
 .audit-tier-option {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -354,7 +546,7 @@ onMounted(loadRules)
 
 .audit-layout {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-columns: 220px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
@@ -364,10 +556,39 @@ onMounted(loadRules)
   border-radius: 8px;
   padding: 16px;
 }
-.audit-layout h3 { margin: 0 0 12px; }
-.audit-rule-summary { margin-bottom: 12px; overflow-wrap: anywhere; }
+.audit-rule-pane h3 { margin: 0 0 8px; }
+.audit-rule-overview {
+  background: #fafafa;
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.audit-section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.audit-section-heading h3,
+.audit-section-heading h4 { margin: 0; overflow-wrap: anywhere; }
+.audit-rule-actions { margin-inline-start: auto; }
+.audit-rule-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+}
+.audit-rule-summary > div {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.audit-rule-summary dt { color: #595959; white-space: nowrap; }
+.audit-rule-summary dd { min-width: 0; margin: 0; }
+.audit-binding-heading { margin: 12px 0 8px; }
 .audit-rule-pane :deep(.ant-menu) { border-inline-end: none; }
-.audit-rule-pane :deep(.ant-pagination), .audit-host-pane h4 { margin-top: 16px; }
+.audit-rule-pane :deep(.ant-pagination) { margin-top: 12px; }
 @media (max-width: 760px) {
   .audit-layout { grid-template-columns: minmax(0, 1fr); }
 }

@@ -5,6 +5,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { init } from 'echarts'
 import { getHostById, refreshHostInfo } from '@/api/assets/host/index.js'
 import { queryPrometheusRange } from '@/api/monitor'
+import { checkPermission } from '@/directives/permission/permission'
 import HostDetail from './index.vue'
 import HostMetricChart from './components/HostMetricChart.vue'
 
@@ -12,7 +13,7 @@ vi.mock('echarts', () => ({ init: vi.fn() }))
 vi.mock('@/api/assets/host/index.js', () => ({ getHostById: vi.fn(), refreshHostInfo: vi.fn() }))
 vi.mock('@/api/monitor', () => ({ queryPrometheusRange: vi.fn() }))
 vi.mock('@/api/sys/sysconfig', () => ({ getConfigByKey: vi.fn(), CONFIG_KEYS: {} }))
-vi.mock('@/directives/permission/permission', () => ({ checkPermission: () => false }))
+vi.mock('@/directives/permission/permission', () => ({ checkPermission: vi.fn(() => false) }))
 vi.mock('@/store', () => ({ default: { state: { user: { timezone: 'Asia/Shanghai' } } } }))
 vi.mock('./components/HostServiceTree.vue', () => ({ default: { template: '<div />' } }))
 
@@ -21,6 +22,27 @@ let wrapper
 afterEach(() => {
     wrapper?.unmount()
     vi.unstubAllGlobals()
+    checkPermission.mockReturnValue(false)
+})
+
+it.each([
+    [['security:linux-login:view'], false],
+    [['assets:hosts:view', 'security:linux-login:view'], true],
+])('shows the SSH audit link only with both read permissions (%j)', async (perms, visible) => {
+    checkPermission.mockImplementation((code) => perms.includes(code))
+    getHostById.mockResolvedValue({ data: { code: 200, data: { id: 7 } } })
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+        { path: '/host/:id', component: HostDetail },
+        { path: '/sys/security/linux-login', component: { template: '<div />' } },
+    ] })
+    await router.push('/host/7')
+    wrapper = mount({
+        components: { HostDetail },
+        template: '<KeepAlive><HostDetail /></KeepAlive>',
+    }, { global: { plugins: [Antd, router], stubs: ['FontAwesomeIcon'] } })
+    await flushPromises()
+    const link = wrapper.find('a[href="/sys/security/linux-login?host_id=7"]')
+    expect(link.exists()).toBe(visible)
 })
 
 it('queries all performance charts for the same selected window only on release', async () => {

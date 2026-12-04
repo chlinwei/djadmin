@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/chlinwei/djadmin/dj_agent/internal/protocol"
-	"go.yaml.in/yaml/v3"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,7 +31,8 @@ var archiveExpiryFormat = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{
 
 type archiveRequest struct {
 	host, output string
-	routes       map[string]string
+	routes       map[string]archiveRoute
+	runtime      []auditRequest
 	expires      time.Time
 }
 
@@ -53,15 +53,62 @@ func parseArchiveRequest(job protocol.Job, now time.Time) (archiveRequest, error
 		(output == "" && len(rs) != 0) || (output != "" && !validArchiveOutput(output)) {
 		return r, errors.New("invalid or expired Linux rule audit archive request")
 	}
-	r.routes = make(map[string]string, len(rs))
+	r.routes = make(map[string]archiveRoute, len(rs))
+	profiles := make(map[string]bool)
 	for _, row := range rs {
 		fields, _ := row.(map[string]any)
 		key, _ := fields["key"].(string)
 		stream, _ := fields["stream"].(string)
-		if len(fields) != 2 || !auditKeyPattern.MatchString(key) || !validArchiveStream(stream) || r.routes[key] != "" {
+		if !auditKeyPattern.MatchString(key) || !validArchiveStream(stream) || r.routes[key].Stream != "" {
 			return r, errors.New("invalid or duplicate Linux rule audit archive route")
 		}
-		r.routes[key] = stream
+		route := archiveRoute{Stream: stream}
+		if typed, present := fields["directory"]; present {
+			config, _ := typed.(map[string]any)
+			path, _ := config["path"].(string)
+			perms, _ := config["permissions"].(string)
+			if len(fields) != 3 || len(config) != 2 || !validAuditPath(path) || !validAuditPermissions(perms) ||
+				perms == "x" && !nativeAuditSyscallsSupported() {
+				return r, errors.New("invalid directory audit archive route")
+			}
+			route.ExecWatch = perms == "x"
+			r.runtime = append(r.runtime, auditRequest{directory: true, key: key, path: path, permissions: perms})
+		} else if value, present := fields["exec_file"]; present {
+			path, _ := value.(string)
+			if len(fields) != 3 || !validAuditPath(path) || !nativeAuditSyscallsSupported() {
+				return r, errors.New("invalid file execution audit archive route")
+			}
+			route.ExecWatch = true
+			r.runtime = append(r.runtime, auditRequest{key: key, path: path, permissions: "x"})
+		} else if preset, present := fields["command"]; present {
+			scope, _ := preset.(string)
+			if len(fields) != 3 || !validAuditCommandPreset(scope) || !nativeAuditSyscallsSupported() {
+				return r, errors.New("invalid command audit archive route")
+			}
+			route.Command = true
+			route.CommandScope = auditCommandScope(scope)
+			r.runtime = append(r.runtime, auditRequest{command: true, commandPreset: route.CommandScope, key: key})
+		} else if config, present := fields["permission"]; present {
+			watch := auditRequest{key: key}
+			if len(fields) != 3 || !watch.parsePermissionConfig(config) || watch.ownershipChanges != "" && !nativeAuditSyscallsSupported() {
+				return r, errors.New("invalid permission audit archive route")
+			}
+			r.runtime = append(r.runtime, watch)
+		} else if config, present := fields["syscall"]; present {
+			watch := parseAuditSyscallConfig(config)
+			if len(fields) != 3 || watch == nil || watch.architecture != nativeAuditArchitecture() {
+				return r, errors.New("invalid syscall audit archive route")
+			}
+			route.Syscall = true
+			r.runtime = append(r.runtime, auditRequest{key: key, syscall: watch})
+		} else if len(fields) != 2 {
+			return r, errors.New("invalid Linux rule audit archive route fields")
+		}
+		if command, exists := profiles[stream]; exists && (command || route.Command) {
+			return r, errors.New("command audit archive stream must have one exclusive route")
+		}
+		profiles[stream] = route.Command
+		r.routes[key] = route
 	}
 	return r, nil
 }
@@ -82,7 +129,7 @@ func validArchiveStream(stream string) bool {
 func renderAuditArchiveInputs(spool string, state *archiveState) string {
 	streams := make(map[string]bool)
 	for _, route := range state.Routes {
-		streams[route.Stream] = true
+		streams[route.Stream] = route.Command
 	}
 	order := make([]string, 0, len(streams))
 	for stream := range streams {
@@ -92,10 +139,15 @@ func renderAuditArchiveInputs(spool string, state *archiveState) string {
 	var fragment strings.Builder
 	for _, stream := range order {
 		destination := archiveDestination(state.Host, state.Output, stream)
+		var pipeline string
+		if !streams[stream] {
+			pipeline = "  pipeline: " + yamlQuote(stream+"-parse") + "\n"
+		}
+		// Command streams enforce their parser as an Elasticsearch final pipeline.
 		// Spool segments are immutable and have unique names. Path identity
 		// avoids both inode reuse and the minimum size of fingerprint identity.
-		fmt.Fprintf(&fragment, "- type: filestream\n  id: djadmin-linux-rule-audit-%s\n  paths: [%s]\n  file_identity.path: ~\n  prospector.scanner.fingerprint.enabled: false\n  close.reader.on_eof: true\n  index: %s\n  pipeline: %s\n  parsers:\n    - ndjson:\n        target: ''\n        overwrite_keys: true\n        document_id: _djadmin_archive_id\n",
-			destination, yamlQuote(filepath.Join(spool, destination+"-*.ndjson")), yamlQuote(stream), yamlQuote(stream+"-parse"))
+		fmt.Fprintf(&fragment, "- type: filestream\n  id: djadmin-linux-rule-audit-%s\n  paths: [%s]\n  file_identity.path: ~\n  prospector.scanner.fingerprint.enabled: false\n  close.reader.on_eof: true\n  index: %s\n%s  parsers:\n    - ndjson:\n        target: ''\n        overwrite_keys: true\n        document_id: _djadmin_archive_id\n",
+			destination, yamlQuote(filepath.Join(spool, destination+"-*.ndjson")), yamlQuote(stream), pipeline)
 	}
 	return fragment.String()
 }
@@ -111,6 +163,7 @@ type ruleAuditArchive struct {
 	sourceID       auditFileID
 	sourcePath     string
 	verifiedOutput string
+	nextRotation   time.Time
 }
 
 var linuxRuleArchive = ruleAuditArchive{
@@ -137,9 +190,10 @@ func configureAuditArchive(ctx context.Context, job protocol.Job) protocol.JobRe
 	started := time.Now()
 	req, err := parseArchiveRequest(job, started)
 	if err == nil {
-		filebeatConfigMu.Lock()
-		err = linuxRuleArchive.configure(ctx, req)
-		filebeatConfigMu.Unlock()
+		ctx, cancel := context.WithDeadline(ctx, req.expires)
+		defer cancel()
+		host := linuxAuditHost{run: runAuditCommand, openRules: openAuditRules}
+		err = configureAuditArchiveRoutes(ctx, req, host, linuxRuleArchive.configure)
 	}
 	if err != nil {
 		return auditJobResult(ctx, job, started, nil, err)
@@ -147,36 +201,138 @@ func configureAuditArchive(ctx context.Context, job protocol.Job) protocol.JobRe
 	return auditJobResult(ctx, job, started, map[string]any{"archive_configured": true}, nil)
 }
 
-func checkArchiveFilebeat(ctx context.Context, output string) error {
-	var main struct {
-		Inputs struct {
-			Enabled bool   `yaml:"enabled"`
-			Path    string `yaml:"path"`
-			Reload  bool   `yaml:"reload.enabled"`
-		} `yaml:"filebeat.config.inputs"`
-		Output struct {
-			Hosts []string `yaml:"hosts"`
-		} `yaml:"output.elasticsearch"`
+func configureAuditArchiveRoutes(ctx context.Context, req archiveRequest, host linuxAuditHost, configure func(context.Context, archiveRequest) error) error {
+	var inactive error
+	if len(req.runtime) != 0 {
+		// Runtime rule revocation takes the same lock before removing ownership
+		// and cleaning the spool. A delayed request cannot restore that route.
+		select {
+		case auditMutationLock <- struct{}{}:
+			defer func() { <-auditMutationLock }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		rules, err := host.runtimeRules(ctx)
+		if err != nil {
+			return err
+		}
+		dir, err := host.openRules()
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		req.routes = maps.Clone(req.routes)
+		for _, watch := range req.runtime {
+			owned, err := dir.inspect(ctx, watch, false)
+			if err != nil {
+				return err
+			}
+			active, err := inspectAuditRules(rules, watch, true, false)
+			if err != nil {
+				return err
+			}
+			ownedMode := owned == auditRuntimeOnly || watch.permissions == "x" && !watch.directory && owned == auditPersistent
+			if !ownedMode || !active {
+				delete(req.routes, watch.key)
+				inactive = errors.Join(inactive, fmt.Errorf("archive key %s lacks a verified runtime rule", watch.key))
+			}
+		}
+		if len(req.routes) == 0 {
+			req.output = ""
+		}
 	}
+	filebeatConfigMu.Lock()
+	defer filebeatConfigMu.Unlock()
+	return errors.Join(inactive, configure(ctx, req))
+}
+
+func (a *ruleAuditArchive) revoke(ctx context.Context, keys map[string]bool) error {
+	filebeatConfigMu.Lock()
+	defer filebeatConfigMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := a.openStore(a.root, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	state, err := loadArchiveState(dir)
+	if err != nil {
+		return err
+	}
+	for key := range keys {
+		delete(state.Routes, key)
+	}
+	for id, group := range state.Events.Groups {
+		if keys[group.Key] {
+			state.Events.Pending -= group.Size
+			delete(state.Events.Groups, id)
+		}
+	}
+	outbox := make(map[string][]byte, len(state.Outbox))
+	for name, raw := range state.Outbox {
+		replacement, keep, err := filterRevokedArchiveSegment(name, raw, keys)
+		if err != nil {
+			return err
+		}
+		if replacement != "" {
+			outbox[replacement] = keep
+		}
+	}
+	state.Outbox = outbox
+	// Commit the filtered outbox before touching published segments so a
+	// restart cannot republish deleted data from the old checkpoint.
+	if state.Host != "" {
+		if err := storeArchiveState(dir, state); err != nil {
+			return err
+		}
+		if err := a.applyInput(ctx, renderAuditArchiveInputs(a.root, state)); err != nil {
+			return err
+		}
+	}
+	return cleanRevokedArchiveSegments(ctx, dir, keys)
+}
+
+func checkArchiveFilebeat(ctx context.Context, output string) error {
 	dir, err := openAuditDirectory(filepath.Dir(filebeatMainConfigPath))
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
 	config, err := readArchiveTrusted(dir, filepath.Base(filebeatMainConfigPath), 1<<20, false)
-	if err != nil || yaml.Unmarshal(config, &main) != nil || !main.Inputs.Enabled || !main.Inputs.Reload ||
-		main.Inputs.Path != filebeatInputsDir+"/*.yml" || len(main.Output.Hosts) != 1 || main.Output.Hosts[0] != output {
-		return errors.New("Filebeat input reload is disabled or its Elasticsearch output differs")
+	if err != nil {
+		return fmt.Errorf("read Filebeat main configuration: %w", err)
 	}
-	if err := exec.CommandContext(ctx, "/usr/bin/systemctl", "is-active", "--quiet", "filebeat.service").Run(); err != nil {
-		return errors.New("Filebeat service is not running")
+	if err := checkArchiveFilebeatSettings(config, output); err != nil {
+		return err
 	}
-	user, err := exec.CommandContext(ctx, "/usr/bin/systemctl", "show", "--property=User", "--value", "filebeat.service").Output()
-	if serviceUser := strings.TrimSpace(string(user)); err != nil || (serviceUser != "" && serviceUser != "root" && serviceUser != "0") {
-		return errors.New("Filebeat service must be able to read the root-only audit archive spool")
+	if err := checkArchiveFilebeatService(ctx, runAuditCommand); err != nil {
+		return err
 	}
 	if err := validateFilebeatConfig(ctx, filebeatMainConfigPath); err != nil {
-		return errors.New("existing Filebeat configuration failed validation")
+		return fmt.Errorf("existing Filebeat configuration failed validation: %w", err)
+	}
+	return nil
+}
+
+func checkArchiveFilebeatService(ctx context.Context, run func(context.Context, string, ...string) (auditCommandResult, error)) error {
+	// Older systemctl does not support --value and may omit an unset User.
+	host := linuxAuditHost{run: run}
+	out, err := host.checkedCommand(ctx, systemctl, "--no-pager", "--full", "show", "filebeat.service")
+	if err != nil {
+		return fmt.Errorf("cannot inspect Filebeat service properties: %w", err)
+	}
+	props := systemdUnitProperties(out)
+	if props["LoadState"] != "loaded" || props["ActiveState"] != "active" {
+		return errors.New("Filebeat service is not loaded and active")
+	}
+	user, dynamic := props["User"], props["DynamicUser"]
+	if (user != "" && user != "root" && user != "0") || (dynamic != "" && dynamic != "no") {
+		return errors.New("Filebeat service must run as root to read the archive spool")
 	}
 	return nil
 }
@@ -223,9 +379,6 @@ func (a *ruleAuditArchive) configure(ctx context.Context, r archiveRequest) erro
 				current.Close()
 			}
 		}()
-		if err := checkArchiveCapacity(dir, nil); err != nil {
-			return err
-		}
 		if len(state.Routes) == 0 {
 			if err := state.begin(current, logFile); err != nil {
 				return err
@@ -233,10 +386,12 @@ func (a *ruleAuditArchive) configure(ctx context.Context, r archiveRequest) erro
 		}
 	}
 	routes := make(map[string]archiveRoute, len(r.routes))
-	for key, stream := range r.routes {
+	for key, requested := range r.routes {
 		route, exists := state.Routes[key]
-		if !exists || state.Output != r.output || route.Stream != stream {
-			route = archiveRoute{Stream: stream, After: time.Now().UnixMilli()}
+		if !exists || state.Output != r.output || route.Stream != requested.Stream || route.Command != requested.Command ||
+			route.CommandScope != requested.CommandScope || route.ExecWatch != requested.ExecWatch || route.Syscall != requested.Syscall {
+			route = requested
+			route.After = time.Now().UnixMilli()
 		}
 		routes[key] = route
 	}
@@ -253,6 +408,11 @@ func (a *ruleAuditArchive) configure(ctx context.Context, r archiveRequest) erro
 	}
 	if !time.Now().Before(r.expires) {
 		return errors.New("Linux rule audit archive request expired")
+	}
+	if len(routes) != 0 {
+		if err := rotateArchiveSegments(dir, state.Outbox); err != nil {
+			return err
+		}
 	}
 	// Remove the raw-log input before exposing any new fragment. Persist
 	// intent before fragment publication so startup can finish a torn cutover.
@@ -294,10 +454,30 @@ func sameArchiveRoutes(a, b map[string]archiveRoute) bool {
 
 func (a *ruleAuditArchive) checkInputs(ctx context.Context, content string) error {
 	dir, err := a.openInputs(a.inputs)
+	if errors.Is(err, os.ErrNotExist) {
+		// Bootstrap only the input directory under the verified Filebeat
+		// config directory; reopen it with the same no-follow checks.
+		parent, openErr := a.openInputs(filepath.Dir(a.inputs))
+		if openErr != nil {
+			return openErr
+		}
+		defer parent.Close()
+		if err := archiveMkdir(parent, filepath.Base(a.inputs), 0o755); err != nil {
+			return fmt.Errorf("create Filebeat input directory: %w", err)
+		}
+		dir, err = a.openInputs(a.inputs)
+	}
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
+	file := filebeatConfigFile{Path: filepath.Join(a.inputs, ruleAuditArchiveInput), Content: content}
+	// Skip only the audit fragments being replaced; the SSH archive, if
+	// present, is owned by a different action and must take part in the check.
+	return checkArchiveInputConflicts(ctx, dir, file, a.root, isAuditArchiveInput)
+}
+
+func checkArchiveInputConflicts(ctx context.Context, dir *os.File, file filebeatConfigFile, spool string, skip func(string) bool) error {
 	entries, err := dir.ReadDir(maxFilebeatCheckInputs + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
@@ -305,11 +485,11 @@ func (a *ruleAuditArchive) checkInputs(ctx context.Context, content string) erro
 	if len(entries) > maxFilebeatCheckInputs {
 		return errors.New("Filebeat input directory exceeds inspection limit")
 	}
-	files := []filebeatConfigFile{{Path: filepath.Join(a.inputs, ruleAuditArchiveInput), Content: content}}
-	remaining := maxFilebeatConfigBytes - len(content)
+	files := []filebeatConfigFile{file}
+	remaining := maxFilebeatConfigBytes - len(file.Content)
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasSuffix(name, ".yml") || isAuditArchiveInput(name) || entry.IsDir() {
+		if !strings.HasSuffix(name, ".yml") || skip(name) || entry.IsDir() {
 			continue
 		}
 		raw, err := readArchiveTrusted(dir, name, remaining, false)
@@ -317,9 +497,9 @@ func (a *ruleAuditArchive) checkInputs(ctx context.Context, content string) erro
 			return fmt.Errorf("inspect existing Filebeat input %q: %w", name, err)
 		}
 		remaining -= len(raw)
-		files = append(files, filebeatConfigFile{Path: filepath.Join(a.inputs, name), Content: string(raw)})
+		files = append(files, filebeatConfigFile{Path: filepath.Join(filepath.Dir(file.Path), name), Content: string(raw)})
 	}
-	_, err = checkFilebeatPathsWithArchive(ctx, files, a.root)
+	_, err = checkFilebeatPathsWithArchive(ctx, files, spool)
 	return err
 }
 

@@ -212,7 +212,7 @@ func (handler *Handler) readDeployedLogConfigFiles(ctx context.Context, agentID 
 	}
 	names := make([]string, 0, len(listing.GetEntries()))
 	for _, entry := range listing.GetEntries() {
-		if entry.GetIsDir() || !strings.HasSuffix(entry.GetName(), ".yml") {
+		if entry.GetIsDir() || !strings.HasSuffix(entry.GetName(), ".yml") || entry.GetName() == "djadmin-ssh-login.yml" {
 			continue
 		}
 		if !safeConfigBaseName(strings.TrimSuffix(entry.GetName(), ".yml")) {

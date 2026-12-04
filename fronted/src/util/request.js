@@ -256,8 +256,12 @@ export function patch(url, params = {}, options = {}) {
 }
 
 // 完整替换接口仍经过相同的鉴权与业务错误拦截链，不另建请求实例。
-export function put(url, params = {}) {
-    return httpService({ url, method: 'put', data: params })
+export function put(url, params = {}, options = {}) {
+    return httpService({
+        url, method: 'put', data: params,
+        ...(options.suppressBusinessErrorMessage ? { suppressBusinessErrorMessage: true } : {}),
+        ...(options.timeout != null ? { timeout: options.timeout } : {}),
+    })
 }
 
 export function download(url, params = {}, timeout = null) {

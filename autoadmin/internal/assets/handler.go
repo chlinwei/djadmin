@@ -57,7 +57,7 @@ func page(c *gin.Context) (pagination.Page, error) {
 	if err != nil || size < 1 {
 		return pagination.Page{}, apperror.ErrPageSizeInvalid
 	}
-	return pagination.New(int32(number), int32(size)), nil
+	return pagination.New(int32(number), int32(size))
 }
 func defaultValue(value, fallback string) string {
 	if value == "" {
@@ -394,10 +394,15 @@ func (h *Handler) HostStatistics(c *gin.Context) {
 }
 
 func (h *Handler) listHostsByAgentStatus(c *gin.Context, page pagination.Page, groupID, environmentID int64, agentStatus, ordering string) {
-	const batchSize = int32(pagination.MaxSize)
+	const batchSize int32 = 30
 	filtered := make([]Host, 0)
 	for batchNumber := int32(1); ; batchNumber++ {
-		rows, count, err := h.service.ListHosts(c.Request.Context(), c.Query("search"), groupID, environmentID, pagination.New(batchNumber, batchSize), ordering)
+		batch, err := pagination.New(batchNumber, batchSize)
+		if err != nil {
+			respond(c, nil, err)
+			return
+		}
+		rows, count, err := h.service.ListHosts(c.Request.Context(), c.Query("search"), groupID, environmentID, batch, ordering)
 		if err != nil {
 			respond(c, nil, err)
 			return
@@ -417,10 +422,7 @@ func (h *Handler) listHostsByAgentStatus(c *gin.Context, page pagination.Page, g
 	if start > len(filtered) {
 		start = len(filtered)
 	}
-	end := start + int(page.Size)
-	if end > len(filtered) {
-		end = len(filtered)
-	}
+	end := start + min(int(page.Size), len(filtered)-start)
 	response.Paginated(c, filtered[start:end], int64(len(filtered)), page.Number, page.Size)
 }
 

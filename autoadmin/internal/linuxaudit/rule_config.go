@@ -72,10 +72,11 @@ type commandConfig struct {
 }
 
 type permissionConfig struct {
-	Preset  string   `json:"preset"`
-	Targets []string `json:"targets,omitempty"`
-	Path    string   `json:"path,omitempty"`
-	Changes string   `json:"changes,omitempty"`
+	Preset     string   `json:"preset"`
+	Targets    []string `json:"targets,omitempty"`
+	Path       string   `json:"path,omitempty"`
+	Changes    string   `json:"changes,omitempty"`
+	TargetType string   `json:"target_type,omitempty"`
 }
 
 type syscallConfig struct {
@@ -196,7 +197,9 @@ func (config permissionConfig) valid(fields map[string]bool) bool {
 		}
 		return true
 	case auditevent.FileOwnershipPreset:
-		return hasRuleConfigFields(fields, "preset", "path", "changes") && validRulePath(config.Path) &&
+		validTarget := hasRuleConfigFields(fields, "preset", "path", "changes") ||
+			hasRuleConfigFields(fields, "preset", "path", "changes", "target_type") && config.TargetType == "file"
+		return validTarget && validRulePath(config.Path) &&
 			(config.Changes == "mode" || config.Changes == "owner" || config.Changes == "both")
 	default:
 		return false

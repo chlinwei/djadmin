@@ -212,6 +212,8 @@ func TestEventsOnlyAskAgentForMatchingHostHistory(t *testing.T) {
 		{"command returns only typed fields", "command", `{"linux_audit":{"version":1,"command_events":[{"id":"1795737600.001:7","time":"2026-11-27T00:00:00.001Z","auid":1001,"euid":0,"pid":23,"syscall":"execve","success":true,"args":["secret-argument"]}]}}`, 200, `"euid":0`, true},
 		{"empty command result", "command", `{"linux_audit":{"version":1,"command_events":[]}}`, 200, `"events":[]`, true},
 		{"no matching events", "file", `{"linux_audit":{"version":1,"output":""}}`, 200, `"output":""`, true},
+		{"truncated raw result retains rows", "file", `{"linux_audit":{"version":1,"truncated":true,"output":"type=SYSCALL msg=audit(1795737600.000:7): arch=c000003e syscall=257 items=1 success=yes"}}`, 200, `"truncated":true`, true},
+		{"truncated command result", "command", `{"linux_audit":{"version":1,"truncated":true,"command_events":[{"id":"1795737600.001:7","time":"2026-11-27T00:00:00.001Z","syscall":"execve"}]}}`, 200, `"truncated":true`, true},
 		{"missing output", "file", `{"linux_audit":{"version":1}}`, 502, `"data":null`, true},
 		{"directory events", "directory", `{"linux_audit":{"version":1,"output":"type=SYSCALL msg=audit(1795737600.000:7): arch=c000003e syscall=83 items=1 success=yes\ntype=PATH msg=audit(1795737600.000:7): item=0 name=\"/etc/test\" nametype=CREATE"}}`, 200, `"directory":{"action":"create"`, true},
 		{"account configuration events", "permission", `{"linux_audit":{"version":1,"output":"type=SYSCALL msg=audit(1795737600.000:7): arch=c000003e syscall=257 items=1 success=no\ntype=PATH msg=audit(1795737600.000:7): item=0 name=\"/etc/passwd\" nametype=NORMAL"}}`, 200, `"permission":{"preset":"account_config"}`, true},
@@ -266,6 +268,9 @@ func TestEventsOnlyAskAgentForMatchingHostHistory(t *testing.T) {
 			if called != tt.wantCall || rec.Code != tt.wantHTTP || !strings.Contains(rec.Body.String(), tt.wantPayload) ||
 				strings.Contains(rec.Body.String(), "secret-argument") {
 				t.Fatalf("agent called %t, HTTP %d: %s", called, rec.Code, rec.Body.String())
+			}
+			if strings.Contains(tt.receipt, `"truncated":true`) && !strings.Contains(rec.Body.String(), `"events":[{`) {
+				t.Fatalf("truncated result lost its events: %s", rec.Body.String())
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)
@@ -452,6 +457,35 @@ func TestTypedAuditDispatchRecordsOnlyVerifiedState(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestOwnershipFileRequiresExplicitAgentCapability(t *testing.T) {
+	pool, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	mock.ExpectQuery("GetHost").WithArgs(2).WillReturnRows(mockHost())
+	mock.ExpectBegin()
+	mock.ExpectQuery("LockLinuxAuditRule").WithArgs(5).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(5))
+	mock.ExpectQuery("GetLinuxAuditRule").WithArgs(5).WillReturnRows(sqlmock.NewRows(ruleColumns).
+		AddRow(5, false, 1, testKey, "mode", "", "", "", "permission",
+			`{"preset":"file_ownership","path":"/tmp/a.txt","changes":"mode","target_type":"file"}`))
+	mock.ExpectRollback()
+	h := NewHandler(pool, testGateway(func(r *pb.AutomationExecuteRequest) (*pb.AutomationExecuteResponse, error) {
+		if r.Action != "linux_audit_inspect" {
+			t.Fatalf("older Agent must not receive %q", r.Action)
+		}
+		return &pb.AutomationExecuteResponse{Status: "success",
+			ResultDataJson: `{"linux_audit":{"version":1,"ownership_audit_supported":true}}`}, nil
+	}))
+	_, err = h.deploy(context.Background(), 5, 2, 1, "operator", "apply", "permission")
+	if app, ok := apperror.As(err); !ok || app.Code() != 409 || !strings.Contains(app.Message(), "不支持单文件权限变更") {
+		t.Fatalf("want explicit unsupported Agent error, got %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

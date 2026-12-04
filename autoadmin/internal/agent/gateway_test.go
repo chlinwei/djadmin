@@ -35,7 +35,7 @@ func TestGatewayExecuteRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stream.Send(&pb.AgentFrame{Payload: &pb.AgentFrame_Hello{Hello: &pb.Hello{InstanceName: "host-01", Token: token}}}); err != nil {
+	if err := stream.Send(&pb.AgentFrame{Payload: &pb.AgentFrame_Hello{Hello: &pb.Hello{InstanceName: "host-01", Token: token, SupportsClockProbe: true}}}); err != nil {
 		t.Fatal(err)
 	}
 	ack, err := stream.Recv()
@@ -44,6 +44,15 @@ func TestGatewayExecuteRoundTrip(t *testing.T) {
 	}
 	if !ack.GetHelloAck().Accepted {
 		t.Fatalf("agent was rejected: %s", ack.GetHelloAck().Message)
+	}
+	frame, err := stream.Recv()
+	if err != nil || frame.GetClockProbe().GetSequence() == 0 {
+		t.Fatalf("expected initial clock probe: %v, %v", frame, err)
+	}
+	if err := stream.Send(&pb.AgentFrame{Payload: &pb.AgentFrame_ClockProbeReply{ClockProbeReply: &pb.ClockProbeReply{
+		Sequence: frame.GetClockProbe().GetSequence(), UnixNano: time.Now().Add(25 * time.Second).UnixNano(),
+	}}}); err != nil {
+		t.Fatal(err)
 	}
 
 	result := make(chan *pb.AutomationExecuteRequest, 1)
@@ -63,6 +72,9 @@ func TestGatewayExecuteRoundTrip(t *testing.T) {
 	}
 	if response.JobId != "job-1" || response.Status != "success" || response.Stdout != "running" {
 		t.Fatalf("unexpected response: %#v", response)
+	}
+	if online, clock := gateway.Presence("host-01"); !online || clock == nil || clock.Status != "critical" {
+		t.Fatalf("expected session clock sample alongside successful operation: %t %+v", online, clock)
 	}
 	select {
 	case request := <-result:

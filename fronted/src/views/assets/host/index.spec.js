@@ -141,7 +141,7 @@ import { listAgentPackages } from '@/api/assets/agentPackage.js'
 import * as hostGroupApi from '@/api/assets/hostgroup/index.js'
 import store from '@/store'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
-import { Button, Col, Empty, Input, Row, Spin, Table, Tooltip, message } from 'ant-design-vue'
+import { Button, Col, Empty, Input, RadioButton, RadioGroup, Row, Spin, Table, Tooltip, message } from 'ant-design-vue'
 import permission from '@/directives/permission'
 import HostPage from './index.vue'
 import BatchLoginSettings from './components/BatchLoginSettings.vue'
@@ -406,6 +406,34 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
     } finally {
       wrapper.unmount()
       store.state.perms = originalPermissions
+    }
+  })
+
+  it('显示在线主机的时钟偏差并服务端筛选，保留筛选结果总数', async () => {
+    const abnormal = { id: 7, instance_name: 'node-07', agent_online: true,
+      agent_clock: { status: 'critical', offset_ms: 27000, rtt_ms: 100, measured_at: '2026-12-04T09:00:00Z' } }
+    const unknown = { id: 8, instance_name: 'node-08', agent_online: true, agent_clock: null }
+    hostApi.getHostList.mockResolvedValueOnce({ data: { code: 200, data: { results: [abnormal, unknown], count: 2 } } })
+    const wrapper = mount(HostPage, {
+      global: {
+        components: { AButton: Button, ACol: Col, ARow: Row, ASpin: Spin, ATable: Table, ATooltip: Tooltip,
+          AEmpty: Empty, ARadioButton: RadioButton, ARadioGroup: RadioGroup },
+        stubs: { Dialog: true, FontAwesomeIcon: true },
+        directives: { permission: () => {} },
+      },
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('时钟快 27 秒')
+      expect(wrapper.text()).toContain('时钟未测')
+      hostApi.getHostList.mockResolvedValueOnce({ data: { code: 200, data: { results: [abnormal], count: 21 } } })
+      await wrapper.get('input[value="clock_abnormal"]').setValue(true)
+      await flushPromises()
+      expect(hostApi.getHostList).toHaveBeenLastCalledWith(expect.objectContaining({ agent_status: 'clock_abnormal', page: 1 }))
+      expect(wrapper.text()).not.toContain('时钟未测')
+      expect(wrapper.vm.$.setupState.pagination.total).toBe(21)
+    } finally {
+      wrapper.unmount()
     }
   })
 

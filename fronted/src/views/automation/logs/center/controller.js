@@ -535,16 +535,23 @@ function closeJobLogViewer() {
   }
 }
 
-function clearJobIdQueryFromRoute() {
-  const query = route.query || {}
-  const currentJobId = Array.isArray(query.job_id) ? query.job_id[0] : query.job_id
-  if (!currentJobId) {
+async function clearJobIdQueryFromRoute() {
+  if (route.path !== '/sys/automation/logs' || !Object.hasOwn(route.query, 'job_id')) {
     return
   }
 
-  const nextQuery = { ...query }
+  const nextQuery = { ...route.query }
   delete nextQuery.job_id
-  router.replace({ path: route.path, query: nextQuery }).catch(() => {})
+  delete nextQuery.open_log
+  const { path, hash } = route
+  try {
+    const failure = await router.replace({ path, query: nextQuery, hash })
+    if (failure && route.path === path && Object.hasOwn(route.query, 'job_id')) {
+      message.error('未能清除地址栏中的执行记录 ID')
+    }
+  } catch (error) {
+    message.error(error?.message || '未能清除地址栏中的执行记录 ID')
+  }
 }
 
 function isNearBottom(element, threshold = 24) {
@@ -964,6 +971,9 @@ function onJobRecordIdSearch(value) {
   selectedTaskName.value = ''
   jobRecordId.value = value.trim()
   appliedJobFilter.id = jobRecordId.value
+  if (!appliedJobFilter.id) {
+    void clearJobIdQueryFromRoute()
+  }
   return submitJobKeyword()
 }
 

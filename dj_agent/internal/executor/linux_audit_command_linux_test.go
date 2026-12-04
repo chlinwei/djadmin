@@ -90,17 +90,17 @@ func TestCommandAuditLifecycleReusesOwnedRuntimeRules(t *testing.T) {
 func TestCommandAuditRejectsPotentialOverlapAndNearMatches(t *testing.T) {
 	req := auditRequest{command: true, key: auditTestKey}
 	for _, line := range []string{
-		"-a always,exit -S execve -F key=external",
-		"-w /etc/tool -p x -k external",
-		"-a never,exit -S all",
-		"-a never,task",
+		"-a always,exit -S execve -F key=" + otherAuditTestKey,
+		"-w /etc/tool -p x -k " + otherAuditTestKey,
+		"-a never,exit -S all -k " + otherAuditTestKey,
+		"-a never,task -k " + otherAuditTestKey,
 		"-a always,exit -F arch=b64 -S execve,execveat -F euid=1 -F auid!=-1 -F key=" + req.key,
 	} {
 		if active, err := inspectAuditRules([]string{line}, req, true, true); err == nil || active {
 			t.Errorf("unsafe command overlap accepted: %s (%v)", line, err)
 		}
 		if nativeAuditSyscallsSupported() {
-			rules := []string{"-a always,exit -F arch=b64 -S fchmod,452 -F dir=/etc/ssh -F key=external"}
+			rules := []string{"-a always,exit -F arch=b64 -S fchmod,452 -F dir=/etc/ssh -F key=" + otherAuditTestKey}
 			if _, err := inspectAuditRules(rules, req, true, true); err != nil {
 				t.Fatalf("native ownership audit must not block command audit: %v", err)
 			}
@@ -128,7 +128,8 @@ type=SYSCALL msg=audit(1795737600.006:12): arch=c000003e syscall=2 success=yes a
 	}
 	host := linuxAuditHost{
 		runWithInput: func(context.Context, io.Reader, string, ...string) (auditCommandResult, error) {
-			return auditCommandResult{stdout: raw}, nil
+			last := `type=SYSCALL msg=audit(1795737600.007:13): arch=c000003e syscall=59 success=yes auid=1001 euid=0 pid=29 key="` + auditTestKey + "\"\n"
+			return auditCommandResult{stdout: raw + last, truncated: true}, nil
 		},
 		logSnapshot: func(context.Context, bool) (auditLogSnapshot, error) {
 			return auditLogSnapshot{logs: map[int]auditLogFile{0: {id: auditFileID{1, 1}, size: 50}}}, nil
@@ -139,8 +140,9 @@ type=SYSCALL msg=audit(1795737600.006:12): arch=c000003e syscall=2 success=yes a
 		t.Fatal(err)
 	}
 	encoded, err := json.Marshal(result)
-	if err != nil || len(result) != 1 || strings.Contains(string(encoded), secret) || strings.Contains(string(encoded), "73656372") {
-		t.Fatalf("raw input leaked into the command result: %s (%v)", encoded, err)
+	if err != nil || len(result) != 2 || result["truncated"] != true ||
+		strings.Contains(string(encoded), secret) || strings.Contains(string(encoded), "73656372") {
+		t.Fatalf("unexpected truncated command result: %s (%v)", encoded, err)
 	}
 	events, ok := result["command_events"].([]commandAuditEvent)
 	if !ok || len(events) != 2 || events[0].Syscall != "execve" || events[0].AUID != 1001 ||
@@ -240,13 +242,36 @@ func TestCustomSyscallAuditChecksHostAndVerifiesRuntimeRule(t *testing.T) {
 	}
 }
 
+func TestCustomSyscallAuditDistinguishesPathAndSyscallConflicts(t *testing.T) {
+	for _, tt := range []struct {
+		rule, conflict string
+		calls          []string
+	}{
+		{"-a always,exit -F arch=b64 -S openat -F dir=/etc -F key=" + otherAuditTestKey, "", []string{"mount"}},
+		{"-a always,exit -F arch=b64 -S mount -F dir=/etc -F key=" + otherAuditTestKey, "may intercept a selected syscall", []string{"mount"}},
+		{"-w /etc/passwd -p wa -k " + otherAuditTestKey, "", []string{"mount"}},
+		{"-w /etc/passwd -p wa -k " + otherAuditTestKey, "may intercept a selected syscall", []string{"mount", "openat"}},
+		{"-a always,exit -F arch=b64 -S mount -F key=external", "", []string{"mount"}},
+		{"-w /etc/passwd -p wa -k " + auditTestKey, "key or target path conflicts", []string{"mount"}},
+		{"-a never,exit -F arch=b64 -S mount -k " + otherAuditTestKey, "may intercept a selected syscall", []string{"mount"}},
+	} {
+		t.Run(strings.Join(tt.calls, ",")+"/"+tt.rule, func(t *testing.T) {
+			req := auditRequest{key: auditTestKey, syscall: &auditSyscallConfig{names: tt.calls}}
+			_, err := inspectAuditRules([]string{tt.rule}, req, true, true)
+			if (err != nil) != (tt.conflict != "") || err != nil && !strings.Contains(err.Error(), tt.conflict) {
+				t.Fatalf("want conflict %q, got %v", tt.conflict, err)
+			}
+		})
+	}
+}
+
 func TestExecutionAndSyscallAuditProjectLocalAndArchiveWithoutArguments(t *testing.T) {
 	for _, tt := range []struct {
 		name, syscall string
 		route         archiveRoute
 	}{
 		{"execute watch", "59", archiveRoute{Stream: archiveTestStream, ExecWatch: true}},
-		{"custom syscall", "257", archiveRoute{Stream: archiveTestStream, Syscall: true}},
+		{"custom syscall", "165", archiveRoute{Stream: archiveTestStream, Syscall: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			const stamp = "1795737600.001:7"
@@ -268,8 +293,30 @@ func TestExecutionAndSyscallAuditProjectLocalAndArchiveWithoutArguments(t *testi
 				t.Fatalf("expected one projected archive event: %v (%v)", deliveries, err)
 			}
 			archived := deliveries[0].document.Message
-			local := fileAuditOutput(strings.Join(lines, "\n"), auditTestKey, tt.route.ExecWatch, tt.route.Syscall)
-			if strings.TrimSpace(local) != archived || strings.Contains(archived, "SECRET") || strings.Contains(archived, "private") ||
+			params := map[string]any{"key": auditTestKey, "from": "2026-11-27T00:00:00Z", "to": "2026-11-27T00:15:00Z"}
+			if tt.route.ExecWatch {
+				params["exec_watch"] = true
+			} else {
+				params["syscall_projection"] = true
+			}
+			req, err := parseAuditRequest(protocol.Job{Type: protocol.TaskTypeCustom, Action: actionLinuxAuditSearch, Params: params})
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := linuxAuditHost{
+				runWithInput: func(context.Context, io.Reader, string, ...string) (auditCommandResult, error) {
+					return auditCommandResult{stdout: strings.Join(lines, "\n") + "\n"}, nil
+				},
+				logSnapshot: func(context.Context, bool) (auditLogSnapshot, error) {
+					return auditLogSnapshot{logs: map[int]auditLogFile{0: {id: auditFileID{1, 1}, size: 50}}}, nil
+				},
+			}
+			result, err := host.execute(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local, ok := result["output"].(string)
+			if !ok || strings.TrimSpace(local) != archived || strings.Contains(archived, "SECRET") || strings.Contains(archived, "private") ||
 				!strings.Contains(archived, "exit=-13") || !strings.Contains(archived, "euid=0") || !strings.Contains(archived, `name="/target"`) {
 				t.Fatalf("inconsistent or unsafe projection: local=%q archive=%q", local, archived)
 			}

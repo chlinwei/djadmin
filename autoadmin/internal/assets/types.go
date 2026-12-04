@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"autoadmin/internal/agent"
 )
 
 const secretMask = "******"
@@ -87,32 +89,33 @@ type HostHardwareInfo struct {
 }
 
 type Host struct {
-	ID                    int64             `json:"id"`
-	CreateTime            string            `json:"create_time"`
-	UpdateTime            string            `json:"update_time"`
-	Remark                *string           `json:"remark"`
-	Status                string            `json:"status"`
-	InstanceID            *string           `json:"instance_id"`
-	IP                    *string           `json:"ip"`
-	IsDeletedInCloud      bool              `json:"is_deleted_in_cloud"`
-	CloudAccount          *int64            `json:"cloud_account"`
-	Group                 *int64            `json:"group"`
-	GroupName             string            `json:"group_name"`
-	InstanceName          *string           `json:"instance_name"`
-	CollectStatus         string            `json:"collect_status"`
-	CollectMessage        string            `json:"collect_message"`
-	CollectTime           *string           `json:"collect_time"`
-	AgentOnline           bool              `json:"agent_online"`
-	AgentOnlineTime       *string           `json:"agent_online_time"`
-	WebSSHDefaultUsername string            `json:"webssh_default_username"`
-	WebSSHLoginUsers      string            `json:"webssh_login_users"`
-	Environment           *int64            `json:"environment"`
-	EnvironmentName       string            `json:"environment_name"`
-	System                *HostSystemInfo   `json:"system"`
-	Hardware              *HostHardwareInfo `json:"hardware"`
-	OsType                *string           `json:"os_type"`
-	OsVersion             *string           `json:"os_version"`
-	KernelVersion         *string           `json:"kernel_version"`
+	ID                    int64              `json:"id"`
+	CreateTime            string             `json:"create_time"`
+	UpdateTime            string             `json:"update_time"`
+	Remark                *string            `json:"remark"`
+	Status                string             `json:"status"`
+	InstanceID            *string            `json:"instance_id"`
+	IP                    *string            `json:"ip"`
+	IsDeletedInCloud      bool               `json:"is_deleted_in_cloud"`
+	CloudAccount          *int64             `json:"cloud_account"`
+	Group                 *int64             `json:"group"`
+	GroupName             string             `json:"group_name"`
+	InstanceName          *string            `json:"instance_name"`
+	CollectStatus         string             `json:"collect_status"`
+	CollectMessage        string             `json:"collect_message"`
+	CollectTime           *string            `json:"collect_time"`
+	AgentOnline           bool               `json:"agent_online"`
+	AgentOnlineTime       *string            `json:"agent_online_time"`
+	AgentClock            *agent.ClockSample `json:"agent_clock"`
+	WebSSHDefaultUsername string             `json:"webssh_default_username"`
+	WebSSHLoginUsers      string             `json:"webssh_login_users"`
+	Environment           *int64             `json:"environment"`
+	EnvironmentName       string             `json:"environment_name"`
+	System                *HostSystemInfo    `json:"system"`
+	Hardware              *HostHardwareInfo  `json:"hardware"`
+	OsType                *string            `json:"os_type"`
+	OsVersion             *string            `json:"os_version"`
+	KernelVersion         *string            `json:"kernel_version"`
 }
 
 type HostStatistics struct {

@@ -34,6 +34,7 @@ export function auditRuleForm(rule) {
     preset: type === 'permission' ? config?.preset : 'account_config',
     commandPreset: type === 'command' ? config?.preset : 'privileged_exec',
     targets: config?.targets?.slice() ?? [], changes: config?.changes ?? 'both',
+    ownershipTarget: config?.target_type ?? 'directory',
     architecture: config?.architecture ?? 'x86_64', syscalls: config?.syscalls?.join(', ') ?? '',
     syscallAuid: config?.auid?.toString() ?? '', syscallExe: config?.exe ?? '',
     syscallSuccess: config?.success == null ? undefined : config.success ? 'yes' : 'no',
@@ -59,7 +60,7 @@ export const auditRangeFormat = 'YYYY-MM-DD HH:mm:ss'
 
 export function auditRulePayload(form) {
   const name = form.name.trim()
-  const { type, path, permissions, preset, commandPreset, targets, changes } = form
+  const { type, path, permissions, preset, commandPreset, targets, changes, ownershipTarget } = form
   if (!name || [...name].length > 120 || name.includes('\0')) throw new Error('规则名称长度须为 1 至 120 字符，且不得包含空字符')
   const rule = { name, rule_type: type }
   if (type === 'command') {
@@ -75,11 +76,12 @@ export function auditRulePayload(form) {
   }
   const ownership = type === 'permission' && preset === 'file_ownership'
   if (!ownership && type !== 'file' && type !== 'directory') throw new Error('请选择支持的审计规则类型和预设')
-  const target = type === 'file' ? '文件' : '目录'
+  if (ownership && !['file', 'directory'].includes(ownershipTarget)) throw new Error('请选择权限审计目标类型')
+  const target = type === 'file' || (ownership && ownershipTarget === 'file') ? '文件' : '目录'
   validatePath(path, target)
   if (ownership) {
     if (!Object.hasOwn(ownershipChanges, changes)) throw new Error('请选择要审计的变更')
-    return { ...rule, rule_config: { preset, path, changes } }
+    return { ...rule, rule_config: { preset, path, changes, ...(ownershipTarget === 'file' ? { target_type: 'file' } : {}) } }
   }
   if (!accessOptions.some((option) => option.value === permissions)) throw new Error(`请选择${target}审计权限`)
   return type === 'file' ? { ...rule, path, permissions } : { ...rule, rule_config: { path, permissions } }

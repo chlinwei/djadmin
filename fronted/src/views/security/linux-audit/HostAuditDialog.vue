@@ -1,5 +1,5 @@
 <template>
-  <component v-if="allowed" :is="mode === 'events' ? 'a-card' : 'a-modal'" :title="titles[mode]"
+  <component v-if="allowed" :is="mode === 'events' ? 'a-card' : 'a-modal'" :title="combined ? '主机跨规则归档' : titles[mode]"
     v-bind="containerProps">
     <a-descriptions v-if="rule" size="small" :column="1">
       <a-descriptions-item label="规则">{{ auditRuleLabel(rule) }}</a-descriptions-item>
@@ -14,10 +14,17 @@
         <a-select v-model:value="hostId" aria-label="主机" placeholder="请选择主机" style="min-width: 220px" show-search
           :mode="mode === 'deploy' ? 'multiple' : undefined"
           option-filter-prop="label" :options="hostOptions" :loading="hosts.state.loading"
-          :disabled="deploying || outcomes.length > 0" :getPopupContainer="getPopupContainer" />
+          :disabled="deploying || outcomes.length > 0" :getPopupContainer="getPopupContainer">
+          <template #option="{ label, clockLabel, clock }">
+            {{ label }}
+            <a-tag v-if="clockLabel" :color="clock?.status === 'critical' ? 'error' : clock ? 'warning' : 'default'">
+              {{ clockLabel }}
+            </a-tag>
+          </template>
+        </a-select>
       </a-form-item>
-      <a-form-item v-if="mode === 'events'" label="来源">
-        <a-select v-model:value="eventSource" aria-label="来源" :options="sources" :getPopupContainer="getPopupContainer" />
+      <a-form-item v-if="mode === 'events' && !combined" label="来源">
+        <a-select v-model:value="eventSource" aria-label="来源" :options="availableSources" :getPopupContainer="getPopupContainer" />
       </a-form-item>
       <a-form-item v-if="combined" label="审计键" required extra="填写该主机已归档的 1–8 个规则版本键，用空格或逗号分隔。">
         <a-input v-model:value="combinedKeys" aria-label="跨规则归档审计键" :maxlength="250" style="min-width: 290px" />
@@ -41,12 +48,21 @@
       </a-form-item>
     </a-form>
 
+    <a-alert v-if="clockWarnings.length && !outcomes.length" type="warning" show-icon class="audit-result"
+      message="所选主机时钟偏差可能导致下发失败"
+      :description="`${clockWarnings.join('；')}。请检查主机及 API 节点的 NTP 同步。`" />
+
     <h4 v-if="mode === 'events'" class="audit-result">审计日志 · {{ sourceLabel }} · {{ userTimezone }}</h4>
     <a-alert v-if="read.state.error" type="error" show-icon class="audit-result"
       :message="mode === 'events' ? '查询审计日志失败' : '检查主机审计失败'" :description="read.state.error" />
     <p v-else-if="mode === 'events' && read.state.loading" role="status">正在加载审计日志…</p>
     <section v-else-if="mode === 'events' && read.state.result" class="audit-result">
       <p>{{ formatTime(read.state.result.from) }} 至 {{ formatTime(read.state.result.to) }}</p>
+      <a-alert v-if="read.state.result.truncated" type="warning" show-icon class="audit-result"
+        message="本机审计日志超出查询上限"
+        :description="read.state.result.events.length || read.state.result.output?.trim()
+          ? '仅显示部分结果。请缩短时间范围后重新查询。'
+          : '本次保留的部分没有可显示的事件。请缩短时间范围后重新查询。'" />
       <a-table v-if="read.state.result.events.length" :columns="eventColumns" :data-source="read.state.result.events"
         :row-key="eventRowKey" size="small" :scroll="{ x: combined ? 1580 : 1250 }" :pagination="false">
         <template #bodyCell="{ column, record: event }">
@@ -74,10 +90,10 @@
           <pre class="audit-output">{{ read.state.result.output }}</pre>
         </details>
         <pre v-else-if="read.state.result.output?.trim()" class="audit-output">{{ read.state.result.output }}</pre>
-        <a-empty v-else-if="!read.state.result.events.length" description="没有匹配的本机审计日志" />
+        <a-empty v-else-if="!read.state.result.events.length && !read.state.result.truncated" description="没有匹配的本机审计日志" />
       </template>
     </section>
-    <p v-else-if="mode === 'events'">查询条件已更改，点击查询以更新日志。</p>
+    <p v-else-if="mode === 'events'">{{ combined ? '填写已归档的审计键后点击查询。' : '查询条件已更改，点击查询以更新日志。' }}</p>
     <section v-else-if="mode === 'inspect' && read.state.result" class="audit-result">
       <p>审计状态：{{ enabledLabels[read.state.result.enabled] }}</p>
       <pre v-if="read.state.result.rules.length" class="audit-output">{{ read.state.result.rules.join('\n') }}</pre>
@@ -97,13 +113,14 @@ import { applyAuditRule, auditResponseData, inspectAuditHost, queryAuditArchiveE
 import { checkPermission } from '@/directives/permission/permission'
 import { fetchAllPages } from '@/util/fetchAllPages'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
+import { agentClockLabel, isAgentClockAbnormal } from '@/util/agentClock'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime } from '@/util/timezoneRange'
 import { auditError, auditEventParams, auditMaxRangeMs, auditRangeFormat, auditRuleLabel, isAuditKey,
   ownershipChanges, permissionPresets, ruleTypes, useAuditRead } from './auditState'
 import { canViewHostAuditEvents } from './eventRoute'
 
-const props = defineProps({ mode: { type: String, required: true }, rule: Object, targetHost: Object })
+const props = defineProps({ mode: { type: String, required: true }, rule: Object, targetHost: Object, combined: Boolean })
 const emit = defineEmits(['close', 'deployment-finished'])
 const titles = { inspect: '检查主机审计', deploy: '创建主机绑定', events: '主机审计日志' }
 const containerProps = computed(() => props.mode === 'events' ? { size: 'small' } : {
@@ -111,7 +128,7 @@ const containerProps = computed(() => props.mode === 'events' ? { size: 'small' 
   maskClosable: false, centered: true, onCancel: close,
 })
 const sources = [
-  { value: 'local', label: '本机' }, { value: 'archive', label: '归档' }, { value: 'combined', label: '跨规则归档' },
+  { value: 'local', label: '本机' }, { value: 'archive', label: '归档' },
 ]
 const enabledLabels = { 0: '未启用', 1: '已启用', 2: '已启用（锁定）' }
 const targetLabel = computed(() => {
@@ -121,7 +138,7 @@ const targetLabel = computed(() => {
   return host.ip ? `${name}（${host.ip}）` : name
 })
 const allowed = computed(() => {
-  if (props.mode === 'events') return Boolean(props.rule?.key && props.targetHost?.id) && canViewHostAuditEvents()
+  if (props.mode === 'events') return Boolean((props.combined || props.rule?.key) && props.targetHost?.id) && canViewHostAuditEvents()
   if (!checkPermission('security:linux-audit:view') || !checkPermission('assets:hosts:view')) return false
   if (props.mode === 'inspect') return true
   return props.mode === 'deploy' && Boolean(props.rule && !props.rule.archived) && checkPermission('security:linux-audit:deploy')
@@ -133,12 +150,13 @@ const hosts = useAuditRead()
 const read = useAuditRead()
 const rawRead = useAuditRead()
 const rawEventId = ref('')
-const eventSource = ref(props.rule?.archive_tier ? 'archive' : 'local')
-const sourceLabel = computed(() => sources.find(source => source.value === eventSource.value).label)
-const combined = computed(() => props.mode === 'events' && eventSource.value === 'combined')
+const hasArchiveTier = computed(() => Boolean(props.rule?.archive_tier))
+const availableSources = computed(() => sources.filter(({ value }) => value !== 'archive' || hasArchiveTier.value))
+const eventSource = ref(props.combined || hasArchiveTier.value ? 'archive' : 'local')
+const sourceLabel = computed(() => props.combined ? '跨规则归档' : sources.find(source => source.value === eventSource.value).label)
 const commandRule = computed(() => props.rule?.rule_type === 'command')
 const syscallRule = computed(() => props.rule?.rule_type === 'syscall')
-const combinedKeys = ref(props.rule?.key ?? '')
+const combinedKeys = ref('')
 const hostId = ref(props.mode === 'deploy' ? [] : undefined)
 const eventRange = shallowRef(null)
 const rangeShowTime = computed(() => buildUserTimezoneShowTime(userTimezone.value))
@@ -183,7 +201,7 @@ const renderPaths = ({ text, record }) => {
 }
 const eventColumns = computed(() => [
   { title: '时间', dataIndex: 'time', width: 185, customRender: ({ text }) => formatTime(text, 'YYYY-MM-DD HH:mm:ss.SSS') },
-  ...(combined.value ? [{ title: '规则类型 / 审计键', dataIndex: 'key', width: 245,
+  ...(props.combined ? [{ title: '规则类型 / 审计键', dataIndex: 'key', width: 245,
     customRender: ({ text, record }) => `${ruleTypes[record.rule_type]} · ${text}` }] : []),
   { title: '登录身份', dataIndex: 'user', width: 100, customRender: ({ text, record }) =>
     record.auid === 4294967295 ? '无登录身份' : text || (record.auid != null ? `UID ${record.auid}` : '未记录') },
@@ -194,12 +212,13 @@ const eventColumns = computed(() => [
   { title: '进程（PID）', dataIndex: 'process', width: 165, customRender: ({ text, record }) =>
     record.pid ? (text ? `${text}（PID ${record.pid}）` : `PID ${record.pid}`) : text || '—' },
   { title: '可执行文件', dataIndex: 'exe', width: 220, customRender: display, customCell: () => ({ style: { overflowWrap: 'anywhere' } }) },
-  { title: commandRule.value && !combined.value ? '系统调用' : '动作', dataIndex: 'operation', width: 165, customRender: renderOperation },
-  ...(!commandRule.value || combined.value ? [{ title: '路径', dataIndex: 'paths', customRender: renderPaths }] : []),
+  { title: commandRule.value ? '系统调用' : '动作', dataIndex: 'operation', width: 165, customRender: renderOperation },
+  ...(!commandRule.value ? [{ title: '路径', dataIndex: 'paths', customRender: renderPaths }] : []),
   { title: '结果', dataIndex: 'success', width: 80, customRender: ({ text }) => text === true ? '成功' : text === false ? '失败' : '未记录' },
-  ...(syscallRule.value || combined.value
+  ...(syscallRule.value || props.combined
     ? [{ title: '内核返回码', dataIndex: 'exit', width: 100, customRender: ({ text }) => text ?? '—' }] : []),
-  ...(eventSource.value === 'archive' && !commandRule.value ? [{ title: '操作', key: 'action', fixed: 'right', width: 80 }] : []),
+  ...(eventSource.value === 'archive' && !props.combined && !commandRule.value
+    ? [{ title: '操作', key: 'action', fixed: 'right', width: 80 }] : []),
 ])
 const selectedHost = computed(() => hosts.state.result?.find((option) => option.value === hostId.value))
 const hostOptions = computed(() => {
@@ -209,6 +228,9 @@ const hostOptions = computed(() => {
   return options.filter(option => !assigned.has(option.value))
 })
 const targets = computed(() => props.mode === 'deploy' ? hostOptions.value.filter(option => hostId.value.includes(option.value)) : [])
+const clockWarnings = computed(() => targets.value
+  .filter(option => isAgentClockAbnormal(option.clock))
+  .map(option => `${option.label}：${option.clockLabel}`))
 const deploying = ref(false)
 const outcomes = ref([])
 
@@ -219,6 +241,9 @@ function resetResult() {
 }
 
 watch([hostId, eventRange, userTimezone, eventSource, combinedKeys], resetResult, { flush: 'sync' })
+watch(hasArchiveTier, (configured) => {
+  if (!props.combined && !configured && eventSource.value === 'archive') eventSource.value = 'local'
+})
 
 function loadHosts() {
   if (!allowed.value) return
@@ -233,7 +258,11 @@ function loadHosts() {
     })
     return records.map((host) => {
       const name = host.instance_name || host.system?.hostname || `#${host.id}`
-      return { value: host.id, label: host.ip && host.ip !== name ? `${name} (${host.ip})` : name }
+      const clock = host.agent_clock
+      return {
+        value: host.id, label: host.ip && host.ip !== name ? `${name} (${host.ip})` : name,
+        clock, clockLabel: props.mode === 'deploy' && host.agent_online ? agentClockLabel(clock) : '',
+      }
     })
   }, '无法加载主机')
 }
@@ -255,10 +284,11 @@ function submitRead(page) {
           nextCursor: data.next_cursor, cursor }
       }
       const data = await queryAuditEvents(target, params)
-      if (!Array.isArray(data?.events) || (!commandRule.value && typeof data.output !== 'string')) {
+      if (!Array.isArray(data?.events) || (!commandRule.value && typeof data.output !== 'string') ||
+        (Object.hasOwn(data, 'truncated') && typeof data.truncated !== 'boolean')) {
         throw new Error('本机审计事件列表数据无效')
       }
-      return { ...params, events: data.events, output: commandRule.value ? undefined : data.output }
+      return { ...params, events: data.events, output: commandRule.value ? undefined : data.output, truncated: data.truncated }
     }
     const data = await inspectAuditHost(target)
     if (![0, 1, 2].includes(data?.enabled) || !Array.isArray(data.rules) || !data.rules.every((item) => typeof item === 'string')) {
@@ -269,7 +299,7 @@ function submitRead(page) {
 }
 
 function queryScope() {
-  if (!combined.value) return { key: props.rule.key }
+  if (!props.combined) return { key: props.rule.key }
   const keys = combinedKeys.value.split(/[\s,，]+/).filter(Boolean)
   if (keys.length < 1 || keys.length > 8 || new Set(keys).size !== keys.length || keys.some(key => !isAuditKey(key))) {
     throw new Error('请输入 1–8 个不同且有效的审计键')
@@ -298,7 +328,7 @@ function resetRaw() {
 }
 
 function loadEventRaw(event) {
-  if (!allowed.value || eventSource.value !== 'archive' || commandRule.value || !read.state.result) return
+  if (!allowed.value || props.combined || eventSource.value !== 'archive' || commandRule.value || !read.state.result) return
   const { params } = read.state.result
   rawEventId.value = event.id
   return rawRead.run(async () => {
@@ -348,7 +378,10 @@ function close() {
 
 onMounted(() => {
   if (!allowed.value) return
-  if (props.mode === 'events') return submitRead()
+  if (props.mode === 'events') {
+    if (!props.combined) return submitRead()
+    return
+  }
   loadHosts()
 })
 </script>

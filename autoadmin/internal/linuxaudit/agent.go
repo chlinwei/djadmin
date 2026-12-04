@@ -73,7 +73,9 @@ type receipt struct {
 	SyscallArchitecture     string                    `json:"syscall_architecture"`
 	AccountAuditSupported   bool                      `json:"account_audit_supported"`
 	OwnershipAuditSupported bool                      `json:"ownership_audit_supported"`
+	OwnershipFileSupported  bool                      `json:"ownership_file_supported"`
 	CommandEvents           []auditevent.CommandEvent `json:"command_events"`
+	Truncated               bool                      `json:"truncated"`
 }
 
 func (h *Handler) execute(ctx context.Context, host, action, jobID string, params any) (receipt, bool, error) {
@@ -248,7 +250,7 @@ func (h *Handler) Events(c *gin.Context) {
 		valid = result.CommandEvents != nil && result.Output == nil
 	}
 	slog.InfoContext(ctx, "Linux audit events queried", "actor", claims.Username, "host_id", id,
-		"audit_key", filter.Key, "from", filter.From, "to", filter.To, "success", err == nil && valid)
+		"audit_key", filter.Key, "from", filter.From, "to", filter.To, "success", err == nil && valid, "truncated", result.Truncated)
 	if err != nil {
 		if commandSearch {
 			// A failed or outdated Agent must not forward command diagnostics.
@@ -264,10 +266,10 @@ func (h *Handler) Events(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	if commandSearch {
-		response.Success(c, gin.H{"events": result.CommandEvents})
+		response.Success(c, gin.H{"events": result.CommandEvents, "truncated": result.Truncated})
 		return
 	}
-	response.Success(c, gin.H{"output": *result.Output, "events": auditevent.SummariesForRawRule(*result.Output, ruleType, preset)})
+	response.Success(c, gin.H{"output": *result.Output, "events": auditevent.SummariesForRawRule(*result.Output, ruleType, preset), "truncated": result.Truncated})
 }
 
 type watchRequest struct {
@@ -366,6 +368,9 @@ func (h *Handler) deploy(ctx context.Context, ruleID, hostID, version int64, act
 			if config.Preset == auditevent.AccountConfigPreset && !inspection.AccountAuditSupported ||
 				config.Preset == auditevent.FileOwnershipPreset && !inspection.OwnershipAuditSupported {
 				return apperror.New(409, "目标 Agent 或主机架构不支持此权限审计预设")
+			}
+			if config.TargetType == "file" && !inspection.OwnershipFileSupported {
+				return apperror.New(409, "目标 Agent 不支持单文件权限变更审计，请升级后重试")
 			}
 			watch.RuleType, watch.RuleConfig = requestedType, &config
 		case auditevent.SyscallRuleType:

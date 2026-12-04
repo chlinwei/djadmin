@@ -20,6 +20,7 @@ import (
 )
 
 const auditTestKey = "dj0123456789abcdef01234567"
+const otherAuditTestKey = "djfedcba9876543210fedcba98"
 
 func TestAuditLogDirectoryDiagnostic(t *testing.T) {
 	missing := fmt.Sprintf("/djadmin-missing-%d-%d", os.Getpid(), time.Now().UnixNano())
@@ -368,6 +369,85 @@ func TestAccountAuditRuleSetReconcilesAndRollsBack(t *testing.T) {
 	}
 }
 
+func TestOwnershipAuditSingleFileLifecycle(t *testing.T) {
+	if !nativeAuditSyscallsSupported() {
+		t.Skip("ownership audit requires a supported native ABI")
+	}
+	m := makeMockAuditHost(t)
+	ctx := context.Background()
+	const target = "/tmp/a.txt"
+	config := map[string]any{"preset": "file_ownership", "target_type": "file", "path": target, "changes": "mode"}
+	expiry := time.Now().UTC().Add(25 * time.Second).Format(time.RFC3339Nano)
+	req, err := parseAuditRequest(protocol.Job{Type: protocol.TaskTypeCustom, Action: actionLinuxAuditApply, Params: map[string]any{
+		"rule_type": "permission", "key": auditTestKey, "rule_config": config, "expires_at": expiry,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := true
+	m.h.checkTarget = func(p string, allowMissingParent bool) (auditTarget, error) {
+		if p != target || allowMissingParent {
+			t.Fatalf("unexpected file check: %q, %t", p, allowMissingParent)
+		}
+		return auditTarget{missing: missing, trusted: false}, nil
+	}
+	m.h.checkTree = func(string, bool) (auditTarget, error) {
+		t.Fatal("single file must not run directory preflight")
+		return auditTarget{}, nil
+	}
+	var mutations []string
+	m.h.run = func(ctx context.Context, tool string, args ...string) (auditCommandResult, error) {
+		if tool != auditctl || len(args) <= 2 {
+			return m.run(ctx, tool, args...)
+		}
+		if len(args) != 10 || args[7] != "path="+target || strings.Contains(args[5], "chown") || !strings.Contains(args[5], "fchmodat") {
+			t.Fatalf("unexpected single-file filter: %v", args)
+		}
+		mutations = append(mutations, args[0])
+		if args[0] == "-a" {
+			m.runtime = []string{strings.Join(args, " ")}
+		} else {
+			m.runtime = nil
+		}
+		return auditCommandResult{}, nil
+	}
+	if data, err := m.h.execute(ctx, req); err == nil || data["no_change"] != true || len(mutations) != 0 {
+		t.Fatalf("missing file must fail without mutation: %v %v %v", data, err, mutations)
+	}
+	missing = false
+	if data, err := m.h.execute(ctx, req); err != nil || data["runtime_only"] != true {
+		t.Fatalf("existing file under writable parent: %v %v", data, err)
+	}
+	archive, err := parseArchiveRequest(protocol.Job{Type: protocol.TaskTypeCustom, Params: map[string]any{
+		"host_id": "8", "output": archiveTestOutput, "expires_at": expiry,
+		"routes": []any{map[string]any{"key": req.key, "stream": archiveTestStream, "permission": config}},
+	}}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkArchive := func(want bool) {
+		t.Helper()
+		if err := configureAuditArchiveRoutes(ctx, archive, m.h, func(_ context.Context, r archiveRequest) error {
+			if _, ok := r.routes[req.key]; !ok {
+				t.Fatal("expected single-file archive route")
+			}
+			return nil
+		}); (err == nil) != want {
+			t.Fatalf("unexpected archive result: %v", err)
+		}
+	}
+	checkArchive(true)
+	original := m.runtime[0]
+	m.runtime[0] = strings.Replace(original, "path="+target, "path=/tmp/other.txt", 1)
+	checkArchive(false)
+	m.runtime[0] = original
+	missing = true
+	req.action, req.archiveKeys = actionLinuxAuditRevoke, map[string]bool{req.key: true}
+	if data, err := m.h.execute(ctx, req); err != nil || data["archive_cleaned"] != true || !slices.Equal(mutations, []string{"-a", "-d"}) {
+		t.Fatalf("must revoke even when file was removed: %v %v %v", data, err, mutations)
+	}
+}
+
 func TestOwnershipAuditVerifiesExactSyscallScope(t *testing.T) {
 	if !nativeAuditSyscallsSupported() {
 		t.Skip("ownership audit requires a supported native ABI")
@@ -435,10 +515,11 @@ func TestOwnershipAuditVerifiesExactSyscallScope(t *testing.T) {
 
 func TestLinuxAuditDirectoryRejectsUnverifiableOwnershipAndScope(t *testing.T) {
 	for _, line := range []string{
-		"-w /etc/ssh/sshd_config -p wa -k external",
+		"-w /etc/ssh/sshd_config -p wa -k " + otherAuditTestKey,
 		"-w /etc/ssh -p wa -k " + auditTestKey,
-		"-a always,exit -S renameat -k external",
-		"-a never,exclude -F msgtype=PATH",
+		"-a always,exit -S renameat -F key=external," + otherAuditTestKey,
+		"-a never,exit -S all -k " + otherAuditTestKey,
+		"-a never,exclude -F msgtype=PATH -F key=" + otherAuditTestKey,
 	} {
 		t.Run(line, func(t *testing.T) {
 			m := makeMockAuditHost(t)
@@ -463,6 +544,33 @@ func TestLinuxAuditDirectoryRejectsUnverifiableOwnershipAndScope(t *testing.T) {
 		if got := exactAuditTree(strings.Fields(tt.rule), req); got != tt.exact {
 			t.Errorf("exact match for %q: got %t", tt.rule, got)
 		}
+	}
+}
+
+func TestLinuxAuditDirectoryIgnoresExternalRules(t *testing.T) {
+	m := makeMockAuditHost(t)
+	existing := []string{
+		"-a always,exit -F arch=b64 -S semctl -F a2=0x0 -F key=sem_all",
+		"-a always,exit -S all -k external",
+		"-w /etc/ssh/sshd_config -p wa -k dj_external",
+		"-a never,exclude -F msgtype=PATH",
+	}
+	m.runtime = slices.Clone(existing)
+	fragment := filepath.Join(m.dir, "90-external.rules")
+	content := strings.Join(existing, "\n") + "\n"
+	if err := os.WriteFile(fragment, []byte(content), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	req := testAuditRequest()
+	req.directory, req.path = true, "/etc/ssh"
+	if data, err := m.h.execute(context.Background(), req); err != nil || data["runtime_only"] != true {
+		t.Fatalf("external rules prevented directory application: %v %v", data, err)
+	}
+	if len(m.runtime) != len(existing)+1 || !slices.Equal(m.runtime[:len(existing)], existing) {
+		t.Fatalf("external runtime rules were changed: %v", m.runtime)
+	}
+	if got, err := os.ReadFile(fragment); err != nil || string(got) != content {
+		t.Fatalf("external fragment was changed: %q, %v", got, err)
 	}
 }
 
@@ -554,7 +662,7 @@ func TestLinuxAuditMutationRefusesConflictsAndUnverifiedEffects(t *testing.T) {
 			m.runtime = []string{"-w " + r.path + " -p wa -k " + r.key}
 		}, 0},
 		{"overlapping runtime directory", func(_ *testing.T, m *mockAuditHost, _ auditRequest) {
-			m.runtime = []string{"-a always,exit -F arch=b64 -S all -F dir=/etc -F perm=w -F key=external"}
+			m.runtime = []string{"-a always,exit -F arch=b64 -S all -F dir=/etc -F perm=w -F key=" + otherAuditTestKey}
 		}, 0},
 		{"collision in persistent file", func(t *testing.T, m *mockAuditHost, r auditRequest) {
 			if err := os.WriteFile(filepath.Join(m.dir, "90-external.rules"), []byte("-w /etc/shadow -p w -k "+r.key+"\n"), 0o640); err != nil {
@@ -834,7 +942,7 @@ func TestLinuxAuditInspectReturnsRawRulesAndVersion(t *testing.T) {
 	want := map[string]any{"linux_audit": map[string]any{"version": 1, "enabled": 2, "rules": m.runtime, "directory_supported": true,
 		"command_supported": nativeAuditSyscallsSupported(), "command_scopes_supported": nativeAuditSyscallsSupported(),
 		"exec_watch_supported": nativeAuditSyscallsSupported(), "syscall_architecture": nativeAuditArchitecture(), "account_audit_supported": true,
-		"ownership_audit_supported": nativeAuditSyscallsSupported()}}
+		"ownership_audit_supported": nativeAuditSyscallsSupported(), "ownership_file_supported": nativeAuditSyscallsSupported()}}
 	if result.Status != protocol.StatusSuccess || !reflect.DeepEqual(result.Data, want) ||
 		result.Stdout != "" || result.Stderr != "" {
 		t.Fatalf("unexpected inspect result: %+v", result)
@@ -853,6 +961,7 @@ func TestLinuxAuditSearchBoundsAndLogFailures(t *testing.T) {
 	record := func(ms int) string {
 		return fmt.Sprintf("type=SYSCALL msg=audit(%d.%03d:1): key=\"%s\"\n", from.Unix(), ms, auditTestKey)
 	}
+	path := fmt.Sprintf("type=PATH msg=audit(%d.500:1): item=0 name=\"/etc/test\"\n", from.Unix())
 	wantArgs := []string{"--raw", "--word", "-k", req.key, "-ts", "12/02/26", "00:00:00", "-te", "12/02/26", "00:00:01"}
 	for _, tt := range []struct {
 		name              string
@@ -860,9 +969,19 @@ func TestLinuxAuditSearchBoundsAndLogFailures(t *testing.T) {
 		commandErr        error
 		snapshotErr       error
 		rotation, wantErr bool
+		wantTruncated     bool
 		want              string
 	}{
 		{name: "raw bounded range", result: auditCommandResult{stdout: record(499) + record(500)}, want: record(500)},
+		{name: "cap drops all records of the last event", result: auditCommandResult{
+			stdout: record(500) + path + record(501) + "type=PATH msg=audit(", truncated: true,
+		}, want: record(500) + path, wantTruncated: true},
+		{name: "partial next header confirms previous event at same time", result: auditCommandResult{
+			stdout: record(500) + path + fmt.Sprintf("type=SYSCALL msg=audit(%d.500:2):", from.Unix()), truncated: true,
+		}, want: record(500) + path, wantTruncated: true},
+		{name: "cap before the first complete line", result: auditCommandResult{stdout: "type=SYSCALL", truncated: true}, wantTruncated: true},
+		{name: "diagnostics after cap still fail", result: auditCommandResult{stdout: record(500), truncated: true, stderr: "SENSITIVE"}, wantErr: true},
+		{name: "read error after cap still fails", result: auditCommandResult{stdout: record(500), truncated: true, exit: 2}, wantErr: true},
 		{name: "real empty", result: auditCommandResult{exit: 1}},
 		{name: "missing", snapshotErr: errors.New("missing"), wantErr: true},
 		{name: "read failure", result: auditCommandResult{stderr: "SENSITIVE", exit: 1}, wantErr: true},
@@ -891,7 +1010,8 @@ func TestLinuxAuditSearchBoundsAndLogFailures(t *testing.T) {
 			}
 			data, err := h.execute(context.Background(), req)
 			if (err != nil) != tt.wantErr || strings.Contains(fmt.Sprint(err), "SENSITIVE") ||
-				err == nil && data["output"] != tt.want || err != nil && data != nil || tt.snapshotErr != nil && calls != 0 {
+				err == nil && (data["output"] != tt.want || data["truncated"] != tt.wantTruncated) ||
+				err != nil && data != nil || tt.snapshotErr != nil && calls != 0 {
 				t.Fatalf("unexpected query result: %#v %v", data, err)
 			}
 		})
@@ -918,11 +1038,39 @@ func TestLinuxAuditSearchRejectsUnsupportedCDateRange(t *testing.T) {
 	}
 }
 
+func TestLinuxAuditSearchRejectsMixedProjections(t *testing.T) {
+	for _, params := range []map[string]any{
+		{"rule_type": "command", "exec_watch": true},
+		{"rule_type": "command", "syscall_projection": true},
+		{"exec_watch": true, "syscall_projection": true},
+		{"syscall_projection": false},
+	} {
+		params["key"], params["from"], params["to"] = auditTestKey, "2026-11-27T00:00:00Z", "2026-11-27T00:15:00Z"
+		_, err := parseAuditRequest(protocol.Job{Type: protocol.TaskTypeCustom, Action: actionLinuxAuditSearch, Params: params})
+		if err == nil || !strings.Contains(err.Error(), "search") || strings.Contains(err.Error(), "range") {
+			t.Errorf("expected a projection error for %v, got %v", params, err)
+		}
+	}
+}
+
 func TestLinuxAuditOutputLimitCannotBeBypassedViaCopy(t *testing.T) {
 	canceled := false
 	writer := boundedAuditOutput{limit: 4, cancel: func() { canceled = true }}
 	_, err := io.Copy(&writer, strings.NewReader("12345"))
 	if !errors.Is(err, errAuditOutputLimit) || !canceled || writer.buffer.Len() > 4 {
 		t.Fatalf("command output did not stop at limit: %v", err)
+	}
+}
+
+func TestLinuxAuditSearchOutputKeepsOnlyBoundedPrefix(t *testing.T) {
+	writer := boundedAuditOutput{limit: auditOutputLimit}
+	prefix := strings.Repeat("x", auditOutputLimit)
+	if _, err := io.Copy(&writer, strings.NewReader(prefix)); err != nil || writer.exceeded {
+		t.Fatalf("output exactly at the limit was truncated: %v", err)
+	}
+	tail := strings.Repeat("y", 2*auditOutputLimit)
+	if n, err := io.Copy(&writer, strings.NewReader(tail)); err != nil || n != int64(len(tail)) ||
+		!writer.exceeded || writer.buffer.String() != prefix {
+		t.Fatalf("overflow was not drained with a bounded prefix: copied %d, retained %d, err %v", n, writer.buffer.Len(), err)
 	}
 }

@@ -172,7 +172,7 @@ func runOnce(ctx context.Context, addr, instanceName, backendToken string, exec 
 		}
 	}()
 	defer sess.closeAllTerminals()
-	if err := sess.send(&pb.AgentFrame{Payload: &pb.AgentFrame_Hello{Hello: &pb.Hello{InstanceName: instanceName, Token: backendToken, Version: buildinfo.Version}}}); err != nil {
+	if err := sess.send(&pb.AgentFrame{Payload: &pb.AgentFrame_Hello{Hello: &pb.Hello{InstanceName: instanceName, Token: backendToken, Version: buildinfo.Version, SupportsClockProbe: true}}}); err != nil {
 		return established, fmt.Errorf("send hello failed: %w", err)
 	}
 
@@ -192,6 +192,16 @@ func runOnce(ctx context.Context, addr, instanceName, backendToken string, exec 
 			established = true
 			slog.Info("grpc file-transfer session established", "instance_name", instanceName, "addr", addr)
 			onConnectionState(true)
+		case *pb.ServerFrame_ClockProbe:
+			if sess.sendMu.TryLock() {
+				err := stream.Send(&pb.AgentFrame{Payload: &pb.AgentFrame_ClockProbeReply{ClockProbeReply: &pb.ClockProbeReply{
+					Sequence: payload.ClockProbe.GetSequence(), UnixNano: time.Now().UnixNano(),
+				}}})
+				sess.sendMu.Unlock()
+				if err != nil {
+					return established, fmt.Errorf("send clock probe reply: %w", err)
+				}
+			}
 		case *pb.ServerFrame_ListRequest:
 			sess.handleList(payload.ListRequest)
 		case *pb.ServerFrame_StatRequest:

@@ -59,17 +59,25 @@ auditd 服务不由平台重载或修改。首次下发在任何远端写入尝�
 仅保留失败任务，不保留主机分配；否则保留分配及错误供对账。
 
 目录树 Agent 动作使用 `rule_type: directory`，在既有应用/撤销动作中编译为固定的 `dir`、`perm` 和审计 key 过滤条件，不接受任意系统调用或审计命令。普通目录树规则只在运行态生效，不按目录属主或写权限拒绝目标或上层，例如可审计 `/tmp/a`。权限预设使用目录树时仍要求目标及各级父目录归 root 所有且组和其他用户不可写。目录路径必须存在且不能包含符号链接；目标限 ext 系列或 XFS，预检拒绝目标下已有的独立挂载点及无法安全判定的规则重叠。应用前后检查目录设备号与 inode，但不持续监测后续挂载或目录替换；目录替换后须按需重新下发。
+所有规则类型的冲突检查只比较使用 djadmin 保留 key（`dj` 加 24 位小写十六进制字符）的运行规则和开机规则；无 key 或使用其他 key 的外部规则不参与冲突判定、不修改、不重排。命中保留 key 仅用于冲突检测，不证明归属；应用或撤销仍核验归属文件及精确运行规则。主机级审计开关、挂载指令和配置可核验性检查仍有效。外部规则仍可能影响内核实际产生日志；运行态核验只确认已加载。
 目录规则只进入运行态，隐藏归属文件不参与开机加载，以免启动时未经挂载检查就重新生效。Agent 用探查回执中的 `directory_supported: true` 声明支持目录规则；API 在记录任务或分配前检查该能力。目录规则仍需手动下发并通过主机预检，升级 Agent 不会自动加载规则。
 撤销只删除匹配的目录规则并核验其消失，再按版本 key 清理本机归档；目标目录消失不等于已撤销。带目录规则的归档配置与规则变更共用锁；Agent 只接纳仍有运行态规则及匹配归属记录的目录 key。若其中一条已撤销或不在运行态，该路由不发布，其他经核验的目录路由及文件路由仍按同一请求同步，但整体回执报告未完全应用。
 权限规则的 `account_config` 预设复用同一锁、归属文件、路径预检和撤销清理。固定目标中的文件使用 `wa` 文件规则，`/etc/sudoers.d` 使用 `wa` 目录树规则；整个版本共用一个 key，只下发运行态。全部目标通过预检后才写入记录完整规则集的归属文件，全部内核规则匹配后才确认下发或发布归档。部分应用失败时只尝试删除本次新增且重新核验的规则；保留归属记录供重试，过期或无法核验时保留未确认状态。撤销只移除该集合中仍存在的规则，确认全部消失后才清理归档。
-`file_ownership` 复用目录预检、规则归属、撤销及权限归档链路；只支持 x86-64 / AArch64 原生 ABI。`mode` 监控该 ABI 的 `chmod`、`fchmod`、`fchmodat`、`fchmodat2`，`owner` 监控 `chown`、`lchown`、`fchown`、`fchownat`；AArch64 不包含 `chmod`、`chown`、`lchown`，`both` 取两组并集。内核须同时命中 `dir` 与指定调用，不接受同路径的通用 `-w` 规则替代。只核验运行态；不覆盖兼容 ABI、ACL、capabilities 或没有被内核匹配到目录的操作。
+`file_ownership` 复用规则归属、撤销及权限归档链路；只支持 x86-64 / AArch64 原生 ABI。`mode` 监控该 ABI 的 `chmod`、`fchmod`、`fchmodat`、`fchmodat2`，`owner` 监控 `chown`、`lchown`、`fchown`、`fchownat`；AArch64 不包含 `chmod`、`chown`、`lchown`，`both` 取两组并集。默认沿用可信目录预检并使用 `dir=`；`target_type: "file"` 用 `path=`，要求目标是已存在的普通单硬链接文件，路径无符号链接，允许可写上层目录。下发、归属核验、归档路由核验和撤销使用同一作用域；不接受通用 `-w` 替代。两个范围均仅运行态，目标消失后仍可按归属撤销；不覆盖兼容 ABI、ACL、capabilities 或未被内核匹配到目标的操作。单文件要求 Agent 在检查回执声明 `ownership_file_supported`。
 
-本机日志读取调用目标机 `ausearch`，以 UTC 传入时间范围，输入结果上限为 128 KiB。文件及目录原文视图只返回 `SYSCALL`、`PATH`、`CWD`、`EOE`；发现程序执行记录的事件不进入该视图。
-工具不存在、日志不可读、查询期间检测到轮转、读取超时及输出超限均为失败。用户操作和环境要求见
+本机日志读取调用目标机 `ausearch`，以 UTC 传入时间范围，最多保留其前 128 KiB 原始标准输出。
+超限时在原超时预算内读完命令输出以检查退出状态，只投影上限内能确认完整的事件，舍弃截断处可能不完整的最后一组记录，并在回执标记 `truncated`。
+文件及目录原文视图只返回 `SYSCALL`、`PATH`、`CWD`、`EOE`；发现程序执行记录的事件不进入该视图。
+工具不存在、日志不可读、查询期间检测到轮转、读取超时及诊断输出超限均为失败。用户操作和环境要求见
 [Linux 审计](modules/SECURITY.md#linux-audit)。
 执行监视命中的执行事件及自定义 syscall 事件在本机查询与归档中共享受限字段投影：
 保留 `SYSCALL` 中的 `auid` 和 `euid` 以区分登录与执行身份，不转发命令参数。
-命令规则复用同一套托管、核验和撤销流程。Agent 只在 x86-64 / AArch64 支持固定的 `privileged_exec` 预设：仅运行态，原生 ABI 上的 `execve` 与 `execveat`，有效 UID 为 0 且登录 UID 已设置。下发前检查可能拦截程序执行的既有规则，不能安全判定时拒绝，不接管外部规则。
+本机 `linux_audit_search` 分别用 `exec_watch: true` 和 `syscall_projection: true` 选择这两种投影；
+两者互斥，也不与命令查询混用。Agent 独立校验查询参数和 UTC 时间范围。
+路径重叠检查只比较绝对路径；自定义 syscall 规则没有监控路径，仍按审计键和已有平台规则是否可能拦截所选调用来判定冲突。
+仅选 `mount` 时，已存在的 `-w <绝对路径> -p <权限>` 监控不构成 syscall 冲突，因为内核不会把 `mount`
+匹配到文件监控的 `r/w/x/a` 权限类别；相同审计键、显式 `mount` 过滤及其他无法确认不重叠的规则仍会阻止下发。
+命令规则复用同一套托管、核验和撤销流程。Agent 只在 x86-64 / AArch64 支持固定的 `privileged_exec` 预设：仅运行态，原生 ABI 上的 `execve` 与 `execveat`，有效 UID 为 0 且登录 UID 已设置。下发前检查可能拦截程序执行的已有平台规则，不接管外部规则。
 内部分支 `linux_audit_search` 携带 `rule_type: command` 时，Agent 按同一范围和精确 key 从内存中的 `SYSCALL` 记录生成结构化回执，其中 `auid` 和 `euid` 分别表示登录和执行身份；不附加原文、`EXECVE`、`PROCTITLE`、命令参数或 PATH 记录。命令事件不进入现有原文归档。
 Agent 的命令归档组装复用同一字段投影：命令事件的检查点和 NDJSON 只保存 `command_event` 及路由元数据，不写 `message`。命令规则可能先于归档路由生效，因此无论是否存在命令路由，未读到 `SYSCALL` 的 `PATH`/`CWD` 只在当前批次保留，跨检查点丢弃并报告；文件或目录事件可能因此缺少早到的路径。命令路由与目录路由一样在规则变更锁内核验运行态及归属；只采集路由生效后的事件，不补录。命令和原文路由不得共用流；命令流由 Elasticsearch 的 `-command-parse` final pipeline 校验，不在 Filebeat input 指定 pipeline。
 
@@ -331,7 +339,9 @@ API 停机时停止巡检、基线的任务和目标领取，保留 Agent gRPC �
 - `operation=update`：不要求 `credential_id`；要求每台主机已绑定 Agent 且当前在线。
 - 两种操作共用同一拦截：目标主机存在活跃（queued/running 且 30 秒内 `update_time` 有更新）的 `install_agent` 任务时拒绝；超时 30 秒无更新的旧任务先标记失败。
   - 取消联动：在运行记录中心「取消」自动化作业（`CancelJob`）时，会一并把该作业下 `assets_agent_job`（action=install_agent）与 `automation_execution_host_log` 的 queued/running 置为 failed，否则 agent job 仍算活跃，下次安装/更新会被这条拦截误挡（agent job 与 automation job 是两套状态）。
-  - 说明：项目没有应用层心跳，Agent 在线判定权威是活跃的 gRPC 会话（`Gateway.IsOnline`），保活由 gRPC 内建 keepalive（30s ping / 10s 超时）承担；任务失联判定依据是任务行 `update_time` 的更新间隔。
+  - 说明：Agent 在线判定权威是活跃的 gRPC 会话，保活由 gRPC 内建 keepalive（30s ping / 10s 超时）承担；任务失联判定依据是任务行 `update_time` 的更新间隔。时钟探测仅用于展示和诊断，不改变在线判定。
+  - 声明支持时钟探测的 Agent，在握手完成后立即探测，此后每分钟经同一认证连接采样。网关用发送与接收的时间中点估算 Agent 相对 API 节点的偏移。往返超过 1 秒或测量期间服务端时钟跳变时不接受样本。样本仅保留在当前会话，最长 150 秒；断线、重连、未支持或无有效样本时不报告正常。
+  - 时差绝对值达到 5 秒标为预警；快 20 秒或慢 30 秒起标为严重。严重阈值为 25 秒变更预算及 Agent 对未来截止时间的 60 秒上界留出余量，仅用于提示，不改变任何任务校验。
   - 死会话清理：`Gateway.Execute` 向会话发送帧失败（底层传输已断，典型报错 `transport is closing`）时，网关立即把该会话从 sessions 摘除（`dropSession`，同 ID 新连接顶替时不误删）并关闭其全部 pending 管道——等待方立刻得到 `agent offline` 语义，`IsOnline` 不再对死连接误报在线；agent 侧随后自动重连重建会话。
 
 前置校验全部通过后：

@@ -117,7 +117,7 @@
                         @search="submitHostFilter('id')"
                     />
                 </a-col>
-                <a-col :span="5" class="tool-item">
+                <a-col class="tool-item">
                     <a-radio-group
                         v-model:value="agentStatusFilter"
                         button-style="solid"
@@ -127,6 +127,7 @@
                         <a-radio-button value="all">全部状态</a-radio-button>
                         <a-radio-button value="online">在线</a-radio-button>
                         <a-radio-button value="offline">离线</a-radio-button>
+                        <a-radio-button value="clock_abnormal">时钟异常</a-radio-button>
                     </a-radio-group>
                 </a-col>
                 <a-col class="AddBtn tool-item" v-permission="'assets:hosts:create'">
@@ -221,16 +222,29 @@
                         <template v-else-if="column.key === 'agent_status'">
                             <a-tooltip v-if="record.agent_online">
                                 <template #title>
-                                    <div>状态由心跳判定</div>
+                                    <div>状态由 Agent 长连接判定</div>
                                     <div v-if="record.system?.agent_last_seen_at" style="margin-top: 4px; opacity: 0.85;">
                                         最后心跳：{{ formatDateTime(record.system.agent_last_seen_at) }}
                                     </div>
                                 </template>
                                 <a-tag color="success">在线</a-tag>
                             </a-tooltip>
-                            <a-tooltip v-else>
+                            <a-tooltip v-if="record.agent_online && agentClockLabel(record.agent_clock)" placement="top">
                                 <template #title>
-                                    <div>状态由心跳判定</div>
+                                    <template v-if="record.agent_clock">
+                                        <div>测量时间：{{ formatDateTime(record.agent_clock.measured_at) }}</div>
+                                        <div>往返耗时：{{ record.agent_clock.rtt_ms }} 毫秒</div>
+                                        <div>请检查主机及 API 节点的 NTP 同步。</div>
+                                    </template>
+                                    <div v-else>没有可用的近期测量，可能是 Agent 版本未支持或连接延迟过高。</div>
+                                </template>
+                                <a-tag :color="record.agent_clock?.status === 'critical' ? 'error' : record.agent_clock ? 'warning' : 'default'">
+                                    {{ agentClockLabel(record.agent_clock) }}
+                                </a-tag>
+                            </a-tooltip>
+                            <a-tooltip v-if="!record.agent_online">
+                                <template #title>
+                                    <div>状态由 Agent 长连接判定</div>
                                     <div v-if="record.system?.agent_last_seen_at" style="margin-top: 4px; opacity: 0.85;">
                                         最后心跳：{{ formatDateTime(record.system.agent_last_seen_at) }}
                                     </div>
@@ -590,6 +604,7 @@ import { getBusinessEnvironmentList } from '@/api/assets/application'
 import { assertBatchDeleteSucceeded, openDeleteConfirm } from '@/util/deleteConfirm'
 import { useKeepAliveRefreshLifecycle } from '@/util/keepAliveRefresh'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
+import { agentClockLabel, isAgentClockAbnormal } from '@/util/agentClock'
 import { canConfigureLinuxLogin, canViewLinuxLogin } from '@/util/linuxLoginPermissions'
 import BatchLoginSettings from './components/BatchLoginSettings.vue'
 import HostLoginAuditSettings from './components/HostLoginAuditSettings.vue'
@@ -772,7 +787,7 @@ const hostActionCodes = [
 const visibleHostActionCount = hostActionCodes.filter((code) => checkPermission(code)).length
 const columns = [
     { title: '实例名', dataIndex: 'instance_name', key: 'instance_name', width: 160 },
-    { title: '状态', dataIndex: 'agent_status', key: 'agent_status', width: 110 },
+    { title: '状态', dataIndex: 'agent_status', key: 'agent_status', width: 185 },
     { title: '主机名称', dataIndex: 'hostname', key: 'hostname', width: 160 },
     { title: 'IP 地址', dataIndex: 'ip', key: 'ip', width: 150 },
     { title: 'OS', dataIndex: 'os_version', key: 'os_info', width: 220 },
@@ -834,6 +849,9 @@ const filterHostsByAgentStatus = (rows) => {
     }
     if (agentStatusFilter.value === 'offline') {
         return rows.filter((item) => item?.agent_online !== true)
+    }
+    if (agentStatusFilter.value === 'clock_abnormal') {
+        return rows.filter((item) => item.agent_online && isAgentClockAbnormal(item.agent_clock))
     }
     return rows
 }
@@ -1119,7 +1137,7 @@ const loadHostList = async ({ refreshRuntime = true } = {}) => {
             const mergedRows = refreshRuntime ? rows : preserveRuntimeFields(rows)
             const filteredRows = filterHostsByAgentStatus(mergedRows)
             datasources.value = filteredRows
-            pagination.total = agentStatusFilter.value === 'all'
+            pagination.total = ['all', 'clock_abnormal'].includes(agentStatusFilter.value)
                 ? (res.data.data.count || 0)
                 : filteredRows.length
 

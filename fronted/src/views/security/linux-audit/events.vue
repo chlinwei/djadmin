@@ -1,12 +1,16 @@
 <template>
   <section>
-    <p><RouterLink :to="{ name: 'Linux 审计' }">返回 Linux 审计</RouterLink></p>
+    <nav class="audit-navigation">
+      <RouterLink :to="{ name: 'Linux 审计' }">返回 Linux 审计</RouterLink>
+      <RouterLink v-if="allowed && !combined && context.state.result"
+        :to="{ name: hostAuditArchiveRoute, params: { hostId } }">查询本机跨规则归档</RouterLink>
+    </nav>
     <a-alert v-if="!allowed" type="warning" show-icon message="没有主机审计日志查看权限" />
     <a-alert v-else-if="context.state.error" type="error" show-icon message="无法打开主机审计日志"
       :description="context.state.error" />
-    <p v-else-if="context.state.loading" role="status">正在加载规则和主机…</p>
+    <p v-else-if="context.state.loading" role="status">{{ combined ? '正在加载主机…' : '正在加载规则和主机…' }}</p>
     <HostAuditDialog v-else-if="context.state.result" mode="events"
-      :rule="context.state.result.rule" :target-host="context.state.result.host" />
+      :combined="combined" :rule="context.state.result.rule" :target-host="context.state.result.host" />
   </section>
 </template>
 
@@ -17,31 +21,34 @@ import { getHostById } from '@/api/assets/host'
 import { auditResponseData, getAuditRule } from '@/api/linuxAudit'
 import HostAuditDialog from './HostAuditDialog.vue'
 import { isAuditKey, useAuditRead } from './auditState'
-import { canViewHostAuditEvents } from './eventRoute'
+import { canViewHostAuditEvents, hostAuditArchiveRoute } from './eventRoute'
 
 const props = defineProps({
-  ruleId: { type: String, required: true },
+  ruleId: String,
   hostId: { type: String, required: true },
-  auditKey: { type: String, required: true },
+  auditKey: String,
+  combined: Boolean,
 })
 const allowed = computed(canViewHostAuditEvents)
 const context = useAuditRead()
 
-watch([() => props.ruleId, () => props.hostId, () => props.auditKey, allowed], () => {
+watch([() => props.ruleId, () => props.hostId, () => props.auditKey, () => props.combined, allowed], () => {
   context.reset()
   if (!allowed.value) return
-  const { auditKey } = props
+  const { auditKey, combined } = props
   const ruleId = Number(props.ruleId)
   const hostId = Number(props.hostId)
   return context.run(async () => {
-    if (!/^[1-9]\d*$/.test(props.ruleId) || !Number.isSafeInteger(ruleId) ||
-      !/^[1-9]\d*$/.test(props.hostId) || !Number.isSafeInteger(hostId) || !isAuditKey(auditKey)) {
+    if (!/^[1-9]\d*$/.test(props.hostId) || !Number.isSafeInteger(hostId) ||
+      (!combined && (!/^[1-9]\d*$/.test(props.ruleId) || !Number.isSafeInteger(ruleId) || !isAuditKey(auditKey)))) {
       throw new Error('日志链接中的规则、主机或审计键无效')
     }
-    const [rule, host] = await Promise.all([getAuditRule(ruleId), auditResponseData(getHostById(hostId))])
-    if (rule?.id !== ruleId || host?.id !== hostId) {
+    const [host, rule] = await Promise.all([auditResponseData(getHostById(hostId)), combined ? null : getAuditRule(ruleId)])
+    if (host?.id !== hostId || (!combined && rule?.id !== ruleId)) {
       throw new Error('规则或主机详情无效')
     }
+    const target = { id: hostId, name: host.instance_name || host.system?.hostname, ip: host.ip }
+    if (combined) return { host: target }
     const current = auditKey === rule.key
     // Historical links carry the deployed key rather than silently switching to the current rule version.
     if (!current && !rule.version_keys?.includes(auditKey)) {
@@ -49,8 +56,18 @@ watch([() => props.ruleId, () => props.hostId, () => props.auditKey, allowed], (
     }
     return {
       rule: current ? rule : { ...rule, key: auditKey, path: undefined, rule_config: undefined },
-      host: { id: hostId, name: host.instance_name || host.system?.hostname, ip: host.ip },
+      host: target,
     }
   }, '无法加载规则或主机')
 }, { immediate: true })
 </script>
+
+<style scoped>
+.audit-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+</style>

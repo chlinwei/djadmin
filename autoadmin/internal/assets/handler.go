@@ -41,7 +41,7 @@ func (h *Handler) applyAgentPresence(host *Host) {
 		instanceName = strings.TrimSpace(*host.InstanceName)
 	}
 	// The active gRPC session is authoritative; database heartbeat state may be stale.
-	host.AgentOnline = h.gateway.IsOnline(instanceName)
+	host.AgentOnline, host.AgentClock = h.gateway.Presence(instanceName)
 }
 
 func page(c *gin.Context) (pagination.Page, error) {
@@ -365,12 +365,13 @@ func (h *Handler) ListHosts(c *gin.Context) {
 		return
 	}
 	agentStatus := strings.ToLower(strings.TrimSpace(c.Query("agent_status")))
-	if agentStatus != "" && agentStatus != "all" && agentStatus != "online" && agentStatus != "offline" {
-		response.Error(c, ErrInvalid)
-		return
-	}
-	if agentStatus == "online" || agentStatus == "offline" {
+	switch agentStatus {
+	case "online", "offline", "clock_abnormal":
 		h.listHostsByAgentStatus(c, page, groupID, environmentID, agentStatus, ordering)
+		return
+	case "", "all":
+	default:
+		response.Error(c, ErrInvalid)
 		return
 	}
 	rows, count, err := h.service.ListHosts(c.Request.Context(), c.Query("search"), groupID, environmentID, page, ordering)
@@ -409,7 +410,9 @@ func (h *Handler) listHostsByAgentStatus(c *gin.Context, page pagination.Page, g
 		}
 		for index := range rows {
 			h.applyAgentPresence(&rows[index])
-			if (agentStatus == "online" && rows[index].AgentOnline) || (agentStatus == "offline" && !rows[index].AgentOnline) {
+			clock := rows[index].AgentClock
+			if (agentStatus == "online" && rows[index].AgentOnline) || (agentStatus == "offline" && !rows[index].AgentOnline) ||
+				(agentStatus == "clock_abnormal" && clock != nil && (clock.Status == "warning" || clock.Status == "critical")) {
 				filtered = append(filtered, rows[index])
 			}
 		}

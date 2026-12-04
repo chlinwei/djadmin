@@ -244,7 +244,7 @@ func (req auditRequest) ruleParts() []auditRequest {
 }
 
 func (req auditRequest) mutationArgs(apply bool) []string {
-	if req.directory || req.command || req.syscall != nil {
+	if req.directory || req.command || req.syscall != nil || req.ownershipChanges != "" {
 		option := "-d"
 		if apply {
 			option = "-a"
@@ -256,7 +256,7 @@ func (req auditRequest) mutationArgs(apply bool) []string {
 			return auditSyscallArgs(option, req.key, req.syscall.names, req.syscall.filters)
 		}
 		if req.ownershipChanges != "" {
-			return auditSyscallArgs(option, req.key, req.ownershipSyscalls(), []string{"arch=b64", "dir=" + req.path})
+			return auditSyscallArgs(option, req.key, req.ownershipSyscalls(), req.ownershipFilters())
 		}
 		return []string{option, "always,exit", "-S", "all", "-F", "dir=" + req.path, "-F", "perm=" + req.permissions, "-F", "key=" + req.key}
 	}
@@ -421,6 +421,9 @@ func (d *auditRulesDirectory) remove(req auditRequest, mode auditOwnership, befo
 }
 
 func auditPathOverlaps(a, b string) bool {
+	if !path.IsAbs(a) || !path.IsAbs(b) {
+		return false
+	}
 	a = path.Clean(a)
 	return a == "/" || a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
@@ -470,9 +473,17 @@ func exactRuntimeAuditRule(fields []string, req auditRequest) bool {
 		return exactAuditSyscallRule(fields, req.key, req.syscall.names, req.syscall.filters...)
 	}
 	if req.ownershipChanges != "" {
-		return exactAuditSyscallRule(fields, req.key, req.ownershipSyscalls(), "arch=b64", "dir="+req.path)
+		return exactAuditSyscallRule(fields, req.key, req.ownershipSyscalls(), req.ownershipFilters()...)
 	}
 	return exactAuditWatch(fields, req) || req.directory && exactAuditTree(fields, req)
+}
+
+func (req auditRequest) ownershipFilters() []string {
+	field := "path="
+	if req.directory {
+		field = "dir="
+	}
+	return []string{"arch=b64", field + req.path}
 }
 
 func (req auditRequest) ownershipSyscalls() []string {
@@ -498,7 +509,16 @@ func checkAuditRuleConflict(fields []string, req auditRequest, applying bool) er
 	keyConflict, pathConflict, scoped, suppresses, exitFilter := false, false, false, false, false
 	hasSyscall, execOnly, execOverlap, dataPermissions := false, true, false, false
 	syscallOverlap := false
+	var managedKey, excludesEvents bool
 	var numericFchmodat2, nativeArch bool
+	recordKeys := func(value string) {
+		for _, key := range strings.FieldsFunc(strings.Trim(value, `"'`), func(r rune) bool {
+			return r == 1 || r == ','
+		}) {
+			keyConflict = keyConflict || key == req.key
+			managedKey = managedKey || auditKeyPattern.MatchString(key)
+		}
+	}
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
 		if strings.HasPrefix(f, "#") {
@@ -534,7 +554,7 @@ func checkAuditRuleConflict(fields []string, req auditRequest, applying bool) er
 					}
 				}
 			case "-k":
-				keyConflict = keyConflict || auditHasKey(v, req.key)
+				recordKeys(v)
 			case "-F":
 				if key, val, ok := strings.Cut(v, "="); ok {
 					val = strings.Trim(val, `"'`)
@@ -542,7 +562,7 @@ func checkAuditRuleConflict(fields []string, req auditRequest, applying bool) er
 					case "arch":
 						nativeArch = val == "b64" && nativeAuditSyscallsSupported()
 					case "key":
-						keyConflict = keyConflict || auditHasKey(val, req.key)
+						recordKeys(val)
 					case "path", "dir":
 						scoped = scoped || strings.HasPrefix(val, "/")
 						pathConflict = pathConflict || !req.command && auditPathOverlaps(val, req.path)
@@ -553,9 +573,7 @@ func checkAuditRuleConflict(fields []string, req auditRequest, applying bool) er
 			case "-a", "-A":
 				suppresses = suppresses || slices.Contains([]string{"never,task", "task,never", "never,exit", "exit,never"}, v)
 				exitFilter = exitFilter || slices.Contains([]string{"always,exit", "exit,always", "never,exit", "exit,never"}, v)
-				if (req.directory || req.command || req.accountPart || req.syscall != nil) && applying && slices.Contains([]string{"never,exclude", "exclude,never", "never,filesystem", "filesystem,never"}, v) {
-					return errors.New("an audit exclusion may suppress typed audit events")
-				}
+				excludesEvents = excludesEvents || slices.Contains([]string{"never,exclude", "exclude,never", "never,filesystem", "filesystem,never"}, v)
 			case "-q", "-t":
 				if req.directory && applying {
 					return errors.New("existing audit mount rules prevent verification of directory scope")
@@ -573,10 +591,21 @@ func checkAuditRuleConflict(fields []string, req auditRequest, applying bool) er
 			break
 		}
 	}
+	// Scope conflict checks to the reserved key namespace. A key alone never
+	// authorizes mutation; exact runtime and artifact ownership checks do that.
+	if !managedKey {
+		return nil
+	}
+	if applying && excludesEvents && (req.directory || req.command || req.accountPart || req.syscall != nil || req.ownershipChanges != "") {
+		return errors.New("an audit exclusion may suppress typed audit events")
+	}
 	if keyConflict || applying && pathConflict {
 		return errors.New("Linux audit key or target path conflicts with another rule")
 	}
 	if req.syscall != nil {
+		if len(req.syscall.names) == 1 && req.syscall.names[0] == "mount" && isPathPermissionWatch(fields) {
+			return nil
+		}
 		if applying && (suppresses && !exitFilter || (exitFilter || scoped) && (!hasSyscall || syscallOverlap)) {
 			return errors.New("an existing audit rule or watch may intercept a selected syscall")
 		}
@@ -585,7 +614,8 @@ func checkAuditRuleConflict(fields []string, req auditRequest, applying bool) er
 	if applying && !req.command && suppresses && !scoped && !(req.directory && hasSyscall && execOnly) {
 		return errors.New("an unscoped audit exclusion may suppress the file watch")
 	}
-	if (req.directory || req.accountPart) && applying && exitFilter && !scoped && !(hasSyscall && execOnly) {
+	if (req.directory || req.accountPart || req.ownershipChanges != "") && applying && exitFilter && !scoped &&
+		!(hasSyscall && execOnly) {
 		return errors.New("an unscoped exit filter may take precedence over the typed path rule")
 	}
 	if (req.command || req.permissions == "x") && applying && (suppresses && !exitFilter ||
@@ -594,6 +624,25 @@ func checkAuditRuleConflict(fields []string, req auditRequest, applying bool) er
 		return errors.New("an existing audit rule may intercept command executions")
 	}
 	return nil
+}
+
+func isPathPermissionWatch(fields []string) bool {
+	// Linux audit permission matching does not classify mount as r, w, x or a.
+	if (len(fields) != 4 && len(fields) != 6) || fields[0] != "-w" || !path.IsAbs(fields[1]) {
+		return false
+	}
+	var permissions, key string
+	for i := 2; i < len(fields); i += 2 {
+		switch {
+		case fields[i] == "-p" && permissions == "":
+			permissions = fields[i+1]
+		case fields[i] == "-k" && key == "":
+			key = fields[i+1]
+		default:
+			return false
+		}
+	}
+	return permissions != "" && strings.Trim(permissions, "rwxa") == "" && (len(fields) == 4 || key != "")
 }
 
 func exactAuditTree(fields []string, req auditRequest) bool {
@@ -651,10 +700,4 @@ func exactAuditWatch(f []string, req auditRequest) bool {
 
 func auditPermissionsMatch(got, expected string) bool {
 	return got == expected || got == "aw" && expected == "wa"
-}
-
-func auditHasKey(value, key string) bool {
-	return slices.Contains(strings.FieldsFunc(strings.Trim(value, `"'`), func(r rune) bool {
-		return r == 1 || r == ','
-	}), key)
 }

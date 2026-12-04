@@ -9,10 +9,13 @@ vi.mock('@/directives/permission/permission', () => ({ checkPermission: vi.fn() 
 
 afterEach(() => vi.resetAllMocks())
 
-it('resolves bookmarked Linux host audit logs and requires every view permission', () => {
-  const params = { ruleId: '4', hostId: '8', auditKey: 'dj0123456789abcdef01234567' }
-  const route = router.resolve({ name: '主机审计日志', params })
-  expect(route.path).toBe(`/sys/security/linux-audit/rules/4/hosts/8/events/${params.auditKey}`)
+const auditKey = 'dj0123456789abcdef01234567'
+it.each([
+  ['主机审计日志', { ruleId: '4', hostId: '8', auditKey }, `/sys/security/linux-audit/rules/4/hosts/8/events/${auditKey}`],
+  ['主机跨规则归档', { hostId: '8' }, '/sys/security/linux-audit/hosts/8/archive'],
+])('resolves bookmarked %s and requires every view permission', (name, params, path) => {
+  const route = router.resolve({ name, params })
+  expect(route.path).toBe(path)
   const direct = router.resolve(route.path)
   expect(direct.params).toEqual(params)
   const guard = direct.matched.at(-1).beforeEnter

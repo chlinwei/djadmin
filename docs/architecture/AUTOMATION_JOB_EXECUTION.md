@@ -290,7 +290,8 @@ Inventory 预检沿用 `automation:inventory:view` 权限，任务预检沿用�
   `monitor_target`（exporter/Filebeat 安装，`monitor.CreateMonitorTargetJob`）；列默认 `manual`。
   `CountJobs`/`ListJobsTyped` 支持可选 `source` 过滤（`sqlc.narg`）。运行记录中心是单页无 tab，只展示
   自动化任务运行记录，来源列 + 来源过滤用于区分普通任务 / Agent 安装 / 监控安装；监控安装历史不再单独占 tab，
-  纳管目标「查看日志」用历史行的 `automation_job_id_snapshot` 跳到对应作业。
+  纳管目标「查看日志」用历史行的 `automation_job_id_snapshot` 跳到对应作业。通过 `job_id` 直达后，清空执行记录 ID
+  会立即取消精确过滤，并从当前 URL 移除 `job_id` 和关联的 `open_log`，其余查询参数保留，刷新不会重新锁定该作业。
 - **验证**：`internal/automation/smoke_test.go`（`AUTOMATION_SMOKE_DSN`）在真 MySQL 与真 PG 上
   跑一遍上述写路径（模板/Inventory/任务 CRUD、作业派发-认领-收尾-取消、主机日志、多值 IN 与聚合计数、
   控制器密钥三条语句）；`scripts` 级的用法写在文件的函数注释里。会改动全局数据的语句

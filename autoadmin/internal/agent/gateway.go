@@ -37,6 +37,7 @@ type session struct {
 	fileEvents     map[string]chan *pb.AgentFrame
 	tailEvents     map[string]chan *pb.TailEvent
 	tailControl    chan *pb.TailRequest
+	clock          sessionClock
 }
 
 func NewGateway(validate func(string, string) bool, onHello func(instanceName, version string)) *Gateway {
@@ -130,10 +131,16 @@ func (gateway *Gateway) Session(stream pb.AgentChannel_SessionServer) error {
 	gateway.mu.Lock()
 	sess.ready = true
 	gateway.mu.Unlock()
+	if hello.GetSupportsClockProbe() {
+		go sess.probeClock(done)
+	}
 	for {
 		frame, recvErr := stream.Recv()
 		if recvErr != nil {
 			return recvErr
+		}
+		if reply := frame.GetClockProbeReply(); reply != nil {
+			sess.acceptClockReply(reply, time.Now())
 		}
 		if response := frame.GetAutomationExecuteResponse(); response != nil {
 			sess.mu.Lock()

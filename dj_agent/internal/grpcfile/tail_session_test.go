@@ -30,11 +30,23 @@ func (server *tailProtocolServer) Session(stream pb.AgentChannel_SessionServer) 
 
 func (server *tailProtocolServer) exercise(stream pb.AgentChannel_SessionServer) error {
 	hello, err := stream.Recv()
-	if err != nil || hello.GetHello().InstanceName != "tail-test-host" {
+	if err != nil || hello.GetHello().InstanceName != "tail-test-host" || !hello.GetHello().GetSupportsClockProbe() {
 		return fmt.Errorf("hello failed: %v", err)
 	}
 	if err = stream.Send(&pb.ServerFrame{Payload: &pb.ServerFrame_HelloAck{HelloAck: &pb.HelloAck{Accepted: true}}}); err != nil {
 		return err
+	}
+	sent := time.Now()
+	if err = stream.Send(&pb.ServerFrame{Payload: &pb.ServerFrame_ClockProbe{ClockProbe: &pb.ClockProbe{Sequence: 41}}}); err != nil {
+		return err
+	}
+	clockFrame, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	reply := clockFrame.GetClockProbeReply()
+	if reply.GetSequence() != 41 || reply.GetUnixNano() < sent.UnixNano() || reply.GetUnixNano() > time.Now().UnixNano() {
+		return fmt.Errorf("invalid clock probe reply: %v", reply)
 	}
 	send := func(action, identity string) error {
 		return stream.Send(&pb.ServerFrame{Payload: &pb.ServerFrame_TailRequest{TailRequest: &pb.TailRequest{

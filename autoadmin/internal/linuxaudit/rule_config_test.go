@@ -26,6 +26,8 @@ func TestRuleConfig(t *testing.T) {
 		{"syscall reject raw filters", `{"rule_type":"syscall","rule_config":{"architecture":"x86_64","syscalls":["mount"],"filters":["-F","uid=0"]}}`, "", ""},
 		{"account files", `{"rule_type":"permission","rule_config":{"preset":"account_config","targets":["/etc/sudoers","/etc/passwd"]}}`, "permission", `{"preset":"account_config","targets":["/etc/passwd","/etc/sudoers"]}`},
 		{"ownership", `{"rule_type":"permission","rule_config":{"preset":"file_ownership","path":"/etc/ssh","changes":"both"}}`, "permission", `{"preset":"file_ownership","path":"/etc/ssh","changes":"both"}`},
+		{"ownership file", `{"rule_type":"permission","rule_config":{"preset":"file_ownership","path":"/tmp/a.txt","changes":"mode","target_type":"file"}}`, "permission", `{"preset":"file_ownership","path":"/tmp/a.txt","changes":"mode","target_type":"file"}`},
+		{"ownership invalid target", `{"rule_type":"permission","rule_config":{"preset":"file_ownership","path":"/etc/ssh","changes":"both","target_type":null}}`, "", ""},
 		{"missing syscall options", `{"rule_type":"syscall","rule_config":{}}`, "", ""},
 		{"arbitrary syscall", `{"rule_type":"command","rule_config":{"preset":"privileged_exec","syscall":"execve"}}`, "", ""},
 		{"duplicate field", `{"rule_type":"command","rule_config":{"preset":"arbitrary","preset":"privileged_exec"}}`, "", ""},

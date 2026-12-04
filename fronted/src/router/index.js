@@ -2,9 +2,14 @@ import { createRouter, createWebHistory } from 'vue-router'
 import { getToken } from '@/api/user/index.js'
 import { getMenuList } from '@/api/menu/index.js'
 import { canViewLinuxLogin, linuxLoginPath } from '@/util/linuxLoginPermissions'
-import { canViewHostAuditEvents, hostAuditEventsRoute } from '@/views/security/linux-audit/eventRoute'
+import { canViewHostAuditEvents, hostAuditArchiveRoute, hostAuditEventsRoute } from '@/views/security/linux-audit/eventRoute'
 // 菜单动态入口不包含测试文件，避免组件测试及 Vitest 被打入生产懒加载包。
 export const modules = import.meta.glob(["../views/**", "!../views/**/*.{spec,test}.{js,ts}"]);
+
+function guardHostAuditEvents() {
+    if (!getToken()) return { path: '/login' }
+    return canViewHostAuditEvents() || { path: '/index' }
+}
 
 export const staticRouterMap = [
     {
@@ -91,10 +96,14 @@ export const staticRouterMap = [
                 name: hostAuditEventsRoute,
                 component: () => import('../views/security/linux-audit/events.vue'),
                 props: true,
-                beforeEnter: () => {
-                    if (!getToken()) return { path: '/login' }
-                    return canViewHostAuditEvents() || { path: '/index' }
-                },
+                beforeEnter: guardHostAuditEvents,
+            },
+            {
+                path: '/sys/security/linux-audit/hosts/:hostId/archive',
+                name: hostAuditArchiveRoute,
+                component: () => import('../views/security/linux-audit/archive.vue'),
+                props: true,
+                beforeEnter: guardHostAuditEvents,
             },
             {
                 path: linuxLoginPath,

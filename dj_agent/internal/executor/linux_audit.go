@@ -92,34 +92,37 @@ func parseAuditRequest(job protocol.Job) (auditRequest, error) {
 			if value != "command" {
 				return r, errors.New("unsupported Linux audit search rule type")
 			}
-			if value, present := job.Params["exec_watch"]; present {
-				if value != true || r.command {
-					return r, errors.New("invalid Linux audit execution watch search")
-				}
-				if value, present := job.Params["syscall_projection"]; present {
-					if value != true || r.command || r.execWatch {
-						return r, errors.New("invalid Linux syscall projection search")
-					}
-					r.syscallProjection = true
-					count++
-				}
-				r.execWatch = true
-				count++
-			}
 			r.command = true
 			count++
-			if preset, present := job.Params["preset"]; present {
-				r.commandPreset, _ = preset.(string)
-				if r.commandPreset != "user_exec" && r.commandPreset != "no_login_exec" {
-					return r, errors.New("unsupported Linux audit search command preset")
-				}
-				count++
+		}
+		if preset, present := job.Params["preset"]; present {
+			r.commandPreset, _ = preset.(string)
+			if !r.command || r.commandPreset != "user_exec" && r.commandPreset != "no_login_exec" {
+				return r, errors.New("unsupported Linux audit search command preset")
 			}
+			count++
+		}
+		if value, present := job.Params["exec_watch"]; present {
+			if value != true || r.command {
+				return r, errors.New("invalid Linux audit execution watch search")
+			}
+			r.execWatch = true
+			count++
+		}
+		if value, present := job.Params["syscall_projection"]; present {
+			if value != true || r.command || r.execWatch {
+				return r, errors.New("invalid Linux syscall projection search")
+			}
+			r.syscallProjection = true
+			count++
+		}
+		if len(job.Params) != count {
+			return r, errors.New("unexpected Linux audit search parameters")
 		}
 		var fromErr, toErr error
 		r.from, fromErr = parseAuditTime(job.Params["from"])
 		r.to, toErr = parseAuditTime(job.Params["to"])
-		if len(job.Params) != count || fromErr != nil || toErr != nil || !r.to.After(r.from) || r.to.Sub(r.from) > 24*time.Hour {
+		if fromErr != nil || toErr != nil || !r.to.After(r.from) || r.to.Sub(r.from) > 24*time.Hour {
 			return r, errors.New("Linux audit search requires an increasing RFC3339 UTC range of at most 24 hours")
 		}
 		// Target ausearch versions use glibc's C-locale %x (%m/%d/%y)
@@ -275,10 +278,12 @@ func (r *auditRequest) parsePermissionConfig(value any) bool {
 	if config["preset"] == "file_ownership" {
 		p, _ := config["path"].(string)
 		changes, _ := config["changes"].(string)
-		if len(config) != 3 || !validAuditPath(p) || (changes != "mode" && changes != "owner" && changes != "both") {
+		target, scoped := config["target_type"]
+		if !(len(config) == 3 && !scoped || len(config) == 4 && target == "file") ||
+			!validAuditPath(p) || (changes != "mode" && changes != "owner" && changes != "both") {
 			return false
 		}
-		r.path, r.directory, r.ownershipChanges = p, true, changes
+		r.path, r.directory, r.ownershipChanges = p, !scoped, changes
 		return true
 	}
 	targets, _ := config["targets"].([]any)

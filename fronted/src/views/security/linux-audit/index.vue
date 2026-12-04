@@ -56,10 +56,16 @@
             <template v-if="canInspect">
               <div class="audit-section-heading audit-binding-heading">
                 <h4>绑定主机（{{ record.assigned_hosts.length }}）</h4>
-                <a-button v-if="canDeploy && !record.archived" class="audit-rule-actions" @click="openHostTool('deploy', record)">创建绑定</a-button>
+                <a-space v-if="canDeploy && !record.archived" class="audit-rule-actions" wrap>
+                  <a-button v-if="record.assigned_hosts.length" :disabled="!selectedBindingHosts.length || batchUnbind.loading"
+                    :loading="batchUnbind.loading && batchUnbind.ruleId === record.id"
+                    @click="changeBinding(record, selectedBindingHosts, true, true)">批量解除绑定</a-button>
+                  <a-button @click="openHostTool('deploy', record)">创建绑定</a-button>
+                </a-space>
               </div>
               <a-table :columns="hostColumns" :data-source="record.assigned_hosts" row-key="id" size="small"
-                :scroll="{ x: 816 }" :pagination="false" :locale="{ emptyText: '此规则尚未绑定主机' }">
+                :row-selection="hostRowSelection" :scroll="{ x: hostRowSelection ? 864 : 816 }"
+                :pagination="false" :locale="{ emptyText: '此规则尚未绑定主机' }">
                 <template #bodyCell="{ column, record: host }">
                   <a-tag v-if="column.key === 'archive_sync_status'" :color="archiveSyncColors[host.archive_sync_status]">
                     {{ archiveSyncLabels[host.archive_sync_status] ?? '未同步' }}
@@ -71,18 +77,25 @@
                     <a-tooltip v-if="canDeploy && !record.archived" title="运行" placement="top">
                       <a-button size="small" :disabled="Boolean(bindingActions.get(bindingKey(record, host)))"
                         :loading="bindingActions.get(bindingKey(record, host)) === '重新下发'"
-                        @click="changeBinding(record, host, false)">重新下发</a-button>
+                        @click="changeBinding(record, [host], false)">重新下发</a-button>
                     </a-tooltip>
                     <a-tooltip v-if="canDeploy && !record.archived" title="取消" placement="top">
                       <a-button size="small" :disabled="Boolean(bindingActions.get(bindingKey(record, host)))"
                         :loading="bindingActions.get(bindingKey(record, host)) === '解除绑定'"
-                        @click="changeBinding(record, host, true)">
+                        @click="changeBinding(record, [host], true)">
                         {{ bindingActions.get(bindingKey(record, host)) === '解除绑定' ? '解除绑定中' : '解除绑定' }}
                       </a-button>
                     </a-tooltip>
                   </a-space>
                 </template>
               </a-table>
+              <div v-if="canDeploy && batchUnbind.ruleId === record.id && !batchUnbind.loading" class="audit-toolbar">
+                <a-alert show-icon :type="batchUnbind.failures.length ? (batchUnbind.succeeded ? 'warning' : 'error') : 'success'"
+                  :message="`批量解除绑定：成功 ${batchUnbind.succeeded} 台，失败 ${batchUnbind.failures.length} 台`" />
+                <ul v-if="batchUnbind.failures.length" class="audit-task-error">
+                  <li v-for="failure in batchUnbind.failures" :key="failure.id">{{ failure.target }}：{{ failure.error }}</li>
+                </ul>
+              </div>
             </template>
           </template>
           <a-empty v-else-if="!rules.state.loading" description="请选择审计规则" />
@@ -141,10 +154,19 @@
             <a-select v-model:value="form.targets" :options="accountOptions" mode="multiple" :disabled="!formEditable || saving"
               aria-label="审计目标" :getPopupContainer="getPopupContainer" />
           </a-form-item>
+          <a-form-item v-if="ownershipRule" label="目标类型" required>
+            <a-select v-model:value="form.ownershipTarget" :options="ownershipTargets" :disabled="!formEditable || saving"
+              aria-label="目标类型" :getPopupContainer="getPopupContainer" />
+          </a-form-item>
           <a-form-item v-if="hasWatchPath || ownershipRule" :label="pathLabel" required>
             <a-input v-model:value="form.path" :disabled="!formEditable || saving" :aria-label="pathLabel"
-              :placeholder="form.type === 'file' ? '/etc/ssh/sshd_config' : '/srv/app'" />
+              :placeholder="ownershipFile ? '/tmp/a.txt' : form.type === 'file' ? '/etc/ssh/sshd_config' : '/srv/app'" />
           </a-form-item>
+          <a-alert v-if="ownershipRule" type="info" show-icon class="audit-toolbar"
+            :message="ownershipFile ? '单文件只审计该文件的所选权限变更' : '目录树审计该目录下的所选权限变更'"
+            :description="ownershipFile
+              ? '目标主机上的文件必须已存在。支持 /tmp 下的普通文件，规则只在运行态生效。'
+              : '目标目录及各级父目录须归 root 所有，且组和其他用户不可写。/tmp 及其子目录不能用作目录树目标。'" />
           <a-form-item v-if="hasWatchPath" :label="accessLabel" required>
             <a-select v-model:value="form.permissions" :options="accessOptions" :disabled="!formEditable || saving" :aria-label="accessLabel"
               :getPopupContainer="getPopupContainer" />
@@ -236,7 +258,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import store from '@/store'
@@ -305,16 +327,33 @@ const commandOptions = auditOptions(commandPresets)
 const syscallArchitectureOptions = auditOptions(syscallArchitectures)
 const syscallSuccessOptions = auditOptions({ yes: '成功', no: '失败' })
 const ownershipOptions = auditOptions(ownershipChanges)
+const ownershipTargets = auditOptions({ file: '单文件', directory: '目录树' })
 const accountOptions = accountTargets.map(target => ({ value: target, label: target }))
 const hasWatchPath = computed(() => ['file', 'directory'].includes(form.type))
 const ownershipRule = computed(() => form.type === 'permission' && form.preset === 'file_ownership')
-const pathLabel = computed(() => form.type === 'file' ? '文件路径' : '目录路径')
+const ownershipFile = computed(() => ownershipRule.value && form.ownershipTarget === 'file')
+const pathLabel = computed(() => form.type === 'file' || ownershipFile.value ? '文件路径' : '目录路径')
 const accessLabel = computed(() => form.type === 'file' ? '文件审计权限' : '目录审计权限')
 const saving = ref(false)
 const saveError = ref('')
 const hostTool = ref(null)
 const bindingActions = reactive(new Map())
 const bindingKey = (rule, host) => `${rule.id}:${host.id}`
+const bindingTarget = (host) => host.ip ? `${host.name || `#${host.id}`}（${host.ip}）` : host.name || `#${host.id}`
+const selectedBindingIds = ref([])
+const batchUnbind = reactive({ ruleId: null, loading: false, succeeded: 0, failures: [] })
+watch(selectedId, () => { selectedBindingIds.value = [] }, { flush: 'sync' })
+const selectedBindingHosts = computed(() => (record.value?.assigned_hosts ?? []).filter(host =>
+  selectedBindingIds.value.includes(host.id) && !bindingActions.has(bindingKey(record.value, host))))
+const hostRowSelection = computed(() => {
+  const rule = record.value
+  if (!canDeploy.value || !rule?.assigned_hosts.length || rule.archived) return undefined
+  return {
+    selectedRowKeys: rule.assigned_hosts.filter(host => selectedBindingIds.value.includes(host.id)).map(host => host.id),
+    getCheckboxProps: (host) => ({ disabled: batchUnbind.loading || bindingActions.has(bindingKey(rule, host)) }),
+    onChange: (ids) => { selectedBindingIds.value = ids },
+  }
+})
 const archiveSync = reactive({ open: false, name: '', loading: false, error: '', results: [] })
 const archiveSettings = reactive({ rule: null, tier: undefined, saving: false, error: '' })
 const formEditable = computed(() => creating.value && canCreate.value)
@@ -500,31 +539,53 @@ async function syncArchive(rule) {
   }
 }
 
-function changeBinding(rule, host, revoke) {
-  const key = bindingKey(rule, host)
-  if (!canDeploy.value || rule.archived || bindingActions.has(key)) return
+function changeBinding(rule, hosts, revoke, batch = false) {
+  const keys = hosts.map(host => bindingKey(rule, host))
+  const canStart = () => canDeploy.value && !rule.archived && hosts.length > 0 &&
+    !(batch && batchUnbind.loading) && !keys.some(key => bindingActions.has(key))
+  if (!canStart()) return
   const action = revoke ? '解除绑定' : '重新下发'
-  const target = host.ip ? `${host.name}（${host.ip}）` : host.name
+  const title = batch ? `批量${action}` : action
+  const warning = '解除绑定会清理该规则在所选主机的本地归档副本，尚未入库的归档日志可能丢失。'
   const confirm = Modal.confirm({
-    centered: true, title: `确认${action}`, content: `规则：${auditRuleLabel(rule)}；主机：${target}` +
-      (revoke ? '。解除绑定会清理该规则在此主机的本地归档副本，尚未入库的归档日志可能丢失。' : ''),
+    centered: true, title: `确认${title}`,
+    content: batch ? h('div', [
+      h('p', `规则：${auditRuleLabel(rule)}；主机（${hosts.length} 台）：`),
+      h('ul', hosts.map(host => h('li', { key: host.id }, bindingTarget(host)))),
+      h('p', warning),
+    ]) : `规则：${auditRuleLabel(rule)}；主机：${bindingTarget(hosts[0])}${revoke ? `。${warning}` : ''}`,
     async onOk() {
-      if (bindingActions.has(key)) return
-      bindingActions.set(key, action)
-      confirm.update({ title: `${action}中`, cancelButtonProps: { disabled: true }, keyboard: false })
+      if (!canStart()) return
+      keys.forEach(key => bindingActions.set(key, action))
+      if (batch) Object.assign(batchUnbind, { ruleId: rule.id, loading: true, succeeded: 0, failures: [] })
+      confirm.update({ title: `${title}中`, cancelButtonProps: { disabled: true }, keyboard: false })
       try {
-        if (!canDeploy.value) throw new Error('没有操作权限')
         const run = revoke ? revokeAuditRule : applyAuditRule
-        const result = await run(rule.id, host.id, rule.version, rule.rule_type)
-        if (!(revoke ? ['revoked'] : ['applied', 'applied_runtime']).includes(result?.status)) throw new Error('未确认主机状态，请核对执行记录')
-        message.success(`${target}：${action}成功${result.status === 'applied_runtime' ? '（仅运行态）' : ''}`)
-      } catch (error) {
-        message.error(`${target}：${action}未完成。${auditError(error, '请检查执行记录')}`)
+        const failures = []
+        // Reuse the per-host verified revoke, continuing only after each host's result.
+        for (const host of hosts) {
+          const target = bindingTarget(host)
+          try {
+            if (!canDeploy.value) throw new Error('没有操作权限')
+            const result = await run(rule.id, host.id, rule.version, rule.rule_type)
+            if (!(revoke ? ['revoked'] : ['applied', 'applied_runtime']).includes(result?.status)) throw new Error('未确认主机状态，请核对执行记录')
+            if (!batch) message.success(`${target}：${action}成功${result.status === 'applied_runtime' ? '（仅运行态）' : ''}`)
+          } catch (error) {
+            const detail = auditError(error, '请检查执行记录')
+            if (batch) failures.push({ id: host.id, target, error: detail })
+            else message.error(`${target}：${action}未完成。${detail}`)
+          }
+        }
+        if (batch) {
+          Object.assign(batchUnbind, { succeeded: hosts.length - failures.length, failures })
+          if (selectedId.value === rule.id) selectedBindingIds.value = failures.map(({ id }) => id)
+        }
       } finally {
         try {
           await loadRules()
         } finally {
-          bindingActions.delete(key)
+          keys.forEach(key => bindingActions.delete(key))
+          if (batch) batchUnbind.loading = false
         }
       }
     },

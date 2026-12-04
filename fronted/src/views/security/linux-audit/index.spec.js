@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import dayjs from 'dayjs'
 import LinuxAudit from './index.vue'
 import HostAuditEvents from './events.vue'
+import HostAuditArchive from './archive.vue'
 import HostAuditDialog from './HostAuditDialog.vue'
 import store from '@/store'
 import * as api from '@/api/linuxAudit'
@@ -10,7 +11,7 @@ import { getHostById, getHostList } from '@/api/assets/host'
 import { checkPermission } from '@/directives/permission/permission'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { Form, Menu, Modal, message } from 'ant-design-vue'
-import { useRouter } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 
 vi.mock('@/api/linuxAudit', () => ({
   listAuditRules: vi.fn(), getAuditRule: vi.fn(), createAuditRule: vi.fn(), updateAuditArchiveTier: vi.fn(),
@@ -20,7 +21,7 @@ vi.mock('@/api/linuxAudit', () => ({
   auditResponseData: vi.fn(async (response) => (await response).data.data),
 }))
 vi.mock('@/api/assets/host', () => ({ getHostList: vi.fn(), getHostById: vi.fn() }))
-vi.mock('vue-router', () => ({ useRouter: vi.fn(), RouterLink: { template: '<a><slot /></a>' } }))
+vi.mock('vue-router', () => ({ useRouter: vi.fn(), RouterLink: { props: ['to'], template: '<a><slot /></a>' } }))
 vi.mock('@/directives/permission/permission', () => ({ checkPermission: vi.fn() }))
 vi.mock('@/util/deleteConfirm', () => ({ openDeleteConfirm: vi.fn() }))
 vi.mock('ant-design-vue', async () => ({
@@ -45,7 +46,7 @@ const select = {
 }
 const rangePicker = { props: { value: Array, showTime: Object, presets: Array }, emits: ['update:value', 'openChange'], template: '<div />' }
 const table = {
-  props: ['dataSource', 'columns', 'pagination', 'rowKey'],
+  props: ['dataSource', 'columns', 'pagination', 'rowKey', 'rowSelection'],
   emits: ['change'],
   template: `<div><div v-for="(row, index) in dataSource" :key="index">
     {{ row.name }} {{ row.ip }}
@@ -257,6 +258,7 @@ describe('Linux 审计规则', () => {
     ['command', 'no_login_exec', { preset: 'no_login_exec' }],
     ['permission', 'account_config', { preset: 'account_config', targets: ['/etc/passwd', '/etc/sudoers.d'] }],
     ['permission', 'file_ownership', { preset: 'file_ownership', path: '/srv/app', changes: 'owner' }],
+    ['permission', 'file_ownership', { preset: 'file_ownership', path: '/tmp/a.txt', changes: 'mode', target_type: 'file' }],
   ])('新增 %s %s 只提交该类型的规则配置', async (type, preset, config) => {
     api.createAuditRule.mockResolvedValue({})
     const wrapper = mountView()
@@ -266,7 +268,8 @@ describe('Linux 审计规则', () => {
     await wrapper.find('[aria-label="文件路径"]').setValue('/not-used')
     await wrapper.find('[aria-label="规则类型"]').setValue(type)
     if (preset) await wrapper.find(`[aria-label="${type === 'command' ? '命令' : '权限'}审计预设"]`).setValue(preset)
-    if (config.path) await wrapper.find('[aria-label="目录路径"]').setValue(config.path)
+    if (config.target_type) await wrapper.find('[aria-label="目标类型"]').setValue(config.target_type)
+    if (config.path) await wrapper.find(`[aria-label="${config.target_type === 'file' ? '文件' : '目录'}路径"]`).setValue(config.path)
     else expect(wrapper.find('[aria-label="文件路径"]').exists()).toBe(false)
     if (config.permissions) await wrapper.find('[aria-label="目录审计权限"]').setValue(config.permissions)
     if (config.targets) {
@@ -376,6 +379,7 @@ describe('Linux 审计规则', () => {
     const rows = wrapper.findComponent(table)
     expect(rows.text()).not.toContain('重新下发')
     expect(rows.text()).not.toContain('解除绑定')
+    expect(wrapper.findComponent(table).props('rowSelection')).toBeUndefined()
     await rows.findAll('button').filter(el => el.text() === '查看日志')[1].trigger('click')
     await flushPromises()
     expect(push).toHaveBeenCalledWith({ name: '主机审计日志', params: { ruleId: active.id, hostId: 8, auditKey: active.key } })
@@ -409,6 +413,9 @@ describe('Linux 审计规则', () => {
     const wrapper = mountView(HostAuditEvents, { ruleId: '4', hostId: '8', auditKey: historicalKey })
     await flushPromises()
     expect(wrapper.text()).toContain('node-08（10.0.0.8）')
+    const archiveLink = wrapper.findAllComponents(RouterLink).find(link => link.text() === '查询本机跨规则归档')
+    expect(archiveLink?.props('to')).toEqual({ name: '主机跨规则归档', params: { hostId: '8' } })
+    expect(wrapper.find('[aria-label="来源"] option[value="combined"]').exists()).toBe(false)
     expect(wrapper.find('[data-title="主机审计日志"]').exists()).toBe(false)
     expect(api.queryAuditEvents).toHaveBeenCalledTimes(1)
     expect(api.queryAuditEvents).toHaveBeenCalledWith(8, expect.objectContaining({ key: historicalKey }))
@@ -416,9 +423,12 @@ describe('Linux 审计规则', () => {
     wrapper.unmount()
   })
 
-  it('直接打开日志页也不能绕过日志查看权限', async () => {
+  it.each([
+    { ruleId: '4', hostId: '8', auditKey: historicalKey },
+    { hostId: '8', combined: true },
+  ])('直接打开日志页也不能绕过日志查看权限（%j）', async (props) => {
     grant(['view'])
-    const wrapper = mountView(HostAuditEvents, { ruleId: '4', hostId: '8', auditKey: historicalKey })
+    const wrapper = mountView(HostAuditEvents, props)
     await flushPromises()
     expect(wrapper.find('a-alert-stub').attributes('message')).toContain('没有主机审计日志查看权限')
     expect(api.getAuditRule).not.toHaveBeenCalled()
@@ -498,6 +508,7 @@ describe('主机审计', () => {
     api.queryAuditEvents.mockResolvedValue({ output: '本机记录', events: [] })
     const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: { ...active, archive_tier: '7d' }, targetHost: { id: 8 } })
     await flushPromises()
+    expect(wrapper.find('[aria-label="来源"] option[value="archive"]').text()).toBe('归档')
     expect(api.queryAuditEvents).not.toHaveBeenCalled()
     expect(api.queryAuditArchiveEvents).toHaveBeenCalledTimes(1)
     const [hostId, { key, from, to }] = api.queryAuditArchiveEvents.mock.calls[0]
@@ -528,15 +539,11 @@ describe('主机审计', () => {
   })
 
   it('归档翻页固定时间窗，原文只在点击时单独加载', async () => {
-    api.queryAuditEvents.mockResolvedValue({ output: '本机记录', events: [] })
     api.queryAuditArchiveEvents
       .mockResolvedValueOnce({ events: [archivedEvent], next_cursor: 'cursor-2' })
       .mockResolvedValueOnce({ output: '归档记录' })
       .mockResolvedValueOnce({ events: [], next_cursor: '' })
-    const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: active, targetHost: { id: 8 } })
-    await flushPromises()
-    await wrapper.find('[aria-label="来源"]').setValue('archive')
-    await wrapper.find('form').trigger('submit')
+    const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: { ...active, archive_tier: '7d' }, targetHost: { id: 8 } })
     await flushPromises()
     const [host, params] = api.queryAuditArchiveEvents.mock.calls[0]
     expect([host, params.key]).toEqual([8, active.key])
@@ -557,7 +564,11 @@ describe('主机审计', () => {
     const { euid, ...historicalCommand } = { ...command, id: '1796267494.081:375856518' }
     api.queryAuditEvents.mockResolvedValue({ events: [command] })
     api.queryAuditArchiveEvents.mockResolvedValue({ events: [command, historicalCommand], next_cursor: '' })
-    const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: { ...active, rule_type: 'command' }, targetHost: { id: 8 } })
+    const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: { ...active, rule_type: 'command', archive_tier: '7d' },
+      targetHost: { id: 8 } })
+    await flushPromises()
+    await wrapper.find('[aria-label="来源"]').setValue('local')
+    await wrapper.find('form').trigger('submit')
     await flushPromises()
     const render = (field, text) => wrapper.findComponent(table).props('columns').find(col => col.dataIndex === field)
       .customRender({ text, record: command })
@@ -577,26 +588,34 @@ describe('主机审计', () => {
     wrapper.unmount()
   })
 
-  it('跨规则归档校验键并固定翻页范围，同编号的不同规则行有独立身份且不读取原文', async () => {
+  it('独立跨规则归档页只加载主机，校验键并固定翻页范围，不读取原文', async () => {
+    grant(['view', 'events'])
     const commandKey = 'dj222222222222222222222222'
     const command = { id: archivedEvent.id, time: archivedEvent.time, auid: 0, euid: 0, pid: 7, syscall: 'execve', success: true }
     const directory = { ...archivedEvent, directory: { action: 'rename', incomplete: true,
       path_records: [{ path: '/tmp/old', role: 'source' }, { path: '/tmp/new', role: 'destination' }] } }
     api.queryAuditEvents.mockResolvedValue({ output: '', events: [] })
+    getHostById.mockResolvedValue({ data: { data: { id: 8, instance_name: 'node-08' } } })
     api.queryAuditArchiveEvents.mockResolvedValueOnce({ events: [
       { key: historicalKey, rule_type: 'directory', summary: directory }, { key: commandKey, rule_type: 'command', command },
     ], next_cursor: 'next' }).mockResolvedValueOnce({ events: [], next_cursor: '' })
-    const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: { ...active, key: historicalKey }, targetHost: { id: 8 } })
+    const wrapper = mountView(HostAuditArchive, { hostId: '8' })
     await flushPromises()
-    await wrapper.find('[aria-label="来源"]').setValue('combined')
+    expect(wrapper.text()).toContain('node-08')
+    expect(wrapper.find('[aria-label="来源"]').exists()).toBe(false)
+    expect(api.getAuditRule).not.toHaveBeenCalled()
+    expect(api.queryAuditEvents).not.toHaveBeenCalled()
+    expect(api.queryAuditArchiveEvents).not.toHaveBeenCalled()
     const keys = wrapper.find('[aria-label="跨规则归档审计键"]')
+    expect(keys.element.value).toBe('')
     await keys.setValue(`${historicalKey}, ${historicalKey}`)
     await wrapper.find('form').trigger('submit')
     expect(api.queryAuditArchiveEvents).not.toHaveBeenCalled()
     await keys.setValue(`${historicalKey}, ${commandKey}`)
     await wrapper.find('form').trigger('submit')
     await flushPromises()
-    const [, params] = api.queryAuditArchiveEvents.mock.lastCall
+    const [host, params] = api.queryAuditArchiveEvents.mock.lastCall
+    expect(host).toBe(8)
     expect(params).toEqual({ keys: [historicalKey, commandKey], from: expect.any(String), to: expect.any(String) })
     const results = wrapper.findComponent(table)
     const [directoryRow, commandRow] = results.props('dataSource')
@@ -634,6 +653,7 @@ describe('主机审计', () => {
     api.queryAuditEvents.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve }))
     const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: archived, targetHost: { id: 7 } })
     await flushPromises()
+    expect(wrapper.find('[aria-label="来源"] option[value="archive"]').exists()).toBe(false)
     const [target, params] = api.queryAuditEvents.mock.calls[0]
     expect(target).toBe(7)
     expect(params.key).toBe(archived.key)
@@ -667,6 +687,30 @@ describe('主机审计', () => {
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     expect(wrapper.find('a-alert-stub').exists()).toBe(false)
+    expect(wrapper.text()).toContain('没有匹配的本机审计日志')
+    wrapper.unmount()
+  })
+
+  it('本机超限时保留日志行并提示，超限无行不显示为无匹配，重新查询后清除提示', async () => {
+    const events = [{ id: '1795737600.001:7', exe: '/usr/bin/uname' }]
+    api.queryAuditEvents
+      .mockResolvedValueOnce({ output: '完整事件', events, truncated: true })
+      .mockResolvedValueOnce({ output: '', events: [], truncated: true })
+      .mockResolvedValueOnce({ output: '', events: [], truncated: false })
+    const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: active, targetHost: { id: 7 } })
+    await flushPromises()
+    expect(wrapper.findComponent(table).props('dataSource')).toEqual(events)
+    const warning = () => wrapper.find('a-alert-stub[type="warning"]')
+    expect(warning().attributes('description')).toContain('仅显示部分结果')
+
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(warning().attributes('description')).toContain('没有可显示的事件')
+    expect(wrapper.text()).not.toContain('没有匹配的本机审计日志')
+
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(warning().exists()).toBe(false)
     expect(wrapper.text()).toContain('没有匹配的本机审计日志')
     wrapper.unmount()
   })
@@ -760,6 +804,67 @@ describe('主机审计', () => {
     expect(deployer.findAll('a-alert-stub')[1].attributes('message')).toContain(notice)
     expect(deployer.text()).toContain('完成')
     deployer.unmount()
+  })
+
+  it('所选主机时钟偏差只提示，不禁止绑定', async () => {
+    getHostList.mockResolvedValueOnce({ data: { data: { totalPages: 1, results: [
+      { id: 7, instance_name: 'node-07', agent_online: true, agent_clock: { status: 'critical', offset_ms: 27000 } },
+      { id: 8, instance_name: 'node-08', agent_online: true, agent_clock: null },
+    ] } } })
+    api.applyAuditRule.mockResolvedValueOnce({ status: 'applied_runtime' })
+    const deployer = mountView(HostAuditDialog, { mode: 'deploy', rule: { ...active, assigned_hosts: [] } })
+    try {
+      await flushPromises()
+      await deployer.find('select').setValue(['8'])
+      expect(deployer.find('a-alert-stub').exists()).toBe(false)
+      await deployer.find('select').setValue(['7'])
+      expect(deployer.find('a-alert-stub').attributes('description')).toContain('node-07：时钟快 27 秒')
+      await click(deployer, '确认绑定')
+      await Modal.confirm.mock.lastCall[0].onOk()
+      expect(api.applyAuditRule).toHaveBeenCalledWith(active.id, 7, active.version, active.rule_type)
+    } finally {
+      deployer.unmount()
+    }
+  })
+
+  it('批量解除绑定逐台处理，失败后仍继续，并保留失败主机供重试', async () => {
+    let failRevoke
+    const [first, second] = active.assigned_hosts
+    api.listAuditRules
+      .mockResolvedValueOnce({ results: [active], count: 1 })
+      .mockResolvedValueOnce({ results: [{ ...active, assigned_hosts: [first] }], count: 1 })
+    api.revokeAuditRule
+      .mockReturnValueOnce(new Promise((_, reject) => { failRevoke = reject }))
+      .mockResolvedValueOnce({ status: 'revoked' })
+    Modal.confirm.mockReturnValue({ update: vi.fn() })
+    const wrapper = mountView()
+    await flushPromises()
+    const batchButton = () => wrapper.findAll('button').find(button => button.text() === '批量解除绑定')
+    expect(batchButton().attributes('disabled')).toBeDefined()
+    wrapper.findComponent(table).props('rowSelection').onChange([first.id, second.id])
+    await wrapper.vm.$nextTick()
+    await click(wrapper, '批量解除绑定')
+    expect(api.revokeAuditRule).not.toHaveBeenCalled()
+    const { content, onOk } = Modal.confirm.mock.lastCall[0]
+    expect(content.children[1].children.map(item => item.children)).toEqual([
+      'node-07（10.0.0.7）', 'node-08',
+    ])
+    const request = onOk()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.findAll('button').filter(button => button.text() === '解除绑定中')).toHaveLength(2)
+    await onOk()
+    expect(api.revokeAuditRule).toHaveBeenCalledTimes(1)
+    failRevoke(new Error('主机不可达'))
+    await request
+    expect(api.revokeAuditRule.mock.calls).toEqual([
+      [active.id, first.id, active.version, active.rule_type],
+      [active.id, second.id, active.version, active.rule_type],
+    ])
+    expect(api.listAuditRules).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('a-alert-stub').attributes('message')).toContain('成功 1 台，失败 1 台')
+    expect(wrapper.text()).toContain('node-07（10.0.0.7）：主机不可达')
+    expect(wrapper.findComponent(table).props('rowSelection').selectedRowKeys).toEqual([first.id])
+    wrapper.unmount()
   })
 
   it('已绑定主机不再可选，从对应行解除绑定不需要选择主机', async () => {

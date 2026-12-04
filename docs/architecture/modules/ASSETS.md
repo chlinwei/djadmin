@@ -80,6 +80,7 @@ flowchart TD
 Agent 安装包信息仅在打开安装/更新或包管理弹窗时加载，主机列表挂载时不预取管理数据，
 避免只有主机查看权限的用户触发要求 `assets:hosts:update` 的包管理查询。
 主机列表 `GET /assets/hosts/` 遵循共享分页规则，不截断请求的每页条数；页面的最大分页选项为 50。
+Agent 在线状态来自当前长连接。「时钟异常」筛选使用 `agent_status=clock_abnormal`，先按近期测量的 `warning` / `critical` 状态筛选再分页。列表直接读取连接中的测量结果，不发起探测。`agent_clock` 返回带符号偏移量 `offset_ms`（正数表示 Agent 快）、`rtt_ms`、UTC 测量时间 `measured_at` 和 `status`；无近期有效样本为 `null`，在线主机显示「时钟未测」而不是「正常」。只读角色可随主机列表查看，不需要 Agent 管理权限。
 底部总数覆盖全部匹配项，表头全选只选择当前页返回的主机。
 
 ### 主机分组

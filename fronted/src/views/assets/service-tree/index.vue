@@ -31,8 +31,8 @@
               <span>&nbsp;新增逻辑服务</span>
             </a-button>
           </a-tooltip>
-          <a-tooltip title="刷新">
-            <a-button type="primary" ghost :loading="refreshing" @click="refreshServiceTree">
+          <a-tooltip :title="canCheckRuntime ? '刷新并检查当前范围运行状态' : '刷新已保存的状态'">
+            <a-button type="primary" ghost :loading="refreshing" @click="refreshServiceTree({ checkRuntime: canCheckRuntime })">
               <ReloadOutlined />
               <span>刷新</span>
             </a-button>
@@ -128,6 +128,7 @@ const ServiceDependencyWorkspace = defineAsyncComponent({
 const activePanel = ref('info')
 const dependencyWorkspaceRef = ref(null)
 const canViewDependencies = computed(() => checkPermission('assets:applications:view'))
+const canCheckRuntime = computed(() => canViewDependencies.value && checkPermission('assets:applications:update'))
 const serviceScope = ref({ nodeType: 'all', nodeTitle: '全部业务' })
 const hostSnapshots = ref([])
 const serviceTreeRef = ref(null)
@@ -228,14 +229,15 @@ function destroyCharts() {
   deploymentPieChart = null
 }
 
-async function refreshServiceTree() {
+async function refreshServiceTree({ checkRuntime = false } = {}) {
+  if (refreshing.value && checkRuntime) return
   refreshing.value = true
   try {
     await Promise.all([
       serviceTreeRef.value?.refresh(),
       activePanel.value === 'dependencies'
         ? dependencyWorkspaceRef.value?.refresh()
-        : nodeContentRef.value?.refresh(),
+        : checkRuntime ? nodeContentRef.value?.refresh({ checkRuntime }) : nodeContentRef.value?.refresh(),
     ])
   } finally {
     refreshing.value = false

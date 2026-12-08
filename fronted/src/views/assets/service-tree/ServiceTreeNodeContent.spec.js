@@ -12,6 +12,7 @@ vi.mock('@/api/assets/application', () => ({
   getApplicationServiceList: vi.fn(),
   getApplicationDeploymentList: vi.fn(),
   getApplicationDeployment: vi.fn(),
+  getApplicationDeploymentTemplate: vi.fn(),
   getApplicationServiceLogConfig: vi.fn(),
   refreshApplicationDeploymentRuntimeStatus: vi.fn(),
 }))
@@ -83,6 +84,7 @@ describe('ServiceTreeNodeContent', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    applicationApi.getApplicationDeploymentTemplate.mockResolvedValue({ data: { data: { control_type: 'systemd' } } })
     store.state.user.timezone = 'Asia/Shanghai'
     store.state.perms = ['assets:hosts:execute', 'assets:service-tree:manage', 'assets:service-tree:view', 'assets:applications:view', 'assets:applications:create', 'assets:applications:delete']
     store.state.role_codes = ['operator']
@@ -281,6 +283,50 @@ describe('ServiceTreeNodeContent', () => {
     expect(wrapper.text()).toContain('/data')
     // 按钮已改为图标形态（tooltip 提供文字说明），断言按钮容器存在。
     expect(wrapper.find('.host-info-section button').exists()).toBe(true)
+  })
+
+  it.each([
+    [{ control_type: 'docker', docker_config: { container_name: 'mysql-prod', expected_image: 'mysql', expected_image_tag: '8.0' } }, 'mysql-prod'],
+    [{ control_type: 'docker_compose', compose_config: { project_name: 'orders', service_name: 'orders-db', expected_image: 'mysql', expected_image_tag: '8.0' } }, 'orders-db'],
+  ])('separates container configuration from host resources (%j)', async (template, targetName) => {
+    applicationApi.getApplicationDeployment.mockResolvedValue({ data: { data: {
+      id: 31, instance_name: '部署实例别名', host: 31, host_ip: '10.0.0.1',
+      application_service_ids: [21, 22], runtime_status: 'running',
+      container_runtime: [
+        { id: 'abcdef012345', name: 'mysql-1', image: 'mysql:8.0.25', state: 'running', health: 'unhealthy',
+          started_at: '2026-12-08T01:00:00Z', restart_count: 2, ports: { '3306/tcp': [{ HostIp: '::', HostPort: '3304' }] } },
+        { id: 'abcdef012346', name: 'mysql-2', image: 'mysql:8.0.25', state: 'exited', health: null, ports: {} },
+      ],
+    } } })
+    applicationApi.getApplicationService.mockResolvedValueOnce({ data: { data: { deployment_template: 15 } } })
+    applicationApi.getApplicationDeploymentTemplate.mockResolvedValueOnce({ data: { data: template } })
+    const wrapper = mount(ServiceTreeNodeContent, {
+      props: { scope: { nodeType: 'deployment', deploymentId: 31, applicationServiceId: 22 } },
+      global: { plugins: [Antd] },
+    })
+    try {
+      await flushPromises()
+      expect(applicationApi.getApplicationService).toHaveBeenCalledWith(22)
+      expect(applicationApi.getApplicationDeploymentTemplate).toHaveBeenCalledWith(15)
+      expect(wrapper.get('.node-content-kicker').text()).toBe('容器实例')
+      const summary = wrapper.get('.node-summary')
+      expect(summary.text()).toContain(targetName)
+      expect(summary.text()).toContain('期望镜像')
+      expect(summary.text()).toContain('8.0')
+      const runtime = wrapper.get('.container-runtime')
+      expect(runtime.text()).toContain('mysql:8.0.25')
+      expect(runtime.text()).toContain('不健康')
+      expect(runtime.text()).toContain('未配置健康检查')
+      expect(runtime.text()).toContain('[::]:3304 → 3306/tcp')
+      expect(runtime.text()).toContain('2026-12-08T01:00:00Z @ Asia/Shanghai')
+      expect(summary.text()).not.toContain('宿主机信息（整机）')
+      const host = wrapper.get('.host-info-section')
+      expect(host.text()).toContain('宿主机信息（整机）')
+      expect(host.text()).toContain('32 GB')
+      expect(host.get('button[aria-label="打开宿主机 WebSSH"]').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('renders project and environment node types used when the tree groups by project', async () => {

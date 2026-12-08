@@ -125,16 +125,31 @@ func TestSSHLoginRequiresCanonicalModuleLoader(t *testing.T) {
 	}
 }
 
+func TestSSHLoginLogPathsAllowMissingFilesButRejectNonRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth.log")
+	secure := filepath.Join(dir, "secure")
+	if err := checkSSHLoginLogPaths(auth, secure); err != nil {
+		t.Fatalf("both authentication logs may be absent at enable time: %v", err)
+	}
+	if err := os.Mkdir(secure, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSSHLoginLogPaths(auth, secure); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("directory at the authentication log path must be rejected: %v", err)
+	}
+}
+
 func TestSSHLoginModulePathsUseExistingOverlapCheck(t *testing.T) {
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
-	if err := os.WriteFile(auth, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	module := sshLoginConflictInput(dir)
 	module.Content = strings.NewReplacer("/var/log/auth.log", auth, "/var/log/secure", filepath.Join(dir, "secure")).Replace(module.Content)
 	if _, err := checkFilebeatPaths(t.Context(), []filebeatConfigFile{module}); err != nil {
-		t.Fatalf("one missing distro log should not prevent collection: %v", err)
+		t.Fatalf("both missing distro logs should not prevent collection: %v", err)
+	}
+	if err := os.WriteFile(auth, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	ordinary := filebeatConfigFile{Path: filepath.Join(dir, "business.yml"),
 		Content: "- type: filestream\n  id: business\n  paths: [" + yamlQuote(filepath.Join(dir, "*.log")) + "]\n"}

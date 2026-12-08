@@ -645,8 +645,8 @@ func (s *Service) ListHosts(ctx context.Context, search string, groupID, environ
 	return result, count, translate(err)
 }
 
-func (s *Service) HostStatistics(ctx context.Context) (HostStatistics, error) {
-	summary, rows, err := s.repository.HostStatistics(ctx)
+func (s *Service) HostStatistics(ctx context.Context, groupID, environmentID int64, isOnline func(string) bool) (HostStatistics, error) {
+	summary, rows, err := s.repository.HostStatistics(ctx, groupID, environmentID)
 	if err != nil {
 		return HostStatistics{}, translate(err)
 	}
@@ -684,7 +684,63 @@ func (s *Service) HostStatistics(ctx context.Context) (HostStatistics, error) {
 	sortHostStatisticsItems(statistics.Kernels)
 	sortHostStatisticsItems(statistics.Architectures)
 	sortHostStatisticsItems(statistics.AgentVersions)
+	statusRows, err := s.repository.queries.ListHostStatisticsStatus(ctx)
+	if err != nil {
+		return HostStatistics{}, translate(err)
+	}
+	statistics.AgentStatus = map[string]int64{"online": 0, "disconnected": 0, "never_connected": 0}
+	statistics.CollectionStatus = map[string]int64{"collected": 0, "failed": 0, "never_collected": 0}
+	groups, environments := map[int64]string{}, map[int64]string{}
+	for _, row := range statusRows {
+		if row.GroupID.Valid {
+			groups[row.GroupID.Int64] = row.GroupName
+		}
+		if row.EnvironmentID.Valid {
+			environments[row.EnvironmentID.Int64] = row.EnvironmentName
+		}
+		if (groupID != 0 && row.GroupID.Int64 != groupID) || (environmentID != 0 && row.EnvironmentID.Int64 != environmentID) {
+			continue
+		}
+		statistics.AgentStatus[hostAgentStatus(isOnline(strings.TrimSpace(row.InstanceName.String)), row.AgentOnlineTime.Valid)]++
+		statistics.CollectionStatus[hostCollectionStatus(row.CollectStatus, row.CollectTime.Valid)]++
+	}
+	statistics.Groups = hostStatisticsOptions(groups)
+	statistics.Environments = hostStatisticsOptions(environments)
 	return statistics, nil
+}
+
+func hostAgentStatus(online, seen bool) string {
+	if online {
+		return "online"
+	}
+	if seen {
+		return "disconnected"
+	}
+	return "never_connected"
+}
+
+func hostCollectionStatus(status string, collected bool) string {
+	if status == "failed" {
+		return "failed"
+	}
+	if collected {
+		return "collected"
+	}
+	return "never_collected"
+}
+
+func hostStatisticsOptions(names map[int64]string) []HostStatisticsOption {
+	options := make([]HostStatisticsOption, 0, len(names))
+	for id, name := range names {
+		options = append(options, HostStatisticsOption{ID: id, Name: name})
+	}
+	sort.Slice(options, func(i, j int) bool {
+		if options[i].Name == options[j].Name {
+			return options[i].ID < options[j].ID
+		}
+		return options[i].Name < options[j].Name
+	})
+	return options
 }
 
 func hostStatisticsString(value any) string {

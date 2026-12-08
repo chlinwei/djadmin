@@ -142,6 +142,7 @@ import * as hostGroupApi from '@/api/assets/hostgroup/index.js'
 import store from '@/store'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { Button, Col, Empty, Input, RadioButton, RadioGroup, Row, Spin, Table, Tooltip, message } from 'ant-design-vue'
+import { useRoute } from 'vue-router'
 import permission from '@/directives/permission'
 import HostPage from './index.vue'
 import BatchLoginSettings from './components/BatchLoginSettings.vue'
@@ -434,6 +435,41 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
       expect(wrapper.vm.$.setupState.pagination.total).toBe(21)
     } finally {
       wrapper.unmount()
+    }
+  })
+
+  it.each(['online', 'offline'])('统计下钻 %s 复用状态筛选，保留分页范围且不自动采集', async (agentStatus) => {
+    const route = useRoute()
+    route.query = { environment: '9', group_id: '3', agent_status: agentStatus }
+    hostApi.getHostList.mockResolvedValueOnce({ data: { code: 200, data: {
+      results: [{ id: 7, agent_online: agentStatus === 'online', environment_name: '生产' }], count: 21,
+    } } })
+    const wrapper = mount(HostPage, {
+      global: {
+        components: { AButton: Button, ACol: Col, ARow: Row, ASpin: Spin, ATable: Table, ATooltip: Tooltip,
+          AEmpty: Empty, ARadioButton: RadioButton, ARadioGroup: RadioGroup },
+        stubs: { Dialog: true, FontAwesomeIcon: true },
+        directives: { permission: () => {} },
+      },
+    })
+    try {
+      await flushPromises()
+      const scope = { environment: 9, group_id: 3, agent_status: agentStatus }
+      const state = wrapper.vm.$.setupState
+      expect(hostApi.getHostList).toHaveBeenLastCalledWith(expect.objectContaining({ ...scope, page: 1 }))
+      expect(wrapper.get(`input[value="${agentStatus}"]`).element.checked).toBe(true)
+      expect(state.pagination.total).toBe(21)
+      await state.handleTableChange({ current: 2, pageSize: 10 }, {}, {})
+      expect(hostApi.getHostList).toHaveBeenLastCalledWith(expect.objectContaining({ ...scope, page: 2 }))
+      await wrapper.get('input[value="all"]').setValue(true)
+      await flushPromises()
+      const [params] = hostApi.getHostList.mock.lastCall
+      expect(params).toMatchObject({ environment: 9, group_id: 3, page: 1 })
+      expect(params).not.toHaveProperty('agent_status')
+      expect(hostApi.batchRefreshHostInfo).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      route.query = {}
     }
   })
 

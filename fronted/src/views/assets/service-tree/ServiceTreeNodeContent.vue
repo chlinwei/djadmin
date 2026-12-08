@@ -9,7 +9,7 @@
     </a-breadcrumb>
     <header class="node-content-header">
       <div>
-        <div class="node-content-kicker">{{ levelLabel }}</div>
+        <div class="node-content-kicker">{{ containerTarget?.typeLabel || levelLabel }}</div>
         <h2>{{ scope.nodeTitle || '全部业务' }}</h2>
       </div>
       <a-space>
@@ -87,7 +87,16 @@
 
       <a-descriptions v-else-if="scope.nodeType === 'deployment' && detail" bordered :column="{ xs: 1, sm: 2 }" size="small" class="node-summary">
         <a-descriptions-item label="实例名称">{{ detail.instance_name }}</a-descriptions-item>
-        <a-descriptions-item label="主机">{{ deploymentHostName(detail) }}（{{ detail.host_ip || '-' }}）</a-descriptions-item>
+        <template v-if="containerTarget">
+          <a-descriptions-item label="控制类型">{{ containerTarget.controlLabel }}</a-descriptions-item>
+          <a-descriptions-item v-if="containerTarget.compose" label="Compose 项目">{{ containerTarget.config?.project_name || '未配置' }}</a-descriptions-item>
+          <a-descriptions-item :label="containerTarget.compose ? 'Compose 服务' : '容器名称'">
+            {{ (containerTarget.compose ? containerTarget.config?.service_name : containerTarget.config?.container_name) || '未配置' }}
+          </a-descriptions-item>
+          <a-descriptions-item label="期望镜像">{{ containerTarget.config?.expected_image || '未配置' }}</a-descriptions-item>
+          <a-descriptions-item label="期望 Tag">{{ containerTarget.config?.expected_image_tag || '未配置' }}</a-descriptions-item>
+        </template>
+        <a-descriptions-item :label="containerTarget ? '宿主机' : '主机'">{{ deploymentHostName(detail) }}（{{ detail.host_ip || '-' }}）</a-descriptions-item>
         <a-descriptions-item label="运行状态">
           <a-tooltip v-if="detail.runtime_status_output" :title="detail.runtime_status_output" placement="top">
             <a-badge :status="displayRuntimeStatus(detail).status" :text="displayRuntimeStatus(detail).label" />
@@ -98,15 +107,34 @@
         <a-descriptions-item v-if="detail.cluster_type === 'ha'" label="主备状态">{{ haRoleLabels[detail.ha_role] || '未知' }}</a-descriptions-item>
         <a-descriptions-item label="备注">{{ detail.remark || '-' }}</a-descriptions-item>
       </a-descriptions>
+      <a-alert v-if="scope.nodeType === 'deployment' && deploymentTemplateError" type="warning" show-icon
+        message="部署模板读取失败" :description="deploymentTemplateError" class="node-summary" />
+
+      <section v-if="scope.nodeType === 'deployment' && detail && containerTarget" class="node-summary container-runtime">
+        <div class="child-section-title"><span>容器实际信息</span></div>
+        <template v-if="detail.container_runtime?.length">
+          <a-descriptions v-for="container in detail.container_runtime" :key="container.id" bordered :column="{ xs: 1, sm: 2 }" size="small">
+            <a-descriptions-item label="容器">{{ container.name }}（{{ container.id.slice(0, 12) }}）</a-descriptions-item>
+            <a-descriptions-item label="实际镜像">{{ container.image || '-' }}</a-descriptions-item>
+            <a-descriptions-item label="容器状态">{{ containerStateLabels[container.state] || container.state }}</a-descriptions-item>
+            <a-descriptions-item label="健康检查">{{ container.health === null ? '未配置健康检查' : (containerHealthLabels[container.health] || '未知') }}</a-descriptions-item>
+            <a-descriptions-item label="启动时间">{{ formatStatusCheckTime(container.started_at?.startsWith('0001-') ? null : container.started_at) }}</a-descriptions-item>
+            <a-descriptions-item label="重启次数">{{ container.restart_count }}</a-descriptions-item>
+            <a-descriptions-item label="端口映射" :span="2">{{ formatContainerPorts(container.ports) }}</a-descriptions-item>
+          </a-descriptions>
+        </template>
+        <a-empty v-else-if="Array.isArray(detail.container_runtime)" description="未发现容器" />
+        <div v-else class="host-info-missing">{{ detail.runtime_status === 'error' ? '检查失败，未取得容器信息' : '未采集容器信息' }}</div>
+      </section>
 
       <!-- 主机基础信息：来自资产主机详情接口（agent 采集的硬件/系统/磁盘快照）。
            失败（最常见是服务树用户没有 assets:hosts:view 权限）或从未采集时降级成一行提示，
            不阻塞实例信息本身。WebSSH 直接带 host_id 跳资产页的 webssh 终端（新开标签页）。 -->
       <section v-if="scope.nodeType === 'deployment' && detail && detail.host" class="host-info-section">
         <div class="child-section-title">
-          <span>主机信息</span>
-          <a-tooltip title="打开 WebSSH 终端（新标签页）" placement="top">
-            <a-button v-permission="'assets:hosts:execute'" size="small" @click="openWebSSH(detail)">
+          <span>{{ containerTarget ? '宿主机信息（整机）' : '主机信息' }}</span>
+          <a-tooltip title="打开宿主机 WebSSH（新标签页）" placement="top">
+            <a-button v-permission="'assets:hosts:execute'" size="small" aria-label="打开宿主机 WebSSH" @click="openWebSSH(detail)">
               <FontAwesomeIcon :icon="['fas', 'terminal']" />
             </a-button>
           </a-tooltip>
@@ -204,10 +232,11 @@
             </template>
             <template v-else-if="column.key === 'ha_role'"><a-tag :color="haRoleColors[record.ha_role] || 'default'">{{ haRoleLabels[record.ha_role] || '未知' }}</a-tag></template>
             <template v-else-if="column.key === 'deployment_action'">
-              <a-tooltip title="打开 WebSSH 终端（新标签页）" placement="top">
+              <a-tooltip title="打开宿主机 WebSSH（新标签页）" placement="top">
                 <a-button
                   v-permission="'assets:hosts:execute'"
                   size="small"
+                  aria-label="打开宿主机 WebSSH"
                   :disabled="!record.host_id && !record.host"
                   @click.stop="openWebSSH(record)"
                 >
@@ -315,11 +344,13 @@ import {
   getApplicationServiceLogConfig,
   getApplicationDeployment,
   getApplicationDeploymentList,
+  getApplicationDeploymentTemplate,
   getApplicationServiceList,
   getBusinessSystem,
   getBusinessSystemList,
   getProjectList,
   getDeploymentRuntimeSnapshots,
+  refreshApplicationDeploymentRuntimeStatus,
 } from '@/api/assets/application'
 import { getHostById } from '@/api/assets/host'
 import { buildAbnormalInstancesLocation, buildDeploymentWebSSHRoute, buildServiceTreeBreadcrumbs } from './navigation'
@@ -346,6 +377,31 @@ const entity = ref(null)
 const serviceLogs = ref([])
 // 部署实例节点的主机基础信息（资产主机详情接口）：null = 不可见/未采集（界面降级成一行提示）。
 const hostInfo = ref(null)
+const deploymentTemplate = ref(null)
+const deploymentTemplateError = ref('')
+const containerTarget = computed(() => {
+  const template = deploymentTemplate.value
+  if (template?.control_type === 'docker') {
+    return { typeLabel: '容器实例', controlLabel: 'Docker', config: template.docker_config }
+  }
+  if (template?.control_type === 'docker_compose') {
+    return { typeLabel: '容器实例', controlLabel: 'Docker Compose', compose: true, config: template.compose_config }
+  }
+  return null
+})
+const containerHealthLabels = { healthy: '健康', unhealthy: '不健康', starting: '检查启动中' }
+const containerStateLabels = {
+  running: '运行中', created: '已创建', exited: '已退出', dead: '已失效',
+  paused: '已暂停', restarting: '重启中', removing: '移除中',
+}
+
+function formatContainerPorts(ports) {
+  const mappings = Object.entries(ports || {}).flatMap(([target, bindings]) => (bindings || []).map(({ HostIp, HostPort }) => {
+    const host = HostIp?.includes(':') ? `[${HostIp}]` : HostIp
+    return `${host ? `${host}:` : ''}${HostPort} → ${target}`
+  }))
+  return mappings.join('；') || '无'
+}
 const hostInfoLoading = ref(false)
 const showAllDisks = ref(false)
 const hostDiskColumns = [
@@ -653,21 +709,23 @@ async function fetchAll(loader, params = {}) {
   return records
 }
 
-async function loadRuntimeSnapshots() {
+async function loadRuntimeSnapshots(checkRuntime = false) {
   snapshotClock.value = Date.now()
   if (!viewActive || loading.value) return
   const targets = props.scope.nodeType === 'deployment' ? [detail.value].filter(Boolean) : descendants.value
-  const ids = [...new Set(targets.map((item) => item.id))]
+  const ids = [...new Set(targets.filter((item) => !checkRuntime || item.enabled).map((item) => item.id))]
   if (!ids.length) return
   const sequence = loadSequence
   if (runtimeSubscriptionSequence === sequence) return
   runtimeSubscriptionSequence = sequence
   const isCurrent = () => viewActive && sequence === loadSequence
   try {
-    for (let offset = 0; offset < ids.length; offset += 200) {
+    // Manual checks wait for Agent responses; keep each request within the server's parallel-check capacity.
+    const batchSize = checkRuntime ? 8 : 200
+    for (let offset = 0; offset < ids.length; offset += batchSize) {
       if (!isCurrent()) return
-      const batch = ids.slice(offset, offset + 200)
-      const response = await getDeploymentRuntimeSnapshots(batch)
+      const batch = ids.slice(offset, offset + batchSize)
+      const response = await (checkRuntime ? refreshApplicationDeploymentRuntimeStatus(batch) : getDeploymentRuntimeSnapshots(batch))
       if (!isCurrent()) return
       const results = response?.data?.data?.results
       if (!Array.isArray(results) || results.some((item) => !item || !Object.hasOwn(runtimeStatus, item.runtime_status))) {
@@ -675,6 +733,9 @@ async function loadRuntimeSnapshots() {
       }
       const latest = new Map(results.map((item) => [String(item.id), item]))
       const requested = new Set(batch.map(String))
+      if (checkRuntime && [...requested].some((id) => !latest.has(id))) {
+        throw new Error('运行状态检查结果不完整')
+      }
       const mergeStatus = (item) => {
         const id = String(item.id)
         if (!requested.has(id)) return item
@@ -684,6 +745,7 @@ async function loadRuntimeSnapshots() {
           runtime_status: update?.runtime_status ?? 'unknown',
           runtime_status_output: update ? update.runtime_status_output : '实例已不存在，请刷新节点',
           last_status_check_time: update?.last_status_check_time ?? null,
+          container_runtime: update?.container_runtime ?? null,
         }
       }
       if (props.scope.nodeType === 'service') rows.value = rows.value.map(mergeStatus)
@@ -692,17 +754,26 @@ async function loadRuntimeSnapshots() {
     }
     if (isCurrent()) runtimeRefreshError.value = ''
   } catch (error) {
-    if (isCurrent()) runtimeRefreshError.value = error?.response?.data?.msg || error?.message || '读取运行状态失败'
+    if (isCurrent()) {
+      const reason = error?.response?.data?.msg || error?.message
+      if (checkRuntime) message.error(reason ? `运行状态检查失败：${reason}` : '运行状态检查失败')
+      else runtimeRefreshError.value = reason || '读取运行状态失败'
+    }
   } finally {
     if (runtimeSubscriptionSequence === sequence) runtimeSubscriptionSequence = -1
   }
 }
 
-async function refresh() {
+async function refresh({ checkRuntime = false } = {}) {
   if (!viewActive) return
   snapshotClock.value = Date.now()
   runtimeRefreshError.value = ''
-  await loadNode()
+  const pending = loadNode()
+  const sequence = loadSequence
+  if (await pending && sequence === loadSequence && checkRuntime && !props.abnormalOnly &&
+      checkPermission('assets:applications:view') && checkPermission('assets:applications:update')) {
+    await loadRuntimeSnapshots(true)
+  }
 }
 
 function startRuntimeRefresh() {
@@ -777,6 +848,27 @@ function openWebSSH(deployment) {
   window.open(routeData.href, '_blank', 'noopener,noreferrer,width=1280,height=820')
 }
 
+async function loadDeploymentTemplate(deployment, sequence) {
+  const serviceIds = deployment.application_service_ids || []
+  const selectedService = serviceIds.find((id) => String(id) === String(props.scope.applicationServiceId))
+  // 共享实例要求所有关联服务使用同一模板；优先沿当前选中的服务读取。
+  const serviceId = selectedService ?? serviceIds[0]
+  if (!serviceId) return
+  try {
+    const service = (await getApplicationService(serviceId))?.data?.data
+    if (sequence !== loadSequence) return
+    if (!service?.deployment_template) throw new Error('关联服务未返回部署模板')
+    const template = (await getApplicationDeploymentTemplate(service.deployment_template))?.data?.data
+    if (sequence !== loadSequence) return
+    if (!template?.control_type) throw new Error('部署模板未返回控制类型')
+    deploymentTemplate.value = template
+  } catch (error) {
+    if (sequence === loadSequence) {
+      deploymentTemplateError.value = error?.response?.data?.msg || error?.message || '无法读取部署模板'
+    }
+  }
+}
+
 async function loadNode() {
   const sequence = ++loadSequence
   nodeLoadError.value = ''
@@ -785,6 +877,8 @@ async function loadNode() {
   entity.value = null
   serviceLogs.value = []
   hostInfo.value = null
+  deploymentTemplate.value = null
+  deploymentTemplateError.value = ''
   showAllDisks.value = false
   detail.value = null
   descendants.value = []
@@ -919,7 +1013,9 @@ async function loadNode() {
       nextRows = deploymentsResult.map((item) => ({ ...item, key: item.id }))
     } else if (props.scope.nodeType === 'deployment') {
       const detailResponse = await getApplicationDeployment(props.scope.deploymentId)
+      if (sequence !== loadSequence) return
       nextDetail = detailResponse?.data?.data || null
+      if (nextDetail && !props.abnormalOnly) void loadDeploymentTemplate(nextDetail, sequence)
       // 主机基础信息不阻塞实例详情：序列校验内并行拉取（失败/无权限 → null 降级提示）。
       void fetchHostInfo(nextDetail?.host)
     }
@@ -1007,6 +1103,7 @@ defineExpose({ refresh })
   overflow-wrap: anywhere;
 }
 .node-summary { margin-bottom: 20px; }
+.container-runtime .ant-descriptions + .ant-descriptions { margin-top: 8px; }
 .child-section-title {
   display: flex;
   align-items: center;

@@ -56,6 +56,7 @@ func TestSSHLoginPermissionsAndMethods(t *testing.T) {
 		perms        []string
 	}{
 		{http.MethodGet, "/events/", read},
+		{http.MethodGet, "/statistics/", read},
 		{http.MethodGet, "/hosts/bad/settings/", read},
 		{http.MethodPut, "/hosts/bad/settings/", write},
 		{http.MethodPost, "/hosts/bad/enable/", write},
@@ -72,14 +73,14 @@ func TestSSHLoginPermissionsAndMethods(t *testing.T) {
 		assertCode(request(http.MethodGet, "/hosts/", slices.Delete(slices.Clone(read), i, i+1)), 403)
 	}
 	if request(http.MethodPost, "/hosts/", write).Code != http.StatusNotFound {
-		t.Fatal("POST unexpectedly routes to the enabled-host query")
+		t.Fatal("POST unexpectedly routes to the history-host query")
 	}
-	mock.ExpectQuery(`ListEnabledSSHLoginHosts[\s\S]*WHERE s.enabled = TRUE AND s.applied = TRUE`).
+	mock.ExpectQuery(`ListSSHLoginHistoryHosts[\s\S]*FROM ssh_login_settings s JOIN assets_host h ON h.id = s.host_id ORDER BY host_name, s.host_id`).
 		WillReturnRows(sqlmock.NewRows([]string{"host_id", "host_name", "host_ip"}).AddRow(7, "node", "192.0.2.7"))
 	hosts := request(http.MethodGet, "/hosts/", read)
 	assertCode(hosts, 200)
 	if !strings.Contains(hosts.Body.String(), `"data":[{"host_id":7,"host_name":"node","host_ip":"192.0.2.7"}]`) {
-		t.Fatalf("unexpected enabled host response: %s", hosts.Body.String())
+		t.Fatalf("unexpected history host response: %s", hosts.Body.String())
 	}
 	mock.ExpectQuery("ListSSHLoginSettings").WillReturnRows(sqlmock.NewRows([]string{
 		"host_id", "cluster_id", "index_prefix", "source", "tier_id", "enabled", "applied", "host_name",
@@ -88,6 +89,14 @@ func TestSSHLoginPermissionsAndMethods(t *testing.T) {
 	assertCode(rec, 200)
 	if !strings.Contains(rec.Body.String(), `"configured":false`) {
 		t.Fatalf("unconfigured collection not reported: %s", rec.Body.String())
+	}
+	mock.ExpectQuery("ListSSHLoginSettings").WillReturnRows(sqlmock.NewRows([]string{
+		"host_id", "cluster_id", "index_prefix", "source", "tier_id", "enabled", "applied", "host_name",
+	}))
+	rec = request(http.MethodGet, "/statistics/?from=2026-12-03T00:00:00Z&to=2026-12-03T01:00:00Z", read)
+	assertCode(rec, 200)
+	if !strings.Contains(rec.Body.String(), `"configured":false,"success":0,"failure":0,"trend":[],"source_ips":[],"hosts":[]`) {
+		t.Fatalf("unexpected unconfigured statistics: %s", rec.Body.String())
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

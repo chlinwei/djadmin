@@ -36,6 +36,7 @@ Vue 3.5.13 存在 [Teleport 热更新缺陷 #12816](https://github.com/vuejs/cor
 - **别名归一（关键）**：`alias` 路由在 vue-router 中会生成独立 record，`record.path` 是别名，但它与原名路由共享同一个组件对象，组件名是按原 `route.path` 盖的。取缓存名必须用 `keepAliveNameOfRecord(record)`（内部走 `record.aliasOf.path || record.path`）归一，否则别名页面的 `include` 名与组件名对不上，页面不缓存或已有缓存被提前释放。
 - **`include` 组成**：`include = 当前路由缓存名 + 所有标签页缓存名`。`tab.key` 存的是 `fullPath`，取缓存名前先 `router.resolve(path).matched` 解析到路由记录再按上一条归一。
 - **缓存名单更新**：`include` 由 computed 直接返回名单，不另存数组引用。Vue 在名单变化后重新筛选缓存，只剔除不再匹配的项；数组引用变化不等于缓存实例被卸载。
+- **主机统计开发热更新**：该页面在组件定义中声明与路由一致的 `view_assets_hosts_statistics`。Vue 热更新会用新定义覆盖组件选项，页面不依赖只在路由加载时写入的名称来维持缓存资格。环境和分组下拉不使用虚拟滚动。
 - **关闭当前/全部标签的顺序**：`remove_tab` / `close_all_tabs` 会先于 `router.push` 生效。此时当前路由仍是旧页面，`include` 继续包含当前路由缓存名，等导航完成后再释放其缓存资格。
 
 `layout/index.spec.js` 使用真实 RouterView 和 KeepAlive 验证名单重算、往返切换、关闭非当前标签、关闭全部标签和带 query/hash 的别名标签，检查页面状态保留及实际卸载时机。

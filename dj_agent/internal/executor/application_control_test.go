@@ -2,10 +2,13 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"os/user"
+	"strings"
 	"testing"
+	"text/template"
 	"time"
 
 	"github.com/chlinwei/djadmin/dj_agent/internal/protocol"
@@ -54,8 +57,76 @@ func TestApplicationDockerControlCommand_Status(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build docker status command: %v", err)
 	}
-	if len(command.Args) != 5 || command.Args[1] != "inspect" || command.Args[4] != "order-api" {
+	if len(command.Args) != 6 || command.Args[1] != "inspect" || command.Args[2] != "--type=container" || command.Args[5] != "order-api" {
 		t.Fatalf("unexpected docker status command: %#v", command.Args)
+	}
+}
+
+func TestParseContainerRuntime(t *testing.T) {
+	exited := `{"id":"abcdef012345","state":"exited","health":null}`
+	running := `{"id":"abcdef012346","state":"running","health":"unhealthy"}`
+	oneOff := `{"id":"abcdef012347","state":"running","one_off":"True"}`
+	for _, test := range []struct {
+		output, service, status string
+		count                   int
+	}{
+		{exited, "", "exited", 1},
+		{exited + "\n" + oneOff, "mysql", "", 1},
+		{exited + "\n" + running + "\n" + oneOff, "mysql", "mysql", 2},
+	} {
+		got, status, err := parseContainerRuntime([]byte(test.output), test.service)
+		if err != nil || len(got) != test.count || status != test.status {
+			t.Fatalf("status %q, count %d, error %v, expected %q with %d containers", status, len(got), err, test.status, test.count)
+		}
+	}
+	if _, _, err := parseContainerRuntime([]byte("not json"), ""); err == nil {
+		t.Fatal("invalid inspect response was accepted")
+	}
+}
+
+func TestContainerRuntimeFormatWithOptionalDockerFields(t *testing.T) {
+	format, err := template.New("inspect").Option("missingkey=error").Funcs(template.FuncMap{"json": func(value any) (string, error) {
+		raw, err := json.Marshal(value)
+		return string(raw), err
+	}}).Parse(containerRuntimeFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name      string
+		configure func(state, config, inspect map[string]any)
+		want      string
+	}{
+		{"omitted", nil, `"health":null`},
+		{"explicit null", func(state, config, inspect map[string]any) {
+			state["Health"], config["Labels"], inspect["NetworkSettings"] = nil, nil, nil
+		}, `"health":null`},
+		{"health present", func(state, config, inspect map[string]any) {
+			state["Health"] = map[string]any{"Status": "unhealthy"}
+			config["Labels"] = map[string]any{"unrelated": "label"}
+			inspect["NetworkSettings"] = map[string]any{"IPAddress": "172.17.0.2"}
+		}, `"health":"unhealthy"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := map[string]any{"Status": "running", "StartedAt": "2026-12-08T01:00:00Z"}
+			config := map[string]any{"Image": "mysql:8.0", "Env": []string{"SECRET=not-for-status"}}
+			inspect := map[string]any{
+				"Id": "abcdef012345", "Name": "/mysql", "Image": "sha256:example", "RestartCount": 0,
+				"Config": config, "State": state,
+			}
+			if test.configure != nil {
+				test.configure(state, config, inspect)
+			}
+			var output strings.Builder
+			if err := format.Execute(&output, inspect); err != nil {
+				t.Fatal(err)
+			}
+			rows, status, err := parseContainerRuntime([]byte(output.String()), "")
+			if err != nil || len(rows) != 1 || status != "running" ||
+				!strings.Contains(output.String(), test.want) || strings.Contains(output.String(), "SECRET=") {
+				t.Fatalf("unexpected inspect output %s: %v", &output, err)
+			}
+		})
 	}
 }
 

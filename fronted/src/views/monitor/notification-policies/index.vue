@@ -8,13 +8,6 @@
         </a-button>
       </template>
 
-      <a-alert type="info" show-icon style="margin-bottom: 12px" message="路由语义（对齐 Grafana）">
-        <template #description>
-          从根节点向下逐层匹配：每层按排序取第一条命中的子策略继续下钻，最深命中策略决定出口媒介与事件开关；
-          出口媒介留空继承父节点，显式设为「静音」则不投递。用户在个人中心绑定的只是收件邮箱。
-        </template>
-      </a-alert>
-
       <a-spin :spinning="listLoading">
         <a-empty v-if="!listLoading && !treeData.length" description="策略树为空" />
         <a-tree

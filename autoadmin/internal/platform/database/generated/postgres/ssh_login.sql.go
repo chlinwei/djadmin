@@ -79,29 +79,28 @@ func (q *Queries) GetSSHLoginSetting(ctx context.Context, hostID int64) (SshLogi
 	return i, err
 }
 
-const listEnabledSSHLoginHosts = `-- name: ListEnabledSSHLoginHosts :many
+const listSSHLoginHistoryHosts = `-- name: ListSSHLoginHistoryHosts :many
 SELECT s.host_id, COALESCE(NULLIF(h.instance_name, ''), h.ip, '') AS host_name,
        COALESCE(h.ip, '') AS host_ip
 FROM ssh_login_settings s JOIN assets_host h ON h.id = s.host_id
-WHERE s.enabled = TRUE AND s.applied = TRUE
 ORDER BY host_name, s.host_id
 `
 
-type ListEnabledSSHLoginHostsRow struct {
+type ListSSHLoginHistoryHostsRow struct {
 	HostID   int64  `json:"host_id"`
 	HostName string `json:"host_name"`
 	HostIp   string `json:"host_ip"`
 }
 
-func (q *Queries) ListEnabledSSHLoginHosts(ctx context.Context) ([]ListEnabledSSHLoginHostsRow, error) {
-	rows, err := q.db.QueryContext(ctx, listEnabledSSHLoginHosts)
+func (q *Queries) ListSSHLoginHistoryHosts(ctx context.Context) ([]ListSSHLoginHistoryHostsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listSSHLoginHistoryHosts)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListEnabledSSHLoginHostsRow{}
+	items := []ListSSHLoginHistoryHostsRow{}
 	for rows.Next() {
-		var i ListEnabledSSHLoginHostsRow
+		var i ListSSHLoginHistoryHostsRow
 		if err := rows.Scan(&i.HostID, &i.HostName, &i.HostIp); err != nil {
 			return nil, err
 		}

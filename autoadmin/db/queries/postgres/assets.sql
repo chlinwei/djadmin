@@ -161,7 +161,9 @@ WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
 SELECT COUNT(*) AS total_hosts,
        COUNT(CASE WHEN COALESCE(NULLIF(s.os_id, ''), NULLIF(s.os_id_like, ''), NULLIF(s.os_type, '')) IS NOT NULL THEN 1 END) AS recognized_os_hosts
 FROM assets_host h
-LEFT JOIN assets_hostsystem s ON s.host_id = h.id;
+LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
+  AND (sqlc.arg(environment_id) = 0 OR h.environment_id = sqlc.arg(environment_id));
 
 -- name: GetHostStatisticsDistributions :many
 SELECT 'os' AS dimension,
@@ -170,6 +172,8 @@ SELECT 'os' AS dimension,
        COUNT(h.id) AS host_count
 FROM assets_host h
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
+  AND (sqlc.arg(environment_id) = 0 OR h.environment_id = sqlc.arg(environment_id))
 GROUP BY category, version
 UNION ALL
 SELECT 'kernel' AS dimension, '内核版本' AS category,
@@ -177,6 +181,8 @@ SELECT 'kernel' AS dimension, '内核版本' AS category,
        COUNT(h.id) AS host_count
 FROM assets_host h
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
+  AND (sqlc.arg(environment_id) = 0 OR h.environment_id = sqlc.arg(environment_id))
 GROUP BY version
 UNION ALL
 SELECT 'architecture' AS dimension, 'CPU 架构' AS category,
@@ -184,6 +190,8 @@ SELECT 'architecture' AS dimension, 'CPU 架构' AS category,
        COUNT(h.id) AS host_count
 FROM assets_host h
 LEFT JOIN assets_hosthardware hw ON hw.host_id = h.id
+WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
+  AND (sqlc.arg(environment_id) = 0 OR h.environment_id = sqlc.arg(environment_id))
 GROUP BY version
 UNION ALL
 SELECT 'agent' AS dimension, 'Agent 版本' AS category,
@@ -191,7 +199,17 @@ SELECT 'agent' AS dimension, 'Agent 版本' AS category,
        COUNT(h.id) AS host_count
 FROM assets_host h
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
+  AND (sqlc.arg(environment_id) = 0 OR h.environment_id = sqlc.arg(environment_id))
 GROUP BY version;
+
+-- name: ListHostStatisticsStatus :many
+SELECT h.instance_name, h.agent_online_time, h.collect_status, h.collect_time,
+       h.group_id, COALESCE(g.name, '') AS group_name,
+       h.environment_id, COALESCE(e.name, '') AS environment_name
+FROM assets_host h
+LEFT JOIN assets_hostgroup g ON g.id = h.group_id
+LEFT JOIN assets_business_environment e ON e.id = h.environment_id;
 
 -- name: ListHosts :many
 -- 列表直接带出持久化的系统/硬件快照（与 Django HostListSerializer 的 system/hardware 契约一致），
@@ -481,7 +499,8 @@ WHERE deployment_template_id = sqlc.arg(template_id);
 -- name: UpdateDeploymentRuntimeStatus :exec
 UPDATE assets_application_deployment
 SET update_time = sqlc.arg(update_time), runtime_status = sqlc.arg(runtime_status),
-    runtime_status_output = sqlc.arg(runtime_status_output), last_status_check_time = sqlc.arg(last_status_check_time)
+    runtime_status_output = sqlc.arg(runtime_status_output), last_status_check_time = sqlc.arg(last_status_check_time),
+    container_runtime = sqlc.narg(container_runtime)
 WHERE id = sqlc.arg(id);
 
 -- name: ListScheduledDeploymentChecks :many
@@ -495,7 +514,8 @@ WHERE d.enabled = TRUE AND EXISTS (
 ORDER BY CASE WHEN d.last_status_check_time IS NULL THEN 0 ELSE 1 END, d.last_status_check_time, d.id;
 
 -- name: ListDeploymentRuntimeSnapshots :many
-SELECT id, runtime_status, runtime_status_output, last_status_check_time
+SELECT id, runtime_status, runtime_status_output, last_status_check_time,
+       COALESCE(container_runtime, 'null') AS container_runtime
 FROM assets_application_deployment
 WHERE id = ANY(sqlc.arg(deployment_ids)::bigint[])
 ORDER BY id;
@@ -898,7 +918,7 @@ WHERE (EXISTS (SELECT 1 FROM assets_application_service_deployment l
        OR sqlc.narg(environment_id) IS NULL)
 ORDER BY d.id DESC LIMIT $1 OFFSET $2;
 
--- 按 id 取单个部署实例。列集与 ListApplicationDeployments 完全一致（同一份映射），
+-- 按 id 取单个部署实例。列表不返回容器运行快照，
 -- 供"保存后回读""进详情/控制"这类**按 id** 的场景使用。
 --
 -- 存在的理由：这些场景原先复用列表查询（`LIMIT 1` 或 `Size: 100000`）在内存里找目标行，
@@ -907,7 +927,7 @@ ORDER BY d.id DESC LIMIT $1 OFFSET $2;
 -- name: GetApplicationDeploymentDetail :one
 SELECT d.id,d.create_time,d.update_time,d.remark,d.instance_name,d.enabled,d.host_id,
        COALESCE(h.ip,'') AS host_ip,d.runtime_status,d.runtime_status_output,d.last_status_check_time,d.ha_role,
-       d.runtime_variables,
+       d.runtime_variables,COALESCE(d.container_runtime, 'null') AS container_runtime,
        CAST(COALESCE((SELECT s.application_id FROM assets_application_service_deployment l JOIN assets_application_service s ON s.id=l.service_id WHERE l.deployment_id=d.id ORDER BY l.id LIMIT 1), 0) AS bigint) AS application_id
 FROM assets_application_deployment d
 JOIN assets_host h ON h.id=d.host_id

@@ -13,7 +13,10 @@ async function responseData(pending) {
 export const listLinuxLoginEvents = (params) =>
   responseData(request.get(`${root}events/`, params, null, quiet))
 
-export const listEnabledLinuxLoginHosts = () =>
+export const getLinuxLoginStatistics = (params) =>
+  responseData(request.get(`${root}statistics/`, params, null, quiet))
+
+export const listLinuxLoginHistoryHosts = () =>
   responseData(request.get(`${root}hosts/`, {}, null, quiet))
 
 export const getLinuxLoginSettings = (hostId) =>

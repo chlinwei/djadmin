@@ -127,6 +127,14 @@ func newSSHLoginScope(rows []db.ListSSHLoginSettingsRow, filter sshLoginFilter) 
 	return scope, nil
 }
 
+func (handler *Handler) loadSSHLoginScope(ctx context.Context, filter sshLoginFilter) (sshLoginScope, error) {
+	rows, err := db.New(handler.db).ListSSHLoginSettings(ctx)
+	if err != nil {
+		return sshLoginScope{}, err
+	}
+	return newSSHLoginScope(rows, filter)
+}
+
 type sshLoginEvent struct {
 	Time       time.Time `json:"time"`
 	HostID     int64     `json:"host_id"`
@@ -167,7 +175,7 @@ func (filter sshLoginFilter) timeRange() gin.H {
 	return gin.H{"range": gin.H{"@timestamp": gin.H{"gte": filter.From, "lte": filter.To}}}
 }
 
-func (filter sshLoginFilter) searchBody(scope sshLoginScope, page sshLoginPagination) gin.H {
+func (filter sshLoginFilter) searchQuery(scope sshLoginScope) gin.H {
 	filters := []gin.H{
 		filter.timeRange(),
 		{"term": gin.H{"event.action": "ssh_login"}},
@@ -184,6 +192,10 @@ func (filter sshLoginFilter) searchBody(scope sshLoginScope, page sshLoginPagina
 	if filter.SourceIP != "" {
 		filters = append(filters, gin.H{"term": gin.H{"source.ip": filter.SourceIP}})
 	}
+	return gin.H{"bool": gin.H{"filter": filters}}
+}
+
+func (filter sshLoginFilter) searchBody(scope sshLoginScope, page sshLoginPagination) gin.H {
 	offset := (page.number - 1) * page.size
 	return gin.H{
 		"from":             offset,
@@ -191,18 +203,22 @@ func (filter sshLoginFilter) searchBody(scope sshLoginScope, page sshLoginPagina
 		"track_total_hits": true,
 		"sort":             []gin.H{{"@timestamp": "desc"}, {"_doc": "asc"}},
 		"_source":          []string{"@timestamp", sshLoginHostField, "event.original", "event.outcome", "user.name", "source.ip", "source.port", "system.auth.ssh.method", "process.pid"},
-		"query":            gin.H{"bool": gin.H{"filter": filters}},
+		"query":            filter.searchQuery(scope),
 	}
 }
 
-func (handler *Handler) sshLoginSearch(ctx context.Context, scope sshLoginScope, filter sshLoginFilter, pagination sshLoginPagination, page *sshLoginPage) error {
+func (handler *Handler) requestSSHLoginSearch(ctx context.Context, scope sshLoginScope, body gin.H) ([]byte, error) {
 	cluster, err := handler.loadElasticsearchClusterByID(ctx, scope.clusterID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Consistent replica selection reduces reordering of equal timestamps between page requests.
 	path := scope.prefix + "-ssh-login-t*/_search?allow_no_indices=true&allow_partial_search_results=false&preference=djadmin-ssh-login"
-	raw, err := handler.elasticsearchRequestRaw(ctx, cluster, http.MethodPost, path, filter.searchBody(scope, pagination))
+	return handler.elasticsearchRequestRaw(ctx, cluster, http.MethodPost, path, body)
+}
+
+func (handler *Handler) sshLoginSearch(ctx context.Context, scope sshLoginScope, filter sshLoginFilter, pagination sshLoginPagination, page *sshLoginPage) error {
+	raw, err := handler.requestSSHLoginSearch(ctx, scope, filter.searchBody(scope, pagination))
 	if err != nil {
 		return err
 	}
@@ -260,12 +276,7 @@ func (handler *Handler) SSHLoginEvents(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	rows, err := db.New(handler.db).ListSSHLoginSettings(ctx)
-	if err != nil {
-		response.Error(c, err)
-		return
-	}
-	scope, err := newSSHLoginScope(rows, filter)
+	scope, err := handler.loadSSHLoginScope(ctx, filter)
 	if err != nil {
 		response.Error(c, err)
 		return
@@ -284,15 +295,16 @@ func (handler *Handler) SSHLoginEvents(c *gin.Context) {
 		gin.H{"configured": page.Configured, "matchedCount": page.MatchedCount})
 }
 
-func (handler *Handler) SSHLoginEnabledHosts(c *gin.Context) {
+func (handler *Handler) SSHLoginHistoryHosts(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	hosts, err := db.New(handler.db).ListEnabledSSHLoginHosts(c.Request.Context())
+	// Historical events stay queryable even when collection is disabled or unconfirmed.
+	hosts, err := db.New(handler.db).ListSSHLoginHistoryHosts(c.Request.Context())
 	if err != nil {
 		response.Error(c, err)
 		return
 	}
 	if hosts == nil {
-		hosts = []db.ListEnabledSSHLoginHostsRow{}
+		hosts = []db.ListSSHLoginHistoryHostsRow{}
 	}
 	response.Success(c, hosts)
 }

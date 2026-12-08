@@ -52,6 +52,7 @@ type ApplicationDeployment struct {
 	HostIP                string          `json:"host_ip"`
 	RuntimeStatus         string          `json:"runtime_status"`
 	RuntimeStatusOutput   string          `json:"runtime_status_output"`
+	ContainerRuntime      json.RawMessage `json:"container_runtime,omitempty"`
 	LastStatusCheckTime   *string         `json:"last_status_check_time"`
 	HaRole                string          `json:"ha_role"`
 	RuntimeVariables      json.RawMessage `json:"runtime_variables"`
@@ -203,6 +204,7 @@ func (r *Repository) GetApplicationDeployment(ctx context.Context, id int64) (Ap
 	if err = r.attachApplicationServiceIDs(ctx, items); err != nil {
 		return ApplicationDeployment{}, err
 	}
+	items[0].ContainerRuntime = row.ContainerRuntime
 	return items[0], nil
 }
 

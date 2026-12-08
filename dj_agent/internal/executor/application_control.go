@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -24,8 +25,93 @@ func (e *Executor) controlApplication(ctx context.Context, job protocol.Job) pro
 	if commandErr != nil {
 		return applicationControlResult(job, action, started, nil, commandErr)
 	}
+	controlType := valueString(job.Params["control_type"])
+	if action == "status" && (controlType == "docker" || controlType == "docker_compose") {
+		return observeApplicationContainers(ctx, job, started, command, controlType)
+	}
 	output, runErr := command.CombinedOutput()
 	return applicationControlResult(job, action, started, output, runErr)
+}
+
+// Inspect only fields needed by the service tree. Full inspect includes environment variables.
+// Docker uses missingkey=error; index permits absent optional fields without hiding missing required fields.
+const containerRuntimeFormat = `{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Config.Image}},"image_id":{{json .Image}},"state":{{json .State.Status}},"health":{{with index .State "Health"}}{{json (index . "Status")}}{{else}}null{{end}},"started_at":{{json .State.StartedAt}},"restart_count":{{json .RestartCount}},"ports":{{with index . "NetworkSettings"}}{{json (index . "Ports")}}{{else}}null{{end}},"one_off":{{with index .Config "Labels"}}{{json (index . "com.docker.compose.oneoff")}}{{else}}null{{end}}}`
+
+var dockerContainerIDPattern = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
+
+func observeApplicationContainers(ctx context.Context, job protocol.Job, started time.Time, command *exec.Cmd, controlType string) protocol.JobResult {
+	finish := func(output []byte, err error) protocol.JobResult {
+		return applicationControlResult(job, "status", started, output, err)
+	}
+	serviceName := ""
+	var diagnostic []byte
+	if controlType == "docker_compose" {
+		var stderr strings.Builder
+		command.Stderr = &stderr
+		output, err := command.Output()
+		diagnostic = []byte(stderr.String())
+		if err != nil {
+			return finish(diagnostic, err)
+		}
+		ids := strings.Fields(string(output))
+		if len(ids) == 0 {
+			result := finish(nil, nil)
+			result.Data["container_runtime"] = []json.RawMessage{}
+			return result
+		}
+		if len(ids) > 32 {
+			return finish(nil, errors.New("Compose 服务容器数量超过单次检查上限（32）"))
+		}
+		for _, id := range ids {
+			if !dockerContainerIDPattern.MatchString(id) {
+				return finish(nil, errors.New("Compose 返回了无效的容器 ID"))
+			}
+		}
+		config := job.Params["compose_config"].(map[string]any)
+		serviceName = valueString(config["service_name"])
+		command = exec.CommandContext(ctx, "docker", append([]string{"inspect", "--type=container", "--format", containerRuntimeFormat}, ids...)...)
+	}
+	var stderr strings.Builder
+	command.Stderr = &stderr
+	output, err := command.Output()
+	if err != nil {
+		return finish(append(diagnostic, stderr.String()...), err)
+	}
+	containers, state, err := parseContainerRuntime(output, serviceName)
+	if err != nil {
+		return finish(nil, err)
+	}
+	result := finish([]byte(state), nil)
+	result.Data["container_runtime"] = containers
+	return result
+}
+
+func parseContainerRuntime(output []byte, composeService string) ([]json.RawMessage, string, error) {
+	containers := make([]json.RawMessage, 0)
+	status := ""
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		var target struct {
+			ID     string `json:"id"`
+			State  string `json:"state"`
+			OneOff string `json:"one_off"`
+		}
+		if err := json.Unmarshal([]byte(line), &target); err != nil || !dockerContainerIDPattern.MatchString(target.ID) || target.State == "" {
+			return nil, "", errors.New("Docker 返回的容器状态格式无效")
+		}
+		if composeService != "" && strings.EqualFold(target.OneOff, "true") {
+			continue
+		}
+		containers = append(containers, json.RawMessage(line))
+		if composeService == "" {
+			status = target.State
+		} else if target.State == "running" {
+			status = composeService
+		}
+	}
+	if composeService == "" && len(containers) != 1 {
+		return nil, "", errors.New("Docker 容器检查未返回唯一目标")
+	}
+	return containers, status, nil
 }
 
 func applicationControlResult(job protocol.Job, action string, started time.Time, output []byte, err error) protocol.JobResult {
@@ -160,7 +246,7 @@ func applicationDockerControlCommand(ctx context.Context, params map[string]any,
 		return nil, fmt.Errorf("Docker 容器名称格式无效")
 	}
 	if action == "status" {
-		return exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Status}}", containerName), nil
+		return exec.CommandContext(ctx, "docker", "inspect", "--type=container", "--format", containerRuntimeFormat, containerName), nil
 	}
 	return exec.CommandContext(ctx, "docker", action, containerName), nil
 }
@@ -179,7 +265,7 @@ func applicationComposeControlCommand(ctx context.Context, params map[string]any
 	}
 	args := []string{"compose", "-f", composeFile, "--project-name", projectName}
 	if action == "status" {
-		args = append(args, "ps", "--status", "running", "--services", serviceName)
+		args = append(args, "ps", "--all", "--quiet", serviceName)
 	} else {
 		args = append(args, action, serviceName)
 	}

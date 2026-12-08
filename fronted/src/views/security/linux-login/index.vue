@@ -11,12 +11,12 @@
         @update:value="updateAccount" @search="submitNow" />
       <a-input-search :value="sourceIP" class="login-audit-search" aria-label="来源 IP" placeholder="来源 IP" allow-clear
         @update:value="updateSourceIP" @search="submitNow" />
-      <a-select v-model:value="outcome" aria-label="认证结果" placeholder="全部结果" allow-clear
+      <a-select v-if="activeTab === 'events'" v-model:value="outcome" aria-label="认证结果" placeholder="全部结果" allow-clear
         :options="outcomes" :getPopupContainer="getPopupContainer" @change="submitNow" />
       <a-range-picker v-model:value="dates" aria-label="查询时间范围"
         :show-time="rangeShowTime" :presets="rangePresets" format="YYYY-MM-DD HH:mm:ss" :placeholder="['开始时间', '结束时间']"
         :getPopupContainer="getPopupContainer" @openChange="refreshRangePresets" @change="submitNow" />
-      <a-button type="primary" ghost :loading="loading" @click="submitNow">
+      <a-button type="primary" ghost :loading="loading" @click="refresh">
         <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" />
         <span>&nbsp;刷新</span>
       </a-button>
@@ -25,27 +25,43 @@
       message="主机选项加载失败" :description="hostError">
       <template #action><a-button size="small" @click="loadHosts">重试</a-button></template>
     </a-alert>
-    <a-spin :spinning="loading">
-      <a-alert v-if="error" type="error" show-icon message="SSH 登录审计暂不可用" :description="error">
-        <template #action><a-button size="small" @click="retryPage">重试</a-button></template>
-      </a-alert>
-      <a-alert v-else-if="rangeError" type="warning" show-icon :message="rangeError" />
-      <a-empty v-else-if="!query" description="请选择查询日期范围" />
-      <a-empty v-else-if="result && !result.configured" description="当前范围内的主机未配置 SSH 登录审计" />
-      <template v-else>
-        <a-alert v-if="result?.matchedCount > pagination.total" class="login-audit-toolbar" type="info" show-icon
-          :message="`共 ${result.matchedCount} 条记录，仅可翻阅前 ${pagination.total} 条；请缩小查询范围查看其余记录。`" />
-        <a-table :columns="columns" :data-source="result?.results || []" row-key="rowKey" size="small"
-          :scroll="{ x: 1130 }" :pagination="pagination" @change="changePage"
-          :locale="{ ...tableLocale, emptyText: loading ? '正在查询…' : '未找到匹配的 SSH 登录记录' }">
-          <template #bodyCell="{ column, record }">
-            <a-tooltip v-if="column.key === 'action'" title="详细日志" placement="top">
-              <a-button size="small" @click="activeEvent = record">详细日志</a-button>
-            </a-tooltip>
+    <a-tabs :active-key="activeTab" @change="changeTab">
+      <a-tab-pane key="events" tab="登录明细">
+        <a-spin v-if="activeTab === 'events'" :spinning="loading">
+          <a-alert v-if="error" type="error" show-icon message="SSH 登录审计暂不可用" :description="error">
+            <template #action><a-button size="small" @click="retryPage">重试</a-button></template>
+          </a-alert>
+          <a-alert v-else-if="rangeError" type="warning" show-icon :message="rangeError" />
+          <a-empty v-else-if="!query" description="请选择查询日期范围" />
+          <a-empty v-else-if="result && !result.configured" description="当前范围内的主机未配置 SSH 登录审计" />
+          <template v-else>
+            <a-alert v-if="result?.matchedCount > pagination.total" class="login-audit-toolbar" type="info" show-icon
+              :message="`共 ${result.matchedCount} 条记录，仅可翻阅前 ${pagination.total} 条；请缩小查询范围查看其余记录。`" />
+            <a-table :columns="columns" :data-source="result?.results || []" row-key="rowKey" size="small"
+              :scroll="{ x: 1130 }" :pagination="pagination" @change="changePage"
+              :locale="{ ...tableLocale, emptyText: loading ? '正在查询…' : '未找到匹配的 SSH 登录记录' }">
+              <template #bodyCell="{ column, record }">
+                <a-tooltip v-if="column.key === 'action'" title="详细日志" placement="top">
+                  <a-button size="small" @click="activeEvent = record">详细日志</a-button>
+                </a-tooltip>
+              </template>
+            </a-table>
           </template>
-        </a-table>
-      </template>
-    </a-spin>
+        </a-spin>
+      </a-tab-pane>
+      <a-tab-pane key="statistics" tab="登录统计">
+        <a-spin v-if="activeTab === 'statistics'" :spinning="loading">
+          <a-alert v-if="error" type="error" show-icon message="SSH 登录统计暂不可用" :description="error">
+            <template #action><a-button size="small" @click="submitNow">重试</a-button></template>
+          </a-alert>
+          <a-alert v-else-if="rangeError" type="warning" show-icon :message="rangeError" />
+          <a-empty v-else-if="!query" description="请选择查询日期范围" />
+          <a-empty v-else-if="statistics && !statistics.configured" description="当前范围内的主机未配置 SSH 登录审计" />
+          <LoginStatistics v-else-if="statistics" :data="statistics" :timezone="timezone" @details="openDetails" />
+          <a-empty v-else description="正在查询统计…" />
+        </a-spin>
+      </a-tab-pane>
+    </a-tabs>
   </a-card>
 
   <a-modal v-if="canView && activeEvent" :open="true" centered title="SSH 登录详细日志" :footer="null" @cancel="activeEvent = null">
@@ -67,13 +83,14 @@ import dayjs from 'dayjs'
 import utc from 'dayjs/plugin/utc'
 import tz from 'dayjs/plugin/timezone'
 import store from '@/store'
-import { listEnabledLinuxLoginHosts, listLinuxLoginEvents } from '@/api/linuxLogin'
+import { getLinuxLoginStatistics, listLinuxLoginEvents, listLinuxLoginHistoryHosts } from '@/api/linuxLogin'
 import { useListFilter } from '@/util/listFilter'
 import { canViewLinuxLogin, linuxLoginPath } from '@/util/linuxLoginPermissions'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { createPagination, tableLocale } from '@/util/tableStyle'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime } from '@/util/timezoneRange'
+import LoginStatistics from './LoginStatistics.vue'
 
 dayjs.extend(utc)
 dayjs.extend(tz)
@@ -109,6 +126,8 @@ const hosts = shallowRef([])
 const hostError = ref('')
 const hostLoading = ref(false)
 const activeEvent = shallowRef(null)
+const activeTab = ref('events')
+const statistics = shallowRef(null)
 const result = shallowRef(null)
 const error = ref('')
 const rangeError = ref('')
@@ -136,7 +155,7 @@ async function loadHosts() {
   hostLoading.value = true
   hostError.value = ''
   try {
-    const records = await listEnabledLinuxLoginHosts()
+    const records = await listLinuxLoginHistoryHosts()
     if (!Array.isArray(records)) throw new Error('主机列表数据无效')
     if (canView.value) hosts.value = records.map(({ host_id: id, host_name: hostName, host_ip: ip }) => {
       const name = hostName || `#${id}`
@@ -171,7 +190,7 @@ function filterQuery() {
   if (hostId.value) filters.host_id = hostId.value
   if (account.value.trim()) filters.account = account.value.trim()
   if (sourceIP.value.trim()) filters.source_ip = sourceIP.value.trim()
-  if (outcome.value) filters.outcome = outcome.value
+  if (activeTab.value === 'events' && outcome.value) filters.outcome = outcome.value
   return filters
 }
 
@@ -209,7 +228,27 @@ async function loadPage(number) {
 const showTotal = pagination.showTotal
 const retryPage = () => loadPage(requestedPage)
 
+async function loadStatistics() {
+  if (!canView.value || !query.value) return
+  const version = ++requestVersion
+  loading.value = true
+  try {
+    const data = await getLinuxLoginStatistics(query.value)
+    if (version !== requestVersion || !canView.value) return
+    if (typeof data?.configured !== 'boolean' || ![data.success, data.failure].every((count) => Number.isSafeInteger(count) && count >= 0) ||
+      !Array.isArray(data.trend) || !Array.isArray(data.source_ips) || !Array.isArray(data.hosts)) {
+      throw new Error('登录统计数据格式无效')
+    }
+    statistics.value = data
+  } catch (e) {
+    if (version === requestVersion && canView.value) error.value = e.message || '请稍后重试'
+  } finally {
+    if (version === requestVersion) loading.value = false
+  }
+}
+
 function changePage({ current, pageSize }) {
+  if (activeTab.value !== 'events') return
   const sizeChanged = pageSize !== pagination.pageSize
   pagination.pageSize = pageSize
   return loadPage(sizeChanged ? 1 : current)
@@ -221,14 +260,37 @@ function resetAndQuery() {
   pagination.total = 0
   pagination.showTotal = showTotal
   result.value = null
+  statistics.value = null
   error.value = ''
   rangeError.value = ''
   activeEvent.value = null
   loading.value = false
   query.value = canView.value ? filterQuery() : null
-  return loadPage(1)
+  return activeTab.value === 'statistics' ? loadStatistics() : loadPage(1)
 }
 const { schedule, submitNow } = useListFilter(resetAndQuery)
+
+function changeTab(tab) {
+  activeTab.value = tab
+  submitNow()
+}
+
+function openDetails({ result: selectedOutcome, host, ip, from, to }) {
+  outcome.value = selectedOutcome
+  if (host) hostId.value = Number(host)
+  if (ip) sourceIP.value = ip
+  if (from && to) {
+    const range = [dayjs(from).tz(timezone.value), dayjs(to).tz(timezone.value)]
+    for (const endpoint of range) presetEndpoints.add(endpoint)
+    dates.value = range
+  }
+  changeTab('events')
+}
+
+function refresh() {
+  loadHosts()
+  submitNow()
+}
 
 function updateAccount(value) {
   account.value = value
@@ -249,6 +311,7 @@ watch([routeHost, canView], ([value, allowed]) => {
   }
   const id = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : undefined
   hostId.value = Number.isSafeInteger(id) ? id : undefined
+  if (hostId.value) activeTab.value = 'events'
   if (allowed) loadHosts()
   if (!allowed) hosts.value = []
   submitNow()

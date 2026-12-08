@@ -10,7 +10,7 @@ import * as api from '@/api/linuxAudit'
 import { getHostById, getHostList } from '@/api/assets/host'
 import { checkPermission } from '@/directives/permission/permission'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
-import { Form, Menu, Modal, message } from 'ant-design-vue'
+import { Form, Menu, Modal, Select, Table, message } from 'ant-design-vue'
 import { RouterLink, useRouter } from 'vue-router'
 
 vi.mock('@/api/linuxAudit', () => ({
@@ -27,6 +27,8 @@ vi.mock('@/util/deleteConfirm', () => ({ openDeleteConfirm: vi.fn() }))
 vi.mock('ant-design-vue', async () => ({
   Form: (await vi.importActual('ant-design-vue')).Form,
   Menu: (await vi.importActual('ant-design-vue')).Menu,
+  Select: (await vi.importActual('ant-design-vue')).Select,
+  Table: (await vi.importActual('ant-design-vue')).Table,
   message: { success: vi.fn(), info: vi.fn(), error: vi.fn() },
   Modal: { confirm: vi.fn() },
 }))
@@ -72,6 +74,11 @@ const grant = (actions = all, hosts = true) => checkPermission.mockImplementatio
   actions.some((action) => code === `security:linux-audit:${action}`) || (hosts && code === 'assets:hosts:view'))
 const mountView = (component = LinuxAudit, props) => mount(component, { props, global: { stubs } })
 const click = (wrapper, text) => wrapper.findAll('button').find((el) => el.text() === text).trigger('click')
+const hostTable = (dialog) => dialog.find('[aria-label="候选主机"]').findComponent(table)
+async function selectHosts(dialog, keys) {
+  hostTable(dialog).props('rowSelection').onChange(keys)
+  await dialog.vm.$nextTick()
+}
 const selectRule = async (wrapper, key) => {
   await wrapper.findAll('[role="menuitem"]').find(el => el.text().includes(key === archived.id ? archived.name : active.name) &&
     (key === archived.id || !el.text().includes(archived.name))).trigger('click')
@@ -97,6 +104,34 @@ afterEach(() => {
 })
 
 describe('Linux 审计规则', () => {
+  it('已绑定主机实际分页，跨页勾选后批量确认包含两页选中的主机', async () => {
+    const assigned = Array.from({ length: 28 }, (_, index) => ({ id: index + 1, name: `host-${index + 1}` }))
+    api.listAuditRules.mockResolvedValue({ results: [{ ...active, assigned_hosts: assigned }, { ...archived, assigned_hosts: assigned }], count: 2 })
+    const computedStyle = window.getComputedStyle.bind(window)
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((element) => computedStyle(element))
+    const wrapper = mount(LinuxAudit, { global: { stubs: { ...stubs, 'a-select': Select, 'a-table': Table, 'a-pagination': false } } })
+    try {
+      await flushPromises()
+      const pane = wrapper.get('.audit-host-pane')
+      const rows = () => pane.findAll('tbody tr[data-row-key]')
+      expect(rows()).toHaveLength(10)
+      expect(rows()[0].text()).toContain('host-1')
+      expect(pane.text()).toContain('共 28 条记录')
+      await rows()[0].get('input[type="checkbox"]').setValue(true)
+      await pane.get('.ant-pagination-item-2').trigger('click')
+      expect(rows()[0].text()).toContain('host-11')
+      await rows()[0].get('input[type="checkbox"]').setValue(true)
+      await click(wrapper, '批量解除绑定')
+      const targets = Modal.confirm.mock.lastCall[0].content.children.find(node => node.type === 'ul')
+      expect(targets.children.map(node => node.children)).toEqual(['host-1', 'host-11'])
+      expect(api.revokeAuditRule).not.toHaveBeenCalled()
+      await selectRule(wrapper, archived.id)
+      expect(rows()[0].text()).toContain('host-1')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('历史规则通过同一个删除入口清理，且只提交选中的规则', async () => {
     grant(['view', 'delete', 'archive'])
     api.batchDeleteAuditRules.mockRejectedValueOnce(new Error('归档存储不可用'))
@@ -900,7 +935,7 @@ describe('主机审计', () => {
       rule_type: 'command', rule_config: { preset: 'privileged_exec' } }
     const deployer = mountView(HostAuditDialog, { mode: 'deploy', rule: { ...rule, assigned_hosts: [] } })
     await flushPromises()
-    await deployer.find('select').setValue(['7', '8'])
+    await selectHosts(deployer, [7, 8])
     await click(deployer, '确认绑定')
     expect(api.applyAuditRule).not.toHaveBeenCalled()
     expect(Modal.confirm.mock.lastCall[0].content).toContain('node-07')
@@ -923,9 +958,9 @@ describe('主机审计', () => {
     const deployer = mountView(HostAuditDialog, { mode: 'deploy', rule: { ...active, assigned_hosts: [] } })
     try {
       await flushPromises()
-      await deployer.find('select').setValue(['8'])
+      await selectHosts(deployer, [8])
       expect(deployer.find('a-alert-stub').exists()).toBe(false)
-      await deployer.find('select').setValue(['7'])
+      await selectHosts(deployer, [7])
       expect(deployer.find('a-alert-stub').attributes('description')).toContain('node-07：时钟快 27 秒')
       await click(deployer, '确认绑定')
       await Modal.confirm.mock.lastCall[0].onOk()
@@ -933,6 +968,25 @@ describe('主机审计', () => {
     } finally {
       deployer.unmount()
     }
+  })
+
+  it('按名称或 IP 筛选候选主机，已选主机不因搜索而丢失', async () => {
+    const dialog = mountView(HostAuditDialog, { mode: 'deploy', rule: { ...active, assigned_hosts: [] } })
+    await flushPromises()
+    const search = dialog.get('input[aria-label="搜索候选主机"]')
+    await search.setValue('10.0.0.7')
+    expect(hostTable(dialog).props('dataSource').map(({ value }) => value)).toEqual([7])
+    await selectHosts(dialog, [7])
+    hostTable(dialog).props('pagination').onChange(1, 20)
+    await search.setValue('NODE-08')
+    expect(hostTable(dialog).props('pagination')).toMatchObject({ current: 1, pageSize: 20 })
+    expect(hostTable(dialog).props('dataSource').map(({ value }) => value)).toEqual([8])
+    expect(hostTable(dialog).props('rowSelection')).toMatchObject({ selectedRowKeys: [7], preserveSelectedRowKeys: true })
+    expect(dialog.text()).toContain('已选 1 台主机')
+    await selectHosts(dialog, [7, 8])
+    await click(dialog, '确认绑定')
+    expect(Modal.confirm.mock.lastCall[0].content).toContain('node-07 (10.0.0.7)、node-08')
+    dialog.unmount()
   })
 
   it('批量解除绑定逐台处理，失败后仍继续，并保留失败主机供重试', async () => {
@@ -988,7 +1042,7 @@ describe('主机审计', () => {
     await click(wrapper, '创建绑定')
     await flushPromises()
     const dialog = wrapper.findComponent(HostAuditDialog)
-    expect(dialog.find('select').text()).not.toContain('node-07')
+    expect(hostTable(dialog).props('dataSource')).toEqual([])
     dialog.vm.$emit('close')
     await flushPromises()
     await click(wrapper, '解除绑定')

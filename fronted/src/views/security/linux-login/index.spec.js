@@ -13,7 +13,8 @@ import { linuxLoginPath } from '@/util/linuxLoginPermissions'
 vi.mock('@/api/linuxLogin', async (importOriginal) => ({
   ...await importOriginal(),
   listLinuxLoginEvents: vi.fn(),
-  listEnabledLinuxLoginHosts: vi.fn(),
+  getLinuxLoginStatistics: vi.fn(),
+  listLinuxLoginHistoryHosts: vi.fn(),
   getLinuxLoginSettings: vi.fn(),
   enableLinuxLoginIfNotEnabled: vi.fn(),
   updateLinuxLoginSettings: vi.fn(),
@@ -31,6 +32,13 @@ const select = {
 const range = { props: ['value', 'showTime', 'presets'], emits: ['update:value', 'change', 'openChange'], template: '<div />' }
 const stubs = {
   'a-card': slot, 'a-space': slot, 'a-spin': slot, 'a-modal': slot, 'a-tooltip': slot,
+  'a-tabs': {
+    emits: ['change'],
+    template: `<div><button @click="$emit('change', 'events')">登录明细</button>
+      <button @click="$emit('change', 'statistics')">登录统计</button><slot /></div>`,
+  },
+  'a-tab-pane': slot,
+  'a-statistic': { template: '<div><slot name="formatter" /></div>' },
   'a-progress': true,
   'a-descriptions': slot, 'a-descriptions-item': slot, 'a-form-item': slot,
   'a-alert': { props: ['message'], template: '<div>{{ message }}<slot name="action" /></div>' },
@@ -73,7 +81,7 @@ async function open(query = {}) {
 beforeEach(() => {
   vi.resetAllMocks()
   Object.assign(store.state, { user: { timezone: 'America/New_York' }, perms: view, role_codes: [] })
-  api.listEnabledLinuxLoginHosts.mockResolvedValue([{ host_id: 7, host_name: 'node', host_ip: '192.0.2.7' }])
+  api.listLinuxLoginHistoryHosts.mockResolvedValue([{ host_id: 7, host_name: 'node', host_ip: '192.0.2.7' }])
   api.listLinuxLoginEvents.mockResolvedValue(eventPage())
 })
 
@@ -85,7 +93,7 @@ afterEach(() => {
 describe('SSH 登录审计', () => {
   it('真实表格在缓存路由中可从有记录切到加载、空结果再返回', async () => {
     const hostName = 'production-application-node-07'
-    api.listEnabledLinuxLoginHosts.mockResolvedValue([{ host_id: 7, host_name: hostName, host_ip: '192.0.2.7' }])
+    api.listLinuxLoginHistoryHosts.mockResolvedValue([{ host_id: 7, host_name: hostName, host_ip: '192.0.2.7' }])
     const event = { time: '2026-03-08T12:00:00Z', host_id: 7, account: 'ops', original: 'sample' }
     api.listLinuxLoginEvents.mockResolvedValueOnce(eventPage([event, { ...event }], { count: 151, matchedCount: 151 }))
     let finish
@@ -146,8 +154,56 @@ describe('SSH 登录审计', () => {
     store.state.perms = [view[0], configure]
     await open({ host_id: 7 })
     expect(api.listLinuxLoginEvents).not.toHaveBeenCalled()
-    expect(api.listEnabledLinuxLoginHosts).not.toHaveBeenCalled()
+    expect(api.listLinuxLoginHistoryHosts).not.toHaveBeenCalled()
+    expect(api.getLinuxLoginStatistics).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('没有 SSH 登录审计查看权限')
+  })
+
+  it('登录统计按范围聚合，点击时间段或失败来源回到带筛选的明细', async () => {
+    const from = '2026-03-08T12:00:00.000Z'
+    const to = '2026-03-08T12:04:59.999Z'
+    api.getLinuxLoginStatistics.mockResolvedValue({
+      configured: true, success: 10001, failure: 3,
+      trend: [{ from, to, success: 10001, failure: 3 }],
+      source_ips: [{ key: '192.0.2.1', label: '192.0.2.1', count: 3 }], hosts: [],
+    })
+    await open({ host_id: 7 })
+    expect(api.getLinuxLoginStatistics).not.toHaveBeenCalled()
+    await wrapper.get('select[aria-label="认证结果"]').setValue('success')
+    await click(wrapper, '登录统计')
+    await flushPromises()
+    expect(api.getLinuxLoginStatistics.mock.calls[0][0]).toMatchObject({ host_id: 7 })
+    expect(api.getLinuxLoginStatistics.mock.calls[0][0]).not.toHaveProperty('outcome')
+    expect(wrapper.get('[aria-label="查看认证事件总数明细"]').text()).toBe('10004')
+    const timeLink = wrapper.findAll('a').find((link) => link.text().includes('2026-03-08 08:00:00'))
+    await timeLink.trigger('click')
+    await flushPromises()
+    expect(api.listLinuxLoginEvents.mock.calls.at(-1)[0]).toMatchObject({ from, to, host_id: 7, pageNumber: 1 })
+    expect(api.listLinuxLoginEvents.mock.calls.at(-1)[0]).not.toHaveProperty('outcome')
+
+    await click(wrapper, '登录统计')
+    await flushPromises()
+    await wrapper.findAll('a').find((link) => link.text() === '192.0.2.1').trigger('click')
+    await flushPromises()
+    expect(api.listLinuxLoginEvents.mock.calls.at(-1)[0]).toMatchObject({
+      from, to, host_id: 7, source_ip: '192.0.2.1', outcome: 'failure', pageNumber: 1,
+    })
+  })
+
+  it('刷新同步更新历史主机选项，并能按该主机筛选', async () => {
+    api.listLinuxLoginHistoryHosts.mockResolvedValueOnce([])
+    await open()
+    const host = wrapper.get('select[aria-label="主机"]')
+    expect(host.findAll('option')).toHaveLength(1)
+
+    api.listLinuxLoginHistoryHosts.mockResolvedValue([{ host_id: 42, host_name: 'history-node' }])
+    api.listLinuxLoginEvents.mockResolvedValue(eventPage([{ host_id: 42, host_name: 'history-node' }]))
+    await click(wrapper, '刷新')
+    await flushPromises()
+    expect(host.get('option[value="42"]').text()).toBe('history-node')
+    await host.setValue('42')
+    await flushPromises()
+    expect(api.listLinuxLoginEvents.mock.calls.at(-1)[0]).toMatchObject({ host_id: 42, pageNumber: 1 })
   })
 
   it('从主机链接预筛选，按用户时区显示并允许只读用户查看原始日志', async () => {

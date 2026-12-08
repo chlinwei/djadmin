@@ -14,7 +14,7 @@ describe('状态与主机事实查询方法', () => {
   it.each([
     [() => refreshHostInfo(7), ['assets/hosts/7/refresh-info/']],
     [() => batchRefreshHostInfo([7, 8]), ['assets/hosts/refresh-info/', { ids: '7,8' }]],
-    [() => getHostStatistics(), ['assets/hosts/statistics/']],
+    [() => getHostStatistics({ group_id: 3, environment: 9 }), ['assets/hosts/statistics/', { group_id: 3, environment: 9 }]],
     [() => checkLogCollectionStatus(7), ['monitor/log-targets/7/check-status/']],
     [() => testElasticsearchCluster(7), ['monitor/elasticsearch-clusters/7/test-connection/']],
     [() => refreshApplicationServiceRuntimeStatus(7), ['assets/application-services/7/refresh-runtime-status/', {}, 120000, {}]],

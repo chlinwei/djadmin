@@ -196,6 +196,7 @@
                     <span>主机列表</span>
                     <a-tag v-if="selectedGroupId" color="cyan" style="margin-left: 8px;">{{ selectedGroupName || '当前分组' }}</a-tag>
                     <a-tag v-else color="default" style="margin-left: 8px;">全部分组</a-tag>
+                    <a-tag v-if="scopeEnvironmentId" color="cyan">{{ datasources[0]?.environment_name || `环境 #${scopeEnvironmentId}` }}</a-tag>
                 </template>
 
                 <a-table
@@ -627,6 +628,7 @@ const activeSearchText = ref('')
 const hostIdSearchText = ref('')
 const activeHostIdFilter = ref(null)
 const agentStatusFilter = ref('all')
+const scopeEnvironmentId = ref(0)
 const selectedGroupId = ref(0)
 const selectedGroupName = ref('全部分组')
 const groupDialogVisible = ref(false)
@@ -1110,6 +1112,8 @@ const submitAgentManage = async () => {
 
 const loadHostList = async ({ refreshRuntime = true } = {}) => {
     const queryToken = ++hostListQueryToken.value
+    // 下钻只读取统计对应的集合，避免自动采集改变本次查看的结果。
+    refreshRuntime = refreshRuntime && !['online', 'offline'].includes(route.query.agent_status)
     loading.value = true
     try {
         const params = {
@@ -1121,8 +1125,11 @@ const loadHostList = async ({ refreshRuntime = true } = {}) => {
         if (activeHostIdFilter.value) {
             params.host_id = activeHostIdFilter.value
         }
-        if (agentStatusFilter.value && agentStatusFilter.value !== 'all') {
+        if (agentStatusFilter.value !== 'all') {
             params.agent_status = agentStatusFilter.value
+        }
+        if (scopeEnvironmentId.value) {
+            params.environment = scopeEnvironmentId.value
         }
         if (selectedGroupId.value && selectedGroupId.value !== 0) {
             params.group_id = selectedGroupId.value
@@ -1137,9 +1144,7 @@ const loadHostList = async ({ refreshRuntime = true } = {}) => {
             const mergedRows = refreshRuntime ? rows : preserveRuntimeFields(rows)
             const filteredRows = filterHostsByAgentStatus(mergedRows)
             datasources.value = filteredRows
-            pagination.total = ['all', 'clock_abnormal'].includes(agentStatusFilter.value)
-                ? (res.data.data.count || 0)
-                : filteredRows.length
+            pagination.total = res.data.data.count || 0
 
             // 两阶段加载：先渲染已落库列表，再读取在线主机的当前事实。
             // 这是查看，不要求主机修改权限。
@@ -1599,7 +1604,8 @@ const resetAllFilters = async () => {
     pagination.current = 1
 
     const hasRouteFilters = Boolean(
-        route.query.group_id || route.query.search || route.query.host_id
+        route.query.group_id || route.query.search || route.query.host_id ||
+        route.query.environment || route.query.agent_status
     )
     if (hasRouteFilters) {
         await router.replace({ path: route.path, query: {} })
@@ -1751,6 +1757,12 @@ const applyRouteFilters = async () => {
         ? (groups.value.find((group) => group.key === selectedGroupId.value)?.name || '当前分组')
         : '全部分组'
 
+    const initialEnvironmentId = Number(route.query.environment || 0)
+    scopeEnvironmentId.value = Number.isSafeInteger(initialEnvironmentId) && initialEnvironmentId > 0
+        ? initialEnvironmentId : 0
+    agentStatusFilter.value = ['online', 'offline', 'clock_abnormal'].includes(route.query.agent_status)
+        ? route.query.agent_status : 'all'
+
     const initialSearchText = String(route.query.search || '').trim()
 
     searchText.value = initialSearchText
@@ -1817,8 +1829,10 @@ onMounted(async () => {
 })
 
 watch(
-    () => [route.query.group_id, route.query.search, route.query.host_id],
+    () => [route.path, route.query.group_id, route.query.search, route.query.host_id,
+        route.query.environment, route.query.agent_status],
     async () => {
+        if (route.name !== '主机管理') return
         await applyRouteFilters()
     },
     { immediate: true }

@@ -354,6 +354,7 @@ CREATE TABLE assets_application_deployment (
   last_status_check_time timestamp(6) DEFAULT NULL,
   runtime_status varchar(16) NOT NULL,
   runtime_status_output text NOT NULL,
+  container_runtime jsonb,
   ha_role varchar(16) NOT NULL,
   runtime_variables jsonb NOT NULL,
   PRIMARY KEY (id),

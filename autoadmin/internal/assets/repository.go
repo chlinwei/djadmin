@@ -244,12 +244,14 @@ func (r *Repository) ListHosts(ctx context.Context, search string, groupID, envi
 	return rows, count, err
 }
 
-func (r *Repository) HostStatistics(ctx context.Context) (db.GetHostStatisticsSummaryRow, []db.GetHostStatisticsDistributionsRow, error) {
-	summary, err := r.queries.GetHostStatisticsSummary(ctx)
+func (r *Repository) HostStatistics(ctx context.Context, groupID, environmentID int64) (db.GetHostStatisticsSummaryRow, []db.GetHostStatisticsDistributionsRow, error) {
+	group := sql.NullInt64{Int64: groupID, Valid: true}
+	environment := sql.NullInt64{Int64: environmentID, Valid: true}
+	summary, err := r.queries.GetHostStatisticsSummary(ctx, db.GetHostStatisticsSummaryParams{GroupID: group, EnvironmentID: environment})
 	if err != nil {
 		return db.GetHostStatisticsSummaryRow{}, nil, err
 	}
-	distributions, err := r.queries.GetHostStatisticsDistributions(ctx)
+	distributions, err := r.queries.GetHostStatisticsDistributions(ctx, db.GetHostStatisticsDistributionsParams{GroupID: group, EnvironmentID: environment})
 	return summary, distributions, err
 }
 

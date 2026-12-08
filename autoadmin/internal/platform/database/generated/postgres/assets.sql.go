@@ -2045,7 +2045,7 @@ func (q *Queries) GetApplication(ctx context.Context, id int64) (GetApplicationR
 const getApplicationDeploymentDetail = `-- name: GetApplicationDeploymentDetail :one
 SELECT d.id,d.create_time,d.update_time,d.remark,d.instance_name,d.enabled,d.host_id,
        COALESCE(h.ip,'') AS host_ip,d.runtime_status,d.runtime_status_output,d.last_status_check_time,d.ha_role,
-       d.runtime_variables,
+       d.runtime_variables,COALESCE(d.container_runtime, 'null') AS container_runtime,
        CAST(COALESCE((SELECT s.application_id FROM assets_application_service_deployment l JOIN assets_application_service s ON s.id=l.service_id WHERE l.deployment_id=d.id ORDER BY l.id LIMIT 1), 0) AS bigint) AS application_id
 FROM assets_application_deployment d
 JOIN assets_host h ON h.id=d.host_id
@@ -2066,10 +2066,11 @@ type GetApplicationDeploymentDetailRow struct {
 	LastStatusCheckTime sql.NullTime    `json:"last_status_check_time"`
 	HaRole              string          `json:"ha_role"`
 	RuntimeVariables    json.RawMessage `json:"runtime_variables"`
+	ContainerRuntime    json.RawMessage `json:"container_runtime"`
 	ApplicationID       int64           `json:"application_id"`
 }
 
-// 按 id 取单个部署实例。列集与 ListApplicationDeployments 完全一致（同一份映射），
+// 按 id 取单个部署实例。列表不返回容器运行快照，
 // 供"保存后回读""进详情/控制"这类**按 id** 的场景使用。
 //
 // 存在的理由：这些场景原先复用列表查询（`LIMIT 1` 或 `Size: 100000`）在内存里找目标行，
@@ -2092,6 +2093,7 @@ func (q *Queries) GetApplicationDeploymentDetail(ctx context.Context, id int64) 
 		&i.LastStatusCheckTime,
 		&i.HaRole,
 		&i.RuntimeVariables,
+		&i.ContainerRuntime,
 		&i.ApplicationID,
 	)
 	return i, err
@@ -2604,6 +2606,8 @@ SELECT 'os' AS dimension,
        COUNT(h.id) AS host_count
 FROM assets_host h
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+WHERE ($1 = 0 OR h.group_id = $1)
+  AND ($2 = 0 OR h.environment_id = $2)
 GROUP BY category, version
 UNION ALL
 SELECT 'kernel' AS dimension, '内核版本' AS category,
@@ -2611,6 +2615,8 @@ SELECT 'kernel' AS dimension, '内核版本' AS category,
        COUNT(h.id) AS host_count
 FROM assets_host h
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+WHERE ($1 = 0 OR h.group_id = $1)
+  AND ($2 = 0 OR h.environment_id = $2)
 GROUP BY version
 UNION ALL
 SELECT 'architecture' AS dimension, 'CPU 架构' AS category,
@@ -2618,6 +2624,8 @@ SELECT 'architecture' AS dimension, 'CPU 架构' AS category,
        COUNT(h.id) AS host_count
 FROM assets_host h
 LEFT JOIN assets_hosthardware hw ON hw.host_id = h.id
+WHERE ($1 = 0 OR h.group_id = $1)
+  AND ($2 = 0 OR h.environment_id = $2)
 GROUP BY version
 UNION ALL
 SELECT 'agent' AS dimension, 'Agent 版本' AS category,
@@ -2625,8 +2633,15 @@ SELECT 'agent' AS dimension, 'Agent 版本' AS category,
        COUNT(h.id) AS host_count
 FROM assets_host h
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+WHERE ($1 = 0 OR h.group_id = $1)
+  AND ($2 = 0 OR h.environment_id = $2)
 GROUP BY version
 `
+
+type GetHostStatisticsDistributionsParams struct {
+	GroupID       interface{} `json:"group_id"`
+	EnvironmentID interface{} `json:"environment_id"`
+}
 
 type GetHostStatisticsDistributionsRow struct {
 	Dimension string      `json:"dimension"`
@@ -2635,8 +2650,8 @@ type GetHostStatisticsDistributionsRow struct {
 	HostCount int64       `json:"host_count"`
 }
 
-func (q *Queries) GetHostStatisticsDistributions(ctx context.Context) ([]GetHostStatisticsDistributionsRow, error) {
-	rows, err := q.db.QueryContext(ctx, getHostStatisticsDistributions)
+func (q *Queries) GetHostStatisticsDistributions(ctx context.Context, arg GetHostStatisticsDistributionsParams) ([]GetHostStatisticsDistributionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, getHostStatisticsDistributions, arg.GroupID, arg.EnvironmentID)
 	if err != nil {
 		return nil, err
 	}
@@ -2668,15 +2683,22 @@ SELECT COUNT(*) AS total_hosts,
        COUNT(CASE WHEN COALESCE(NULLIF(s.os_id, ''), NULLIF(s.os_id_like, ''), NULLIF(s.os_type, '')) IS NOT NULL THEN 1 END) AS recognized_os_hosts
 FROM assets_host h
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
+WHERE ($1 = 0 OR h.group_id = $1)
+  AND ($2 = 0 OR h.environment_id = $2)
 `
+
+type GetHostStatisticsSummaryParams struct {
+	GroupID       interface{} `json:"group_id"`
+	EnvironmentID interface{} `json:"environment_id"`
+}
 
 type GetHostStatisticsSummaryRow struct {
 	TotalHosts        int64 `json:"total_hosts"`
 	RecognizedOsHosts int64 `json:"recognized_os_hosts"`
 }
 
-func (q *Queries) GetHostStatisticsSummary(ctx context.Context) (GetHostStatisticsSummaryRow, error) {
-	row := q.db.QueryRowContext(ctx, getHostStatisticsSummary)
+func (q *Queries) GetHostStatisticsSummary(ctx context.Context, arg GetHostStatisticsSummaryParams) (GetHostStatisticsSummaryRow, error) {
+	row := q.db.QueryRowContext(ctx, getHostStatisticsSummary, arg.GroupID, arg.EnvironmentID)
 	var i GetHostStatisticsSummaryRow
 	err := row.Scan(&i.TotalHosts, &i.RecognizedOsHosts)
 	return i, err
@@ -3733,17 +3755,19 @@ func (q *Queries) ListDeploymentControlContexts(ctx context.Context, id int64) (
 }
 
 const listDeploymentRuntimeSnapshots = `-- name: ListDeploymentRuntimeSnapshots :many
-SELECT id, runtime_status, runtime_status_output, last_status_check_time
+SELECT id, runtime_status, runtime_status_output, last_status_check_time,
+       COALESCE(container_runtime, 'null') AS container_runtime
 FROM assets_application_deployment
 WHERE id = ANY($1::bigint[])
 ORDER BY id
 `
 
 type ListDeploymentRuntimeSnapshotsRow struct {
-	ID                  int64        `json:"id"`
-	RuntimeStatus       string       `json:"runtime_status"`
-	RuntimeStatusOutput string       `json:"runtime_status_output"`
-	LastStatusCheckTime sql.NullTime `json:"last_status_check_time"`
+	ID                  int64           `json:"id"`
+	RuntimeStatus       string          `json:"runtime_status"`
+	RuntimeStatusOutput string          `json:"runtime_status_output"`
+	LastStatusCheckTime sql.NullTime    `json:"last_status_check_time"`
+	ContainerRuntime    json.RawMessage `json:"container_runtime"`
 }
 
 func (q *Queries) ListDeploymentRuntimeSnapshots(ctx context.Context, deploymentIds []int64) ([]ListDeploymentRuntimeSnapshotsRow, error) {
@@ -3760,6 +3784,7 @@ func (q *Queries) ListDeploymentRuntimeSnapshots(ctx context.Context, deployment
 			&i.RuntimeStatus,
 			&i.RuntimeStatusOutput,
 			&i.LastStatusCheckTime,
+			&i.ContainerRuntime,
 		); err != nil {
 			return nil, err
 		}
@@ -4010,6 +4035,58 @@ func (q *Queries) ListHostMonitors(ctx context.Context, hostID int64) ([]ListHos
 			&i.InstallMessage,
 			&i.RetryCount,
 			&i.UpdateTime,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHostStatisticsStatus = `-- name: ListHostStatisticsStatus :many
+SELECT h.instance_name, h.agent_online_time, h.collect_status, h.collect_time,
+       h.group_id, COALESCE(g.name, '') AS group_name,
+       h.environment_id, COALESCE(e.name, '') AS environment_name
+FROM assets_host h
+LEFT JOIN assets_hostgroup g ON g.id = h.group_id
+LEFT JOIN assets_business_environment e ON e.id = h.environment_id
+`
+
+type ListHostStatisticsStatusRow struct {
+	InstanceName    sql.NullString `json:"instance_name"`
+	AgentOnlineTime sql.NullTime   `json:"agent_online_time"`
+	CollectStatus   string         `json:"collect_status"`
+	CollectTime     sql.NullTime   `json:"collect_time"`
+	GroupID         sql.NullInt64  `json:"group_id"`
+	GroupName       string         `json:"group_name"`
+	EnvironmentID   sql.NullInt64  `json:"environment_id"`
+	EnvironmentName string         `json:"environment_name"`
+}
+
+func (q *Queries) ListHostStatisticsStatus(ctx context.Context) ([]ListHostStatisticsStatusRow, error) {
+	rows, err := q.db.QueryContext(ctx, listHostStatisticsStatus)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHostStatisticsStatusRow{}
+	for rows.Next() {
+		var i ListHostStatisticsStatusRow
+		if err := rows.Scan(
+			&i.InstanceName,
+			&i.AgentOnlineTime,
+			&i.CollectStatus,
+			&i.CollectTime,
+			&i.GroupID,
+			&i.GroupName,
+			&i.EnvironmentID,
+			&i.EnvironmentName,
 		); err != nil {
 			return nil, err
 		}
@@ -5318,16 +5395,18 @@ func (q *Queries) UpdateCredential(ctx context.Context, arg UpdateCredentialPara
 const updateDeploymentRuntimeStatus = `-- name: UpdateDeploymentRuntimeStatus :exec
 UPDATE assets_application_deployment
 SET update_time = $1, runtime_status = $2,
-    runtime_status_output = $3, last_status_check_time = $4
-WHERE id = $5
+    runtime_status_output = $3, last_status_check_time = $4,
+    container_runtime = $5
+WHERE id = $6
 `
 
 type UpdateDeploymentRuntimeStatusParams struct {
-	UpdateTime          time.Time    `json:"update_time"`
-	RuntimeStatus       string       `json:"runtime_status"`
-	RuntimeStatusOutput string       `json:"runtime_status_output"`
-	LastStatusCheckTime sql.NullTime `json:"last_status_check_time"`
-	ID                  int64        `json:"id"`
+	UpdateTime          time.Time       `json:"update_time"`
+	RuntimeStatus       string          `json:"runtime_status"`
+	RuntimeStatusOutput string          `json:"runtime_status_output"`
+	LastStatusCheckTime sql.NullTime    `json:"last_status_check_time"`
+	ContainerRuntime    json.RawMessage `json:"container_runtime"`
+	ID                  int64           `json:"id"`
 }
 
 func (q *Queries) UpdateDeploymentRuntimeStatus(ctx context.Context, arg UpdateDeploymentRuntimeStatusParams) error {
@@ -5336,6 +5415,7 @@ func (q *Queries) UpdateDeploymentRuntimeStatus(ctx context.Context, arg UpdateD
 		arg.RuntimeStatus,
 		arg.RuntimeStatusOutput,
 		arg.LastStatusCheckTime,
+		arg.ContainerRuntime,
 		arg.ID,
 	)
 	return err

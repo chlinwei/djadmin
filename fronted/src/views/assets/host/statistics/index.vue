@@ -1,6 +1,6 @@
 <template>
     <div class="host-statistics-page">
-        <a-card :bordered="false" class="page-header">
+        <a-card :bordered="false" :body-style="{ display: 'none' }" class="page-header">
             <template #title>
                 <a-space>
                     <FontAwesomeIcon :icon="['fas', 'chart-pie']" />
@@ -20,19 +20,47 @@
                     </a-button>
                 </a-space>
             </template>
-
-            <a-alert
-                type="info"
-                show-icon
-                message="统计口径"
-                description="按主机最近一次采集并保存的信息统计；未采集或无法识别的字段会计入“未知”。此页不表示历史版本变化。"
-                class="scope-alert"
-            />
         </a-card>
 
-        <a-alert v-if="errorMessage" type="error" show-icon :message="errorMessage" class="load-error" />
+        <div class="scope-filters">
+            <a-select
+                v-model:value="environment"
+                aria-label="环境"
+                placeholder="全部环境"
+                :options="environmentOptions"
+                :getPopupContainer="getPopupContainer"
+                :virtual="false"
+                allow-clear
+                class="scope-filter"
+                @change="loadStatistics"
+            />
+            <a-select
+                v-model:value="groupId"
+                aria-label="主机分组"
+                placeholder="全部分组"
+                :options="groupOptions"
+                :getPopupContainer="getPopupContainer"
+                :virtual="false"
+                allow-clear
+                class="scope-filter"
+                @change="loadStatistics"
+            />
+        </div>
 
-        <a-spin :spinning="loading">
+        <a-alert
+            v-if="errorMessage"
+            type="error"
+            show-icon
+            :message="errorMessage"
+            :description="statistics ? '当前显示上次成功加载的统计。' : undefined"
+            class="load-error"
+        />
+
+        <a-card v-if="loading && !statistics">
+            <div role="status">正在加载主机统计…</div>
+            <a-skeleton active :paragraph="{ rows: 2 }" />
+        </a-card>
+        <a-spin v-if="statistics" :spinning="loading">
             <a-row :gutter="[16, 16]" class="summary-row">
                 <a-col :xs="24" :md="8">
                     <a-card>
@@ -47,6 +75,23 @@
                 <a-col :xs="24" :md="8">
                     <a-card>
                         <a-statistic title="操作系统未知" :value="unknownOSHosts" suffix="台" />
+                    </a-card>
+                </a-col>
+            </a-row>
+
+            <a-row :gutter="[16, 16]" class="summary-row">
+                <a-col :span="24">
+                    <a-card title="Agent 连接">
+                        <a-row :gutter="[12, 12]">
+                            <a-col v-for="item in agentStatuses" :key="item.key" :span="8">
+                                <router-link
+                                    v-if="item.link && item.count > 0"
+                                    :to="{ path: '/assets/hosts', query: { ...scopeQuery, agent_status: item.key } }"
+                                    class="status-link"
+                                >{{ item.label }} {{ item.count }} 台</router-link>
+                                <span v-else>{{ item.label }} {{ item.count }} 台</span>
+                            </a-col>
+                        </a-row>
                     </a-card>
                 </a-col>
             </a-row>
@@ -79,20 +124,39 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getHostStatistics } from '@/api/assets/host'
+import { resolvePopupContainerByContext } from '@/util/popupContainer'
+
+// Vue 热更新会用新组件定义覆盖运行时名称；保留与路由缓存名单一致的名称。
+defineOptions({ name: 'view_assets_hosts_statistics' })
 
 const router = useRouter()
 const loading = ref(false)
 const errorMessage = ref('')
-const statistics = ref({
-    total_hosts: 0,
-    recognized_os_hosts: 0,
-    os_versions: [],
-    kernels: [],
-    architectures: [],
-    agent_versions: [],
+const snapshot = ref(null)
+const groupId = ref()
+const environment = ref()
+const groupOptions = ref([])
+const environmentOptions = ref([])
+const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
+const scopeQuery = computed(() => ({
+    ...(groupId.value ? { group_id: groupId.value } : {}),
+    ...(environment.value ? { environment: environment.value } : {}),
+}))
+const scopeKey = computed(() => `${groupId.value || 0}:${environment.value || 0}`)
+const statistics = computed(() => snapshot.value?.scope === scopeKey.value ? snapshot.value.data : null)
+let requestId = 0
+
+const agentStatuses = computed(() => {
+    const { online, disconnected, never_connected } = statistics.value.agent_status
+    return [
+        { key: 'online', label: '在线', count: online, link: true },
+        // 主机管理的「离线」包含所有没有当前会话的主机。
+        { key: 'offline', label: '离线', count: disconnected + never_connected, link: true },
+        { key: 'never_connected', label: '其中从未连接', count: never_connected },
+    ]
 })
 
 const unknownOSHosts = computed(() => Math.max(
@@ -168,29 +232,48 @@ const sections = computed(() => {
 })
 
 async function loadStatistics() {
+    const currentRequest = ++requestId
+    const scope = scopeKey.value
     loading.value = true
     errorMessage.value = ''
     try {
-        const response = await getHostStatistics()
+        const response = await getHostStatistics(scopeQuery.value)
+        if (currentRequest !== requestId) return
         const data = response?.data?.data
+        if (response?.data?.code !== 200) {
+            throw new Error(response?.data?.msg || '主机统计加载失败')
+        }
         if (!data
             || !Number.isFinite(Number(data.total_hosts))
             || !Number.isFinite(Number(data.recognized_os_hosts))
             || !Array.isArray(data.os_versions)
             || !Array.isArray(data.kernels)
             || !Array.isArray(data.architectures)
-            || !Array.isArray(data.agent_versions)) {
+            || !Array.isArray(data.agent_versions)
+            || !Array.isArray(data.groups)
+            || !Array.isArray(data.environments)
+            || !['online', 'disconnected', 'never_connected'].every((key) =>
+                Number.isInteger(data.agent_status?.[key]) && data.agent_status[key] >= 0)) {
             throw new Error('主机统计接口返回格式无效')
         }
-        statistics.value = data
+        groupOptions.value = data.groups.map(({ id, name }) => ({ value: id, label: name }))
+        environmentOptions.value = data.environments.map(({ id, name }) => ({ value: id, label: name }))
+        snapshot.value = { scope, data }
     } catch (error) {
+        if (currentRequest !== requestId) return
         errorMessage.value = error?.response?.data?.msg || error?.message || '主机统计加载失败'
     } finally {
-        loading.value = false
+        if (currentRequest === requestId) loading.value = false
     }
 }
 
-onMounted(loadStatistics)
+function loadWhenVisible() {
+    // 首次进入缓存页会同时触发 mounted 和 activated，不重复发请求。
+    if (!loading.value) loadStatistics()
+}
+
+onMounted(loadWhenVisible)
+onActivated(loadWhenVisible)
 </script>
 
 <style scoped>
@@ -202,16 +285,28 @@ onMounted(loadStatistics)
     margin-bottom: 16px;
 }
 
-.scope-alert {
-    margin-top: 8px;
-}
-
 .load-error {
     margin-bottom: 16px;
 }
 
 .summary-row {
     margin-bottom: 16px;
+}
+
+.scope-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+
+.scope-filter {
+    width: 180px;
+    max-width: 100%;
+}
+
+.status-link {
+    font-weight: 600;
 }
 
 .distribution-card {

@@ -266,7 +266,7 @@ CREATE TABLE `assets_application_service` (
 CREATE TABLE `assets_application_deployment` (
   `id` bigint NOT NULL AUTO_INCREMENT, `create_time` datetime(6) NOT NULL, `update_time` datetime(6) NOT NULL, `remark` longtext,
   `instance_name` varchar(128) NOT NULL, `enabled` BOOLEAN NOT NULL, `host_id` bigint NOT NULL, `last_status_check_time` datetime(6) DEFAULT NULL,
-  `runtime_status` varchar(16) NOT NULL, `runtime_status_output` longtext NOT NULL, `ha_role` varchar(16) NOT NULL, `runtime_variables` json NOT NULL,
+  `runtime_status` varchar(16) NOT NULL, `runtime_status_output` longtext NOT NULL, `container_runtime` json DEFAULT NULL, `ha_role` varchar(16) NOT NULL, `runtime_variables` json NOT NULL,
   PRIMARY KEY (`id`), UNIQUE KEY `unique_host_application_instance` (`host_id`,`instance_name`),
   CONSTRAINT `assets_application_deployment_host_fk` FOREIGN KEY (`host_id`) REFERENCES `assets_host` (`id`)
 );

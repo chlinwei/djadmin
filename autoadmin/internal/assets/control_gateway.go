@@ -60,10 +60,43 @@ func (r *Repository) deploymentControl(ctx context.Context, id int64) (string, m
 			return "", nil, ErrDeploymentControlConflict
 		}
 	}
+	// 容器目标保存在模板的独立配置中，不在通用控制上下文里。
+	if err := loadContainerControlTarget(ctx, queries, contexts[0].TemplateID, params); err != nil {
+		return "", nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return "", nil, err
 	}
 	return contexts[0].InstanceName, params, nil
+}
+
+func loadContainerControlTarget(ctx context.Context, queries *db.Queries, templateID int64, params map[string]any) error {
+	switch params["control_type"] {
+	case "docker":
+		config, err := queries.GetTemplateDockerConfig(ctx, templateID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("部署模板 %d 缺少 Docker 控制配置", templateID)
+		}
+		if err != nil {
+			return fmt.Errorf("读取 Docker 控制配置: %w", err)
+		}
+		params["docker_config"] = map[string]string{"container_name": strings.TrimSpace(config.ContainerName)}
+	case "docker_compose":
+		config, err := queries.GetTemplateComposeConfig(ctx, templateID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("部署模板 %d 缺少 Docker Compose 控制配置", templateID)
+		}
+		if err != nil {
+			return fmt.Errorf("读取 Docker Compose 控制配置: %w", err)
+		}
+		params["compose_config"] = map[string]string{
+			"project_name":      strings.TrimSpace(config.ProjectName),
+			"service_name":      strings.TrimSpace(config.ServiceName),
+			"working_directory": strings.TrimSpace(config.WorkingDirectory),
+			"compose_file_path": strings.TrimSpace(config.ComposeFilePath),
+		}
+	}
+	return nil
 }
 
 func deploymentControlContext(ctx context.Context, queries *db.Queries, id int64) (db.ListDeploymentControlContextsRow, error) {
@@ -93,11 +126,11 @@ func deploymentControlContexts(ctx context.Context, queries *db.Queries, id int6
 	}
 	return rows, nil
 }
-func (r *Repository) updateRuntimeStatus(ctx context.Context, id int64, status, output string) error {
+func (r *Repository) updateRuntimeStatus(ctx context.Context, id int64, status, output string, containers json.RawMessage) error {
 	now := time.Now().UTC()
 	return r.queries.UpdateDeploymentRuntimeStatus(ctx, db.UpdateDeploymentRuntimeStatusParams{
 		UpdateTime: now, RuntimeStatus: status, RuntimeStatusOutput: output,
-		LastStatusCheckTime: sql.NullTime{Time: now, Valid: true}, ID: id,
+		LastStatusCheckTime: sql.NullTime{Time: now, Valid: true}, ContainerRuntime: containers, ID: id,
 	})
 }
 func (s *Service) executeDeploymentControl(ctx context.Context, gateway *agent.Gateway, id int64, action string) (map[string]any, error) {
@@ -127,35 +160,112 @@ func (s *Service) executeDeploymentControl(ctx context.Context, gateway *agent.G
 		return nil, ErrAgentUnavailable
 	}
 	status := response.Status
-	controlType, _ := params["control_type"].(string)
-	runtime := deploymentControlRuntimeStatus(action, controlType, response)
+	runtime := deploymentControlRuntimeStatus(action, params, response)
 	output := fmt.Sprintf("action=%s control_type=%v service_name=%v systemd_scope=%v exit_code=%d\n%s",
 		action, params["control_type"], params["service_name"], params["systemd_scope"], response.ExitCode,
 		strings.TrimSpace(strings.Join([]string{response.Stdout, response.Stderr, response.ErrorMessage}, "\n")))
-	if err := s.repository.updateRuntimeStatus(ctx, id, runtime, output); err != nil {
+	var containers json.RawMessage
+	if action == "status" && (runtime == "running" || runtime == "stopped") &&
+		(params["control_type"] == "docker" || params["control_type"] == "docker_compose") {
+		containers, err = containerRuntimeSnapshot(response.ResultDataJson)
+		if err != nil {
+			s.persistRuntimeCheckFailure(ctx, id, action, err)
+			return nil, err
+		}
+	}
+	if err := s.repository.updateRuntimeStatus(ctx, id, runtime, output, containers); err != nil {
 		return nil, err
 	}
 	return map[string]any{"job_id": response.JobId, "action": action, "status": status, "output": response.Stdout, "exit_code": response.ExitCode, "runtime_status": runtime}, nil
 }
 
-func deploymentControlRuntimeStatus(action, controlType string, response *pb.AutomationExecuteResponse) string {
-	runtime := "unknown"
-	if action == "status" {
-		if response.ExitCode == 0 {
-			runtime = "running"
-		} else {
-			runtime = "stopped"
-			// systemctl 的未知单元、权限或总线错误不是“已停止”；只接受明确的非活跃状态。
-			state := strings.TrimSpace(response.Stdout)
-			if controlType == "systemd" && (response.ExitCode != 3 || (state != "inactive" && state != "failed")) {
-				runtime = "error"
+func containerRuntimeSnapshot(raw string) (json.RawMessage, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	type binding struct {
+		HostIP   string `json:"HostIp"`
+		HostPort string `json:"HostPort"`
+	}
+	type container struct {
+		ID           string               `json:"id"`
+		Name         string               `json:"name"`
+		Image        string               `json:"image"`
+		ImageID      string               `json:"image_id"`
+		State        string               `json:"state"`
+		Health       *string              `json:"health"`
+		StartedAt    string               `json:"started_at"`
+		RestartCount int                  `json:"restart_count"`
+		Ports        map[string][]binding `json:"ports"`
+	}
+	var result struct {
+		Containers []container `json:"container_runtime"`
+	}
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		return nil, fmt.Errorf("解析容器运行快照: %w", err)
+	}
+	if len(result.Containers) > 32 {
+		return nil, errors.New("容器运行快照超出单次检查上限")
+	}
+	for i := range result.Containers {
+		item := &result.Containers[i]
+		if item.ID == "" || item.Name == "" || item.State == "" {
+			return nil, errors.New("容器运行快照缺少标识或状态")
+		}
+		item.Name = strings.TrimPrefix(item.Name, "/")
+	}
+	if result.Containers == nil {
+		return nil, nil
+	}
+	return json.Marshal(result.Containers)
+}
+
+func deploymentControlRuntimeStatus(action string, params map[string]any, response *pb.AutomationExecuteResponse) string {
+	if response.Status != "success" {
+		return "error"
+	}
+	if action != "status" {
+		return "unknown"
+	}
+	switch params["control_type"] {
+	case "docker":
+		if response.ExitCode != 0 {
+			return "error"
+		}
+		// inspect 成功不代表容器在运行，它也能查询已停止的容器。
+		switch strings.TrimSpace(response.Stdout) {
+		case "running":
+			return "running"
+		case "created", "exited", "dead", "paused", "restarting", "removing":
+			return "stopped"
+		default:
+			return "error"
+		}
+	case "docker_compose":
+		if response.ExitCode != 0 {
+			return "error"
+		}
+		config, _ := params["compose_config"].(map[string]string)
+		service := config["service_name"]
+		if service == "" {
+			return "error"
+		}
+		for _, line := range strings.Split(response.Stdout, "\n") {
+			if strings.TrimSpace(line) == service {
+				return "running"
 			}
 		}
+		return "stopped"
 	}
-	if response.Status != "success" {
-		runtime = "error"
+	if response.ExitCode == 0 {
+		return "running"
 	}
-	return runtime
+	// systemctl 的未知单元、权限或总线错误不是“已停止”；只接受明确的非活跃状态。
+	state := strings.TrimSpace(response.Stdout)
+	if params["control_type"] == "systemd" && (response.ExitCode != 3 || (state != "inactive" && state != "failed")) {
+		return "error"
+	}
+	return "stopped"
 }
 
 // persistRuntimeCheckFailure 只在 status 检查失败时把 error 与原因写回，start/stop 的失败不改运行状态；
@@ -164,7 +274,7 @@ func (s *Service) persistRuntimeCheckFailure(ctx context.Context, id int64, acti
 	if action != "status" || cause == nil {
 		return
 	}
-	if err := s.repository.updateRuntimeStatus(ctx, id, "error", cause.Error()); err != nil {
+	if err := s.repository.updateRuntimeStatus(ctx, id, "error", cause.Error(), nil); err != nil {
 		slog.Error("persist deployment runtime check failure", "deployment_id", id, "cause", cause, "error", err)
 	}
 }

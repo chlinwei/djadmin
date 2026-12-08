@@ -9,7 +9,6 @@
         </a-button>
       </a-space>
     </template>
-    <a-alert show-icon type="info" message="维护期间继续监测并记录告警，仅暂停命中范围的正式媒介通知。时间按您的时区显示。" />
     <a-alert v-if="listError" show-icon type="error" :message="listError" />
     <a-table row-key="id" size="small" :data-source="rows" :columns="columns" :loading="loading"
       :pagination="pagination" :locale="tableLocale" :scroll="{ x: 1410 }" @change="changePage">

@@ -65,9 +65,9 @@
                   <a-button @click="openHostTool('deploy', record)">创建绑定</a-button>
                 </a-space>
               </div>
-              <a-table :columns="hostColumns" :data-source="record.assigned_hosts" row-key="id" size="small"
+              <a-table :key="record.id" :columns="hostColumns" :data-source="record.assigned_hosts" row-key="id" size="small"
                 :row-selection="hostRowSelection" :scroll="{ x: hostRowSelection ? 864 : 816 }"
-                :pagination="false" :locale="{ emptyText: '此规则尚未绑定主机' }">
+                :pagination="bindingPagination" :locale="{ emptyText: '此规则尚未绑定主机' }">
                 <template #bodyCell="{ column, record: host }">
                   <a-tag v-if="column.key === 'archive_sync_status'" :color="archiveSyncColors[host.archive_sync_status]">
                     {{ archiveSyncLabels[host.archive_sync_status] ?? '未同步' }}
@@ -268,7 +268,7 @@ import store from '@/store'
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import { checkPermission } from '@/directives/permission/permission'
 import FilebeatMainConfigLink from '@/components/FilebeatMainConfigLink.vue'
-import { tableLocale } from '@/util/tableStyle'
+import { createPagination, tableLocale } from '@/util/tableStyle'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { formatTimeWithTimezone } from '@/util/timezone'
@@ -320,6 +320,7 @@ const pageSize = ref(10)
 const selectedId = ref(null)
 const ruleRows = computed(() => rules.state.result?.results ?? [])
 const record = computed(() => ruleRows.value.find(row => row.id === selectedId.value) ?? ruleRows.value[0])
+const bindingPagination = createPagination(0, 10, { current: undefined })
 watch(() => record.value?.id, id => { if (id != null) selectedId.value = id })
 const deletingId = ref(null)
 const ruleOpen = ref(false)

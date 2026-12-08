@@ -262,11 +262,14 @@ func TestHostStatisticsRequiresHostViewPermission(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"total_hosts", "recognized_os_hosts"}).AddRow(0, 0))
 	mock.ExpectQuery("(?s)SELECT 'os' AS dimension.*UNION ALL.*SELECT 'agent' AS dimension").
 		WillReturnRows(sqlmock.NewRows([]string{"dimension", "category", "version", "host_count"}))
+	mock.ExpectQuery("ListHostStatisticsStatus").
+		WillReturnRows(sqlmock.NewRows([]string{"instance_name", "agent_online_time", "collect_status", "collect_time",
+			"group_id", "group_name", "environment_id", "environment_name"}))
 	rawToken, err = tokens.Issue(7, "operator", []string{"assets:hosts:view"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	request = httptest.NewRequest(http.MethodGet, "/assets/hosts/statistics/", nil)
+	request = httptest.NewRequest(http.MethodGet, "/assets/hosts/statistics/?group_id=3&environment=9", nil)
 	request.Header.Set("Authorization", rawToken)
 	recorder = httptest.NewRecorder()
 	engine.ServeHTTP(recorder, request)

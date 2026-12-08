@@ -462,6 +462,14 @@ const router = createRouter({
     routes: staticRouterMap
 })
 
+router.beforeEach((to) => {
+    if (to.name !== '主机管理' || !Object.hasOwn(to.query, 'collection_status')) return
+    // 在标签栏记录地址前清理已移除的采集统计下钻参数，保留其他主机筛选。
+    const query = { ...to.query }
+    delete query.collection_status
+    return { path: to.path, query, hash: to.hash, replace: true }
+})
+
 export default router
 
 

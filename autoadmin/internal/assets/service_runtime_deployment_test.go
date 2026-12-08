@@ -40,7 +40,7 @@ func TestSaveApplicationDeploymentReadsBackByID(t *testing.T) {
 		WithArgs(int64(20)).
 		WillReturnRows(applicationDeploymentRow(20).AddRow(
 			int64(20), now, now, nil, "yilake-nginx-105", true, int64(462), "192.168.201.105",
-			"unknown", "", nil, "unknown", []byte(`{}`), int64(8),
+			"unknown", "", nil, "unknown", []byte(`{}`), []byte(`null`), int64(8),
 		))
 	mock.ExpectQuery(regexp.QuoteMeta("FROM assets_application_service_deployment")).
 		WithArgs(serviceDeploymentLinkArgs(20)...).
@@ -88,12 +88,12 @@ func TestSaveApplicationDeploymentKeepsNotFoundSemantics(t *testing.T) {
 	}
 }
 
-// applicationDeploymentRow 是 GetApplicationDeploymentDetail 的列集（与列表查询一致）。
+// applicationDeploymentRow 是 GetApplicationDeploymentDetail 的列集。
 func applicationDeploymentRow(id int64) *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
 		"id", "create_time", "update_time", "remark", "instance_name", "enabled", "host_id", "host_ip",
 		"runtime_status", "runtime_status_output", "last_status_check_time", "ha_role",
-		"runtime_variables", "application_id",
+		"runtime_variables", "container_runtime", "application_id",
 	})
 }
 

@@ -138,22 +138,8 @@ func configureSSHLoginModule(ctx context.Context, host, stream, output string) e
 	if err != nil || !strings.HasPrefix(string(version), "filebeat version 8.13.0 ") {
 		return errors.New("SSH login module requires Filebeat 8.13.0 on the managed host")
 	}
-	found := false
-	for _, path := range []string{"/var/log/auth.log", "/var/log/secure"} {
-		info, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("inspect SSH authentication log %s: %w", path, err)
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("SSH authentication log is not a regular file: %s", path)
-		}
-		found = true
-	}
-	if !found {
-		return errors.New("SSH login module requires /var/log/auth.log or /var/log/secure")
+	if err := checkSSHLoginLogPaths("/var/log/auth.log", "/var/log/secure"); err != nil {
+		return err
 	}
 	files := []filebeatConfigFile{sshLoginConflictInput(filebeatInputsDir)}
 	auditDir, err := openAuditDirectory(filebeatAuditDir)
@@ -208,6 +194,23 @@ func configureSSHLoginModule(ctx context.Context, host, stream, output string) e
 		return err
 	}
 	return archiveAtomicWrite(module, sshLoginArchiveInput, []byte(renderSSHLoginModule(host, stream)), false)
+}
+
+func checkSSHLoginLogPaths(paths ...string) error {
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		// Filebeat scans the configured paths periodically and can pick up files created later.
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect SSH authentication log %s: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("SSH authentication log is not a regular file: %s", path)
+		}
+	}
+	return nil
 }
 
 func checkArchiveFilebeatSettings(config []byte, output string) error {

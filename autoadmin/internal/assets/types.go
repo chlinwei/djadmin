@@ -119,12 +119,21 @@ type Host struct {
 }
 
 type HostStatistics struct {
-	TotalHosts        int64                `json:"total_hosts"`
-	RecognizedOSHosts int64                `json:"recognized_os_hosts"`
-	OSVersions        []HostStatisticsItem `json:"os_versions"`
-	Kernels           []HostStatisticsItem `json:"kernels"`
-	Architectures     []HostStatisticsItem `json:"architectures"`
-	AgentVersions     []HostStatisticsItem `json:"agent_versions"`
+	TotalHosts        int64                  `json:"total_hosts"`
+	RecognizedOSHosts int64                  `json:"recognized_os_hosts"`
+	OSVersions        []HostStatisticsItem   `json:"os_versions"`
+	Kernels           []HostStatisticsItem   `json:"kernels"`
+	Architectures     []HostStatisticsItem   `json:"architectures"`
+	AgentVersions     []HostStatisticsItem   `json:"agent_versions"`
+	AgentStatus       map[string]int64       `json:"agent_status"`
+	CollectionStatus  map[string]int64       `json:"collection_status"`
+	Groups            []HostStatisticsOption `json:"groups"`
+	Environments      []HostStatisticsOption `json:"environments"`
+}
+
+type HostStatisticsOption struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
 }
 
 type HostStatisticsItem struct {

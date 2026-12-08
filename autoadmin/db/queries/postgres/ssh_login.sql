@@ -8,11 +8,10 @@ SELECT s.host_id, s.cluster_id, s.index_prefix, s.source, s.tier_id, s.enabled, 
 FROM ssh_login_settings s JOIN assets_host h ON h.id = s.host_id
 ORDER BY s.host_id;
 
--- name: ListEnabledSSHLoginHosts :many
+-- name: ListSSHLoginHistoryHosts :many
 SELECT s.host_id, COALESCE(NULLIF(h.instance_name, ''), h.ip, '') AS host_name,
        COALESCE(h.ip, '') AS host_ip
 FROM ssh_login_settings s JOIN assets_host h ON h.id = s.host_id
-WHERE s.enabled = TRUE AND s.applied = TRUE
 ORDER BY host_name, s.host_id;
 
 -- name: GetSSHLoginSetting :one

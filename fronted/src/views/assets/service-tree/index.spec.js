@@ -65,6 +65,20 @@ const ServiceTreeNodeContentStub = {
   template: '<div class="node-content-stub" />',
   methods: { refresh: vi.fn() },
 }
+
+it.each([true, false])('toolbar refresh uses the existing runtime check permission (%s)', async (allowed) => {
+  checkPermission.mockImplementation((permission) => permission !== 'assets:applications:update' || allowed)
+  const wrapper = await mountPage()
+  try {
+    const refresh = ServiceTreeNodeContentStub.methods.refresh
+    refresh.mockClear()
+    await wrapper.findAll('button').find((button) => button.text() === '刷新').trigger('click')
+    await flushPromises()
+    expect(refresh.mock.calls).toEqual(allowed ? [[{ checkRuntime: true }]] : [[]])
+  } finally {
+    wrapper.unmount()
+  }
+})
 const BusinessSystemDialogStub = {
   name: 'BusinessSystemDialog',
   props: ['open', 'systemId', 'initialProjectId', 'readOnly'],

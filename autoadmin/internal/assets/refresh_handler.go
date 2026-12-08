@@ -2,6 +2,7 @@ package assets
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sync"
 
@@ -12,11 +13,12 @@ import (
 )
 
 type deploymentRuntimeOutcome struct {
-	ID                  int64   `json:"id"`
-	RuntimeStatus       string  `json:"runtime_status"`
-	RuntimeStatusOutput string  `json:"runtime_status_output"`
-	LastStatusCheckTime *string `json:"last_status_check_time"`
-	Error               string  `json:"error,omitempty"`
+	ID                  int64           `json:"id"`
+	RuntimeStatus       string          `json:"runtime_status"`
+	RuntimeStatusOutput string          `json:"runtime_status_output"`
+	ContainerRuntime    json.RawMessage `json:"container_runtime"`
+	LastStatusCheckTime *string         `json:"last_status_check_time"`
+	Error               string          `json:"error,omitempty"`
 }
 
 func (handler *Handler) ListDeploymentRuntimeSnapshots(c *gin.Context) {
@@ -35,7 +37,7 @@ func (handler *Handler) ListDeploymentRuntimeSnapshots(c *gin.Context) {
 	for _, row := range rows {
 		results = append(results, deploymentRuntimeOutcome{
 			ID: row.ID, RuntimeStatus: row.RuntimeStatus, RuntimeStatusOutput: row.RuntimeStatusOutput,
-			LastStatusCheckTime: nullableTime(row.LastStatusCheckTime),
+			LastStatusCheckTime: nullableTime(row.LastStatusCheckTime), ContainerRuntime: row.ContainerRuntime,
 		})
 	}
 	response.Success(c, gin.H{"results": results})
@@ -113,12 +115,13 @@ func (handler *Handler) refreshOneDeploymentRuntimeStatus(ctx context.Context, i
 	}
 	result := deploymentRuntimeOutcome{
 		ID: id, RuntimeStatus: item.RuntimeStatus, RuntimeStatusOutput: item.RuntimeStatusOutput,
-		LastStatusCheckTime: item.LastStatusCheckTime,
+		LastStatusCheckTime: item.LastStatusCheckTime, ContainerRuntime: item.ContainerRuntime,
 	}
 	if checkErr != nil {
 		// A failed check must never leave the old "running" snapshot looking fresh,
 		// including when writing the failure snapshot itself failed.
 		result.RuntimeStatus = "error"
+		result.ContainerRuntime = nil
 		result.Error = checkErr.Error()
 		if item.RuntimeStatus != "error" {
 			result.RuntimeStatusOutput = checkErr.Error()

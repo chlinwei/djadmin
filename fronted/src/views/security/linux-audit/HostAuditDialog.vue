@@ -16,18 +16,10 @@
           placement="bottomLeft" :list-height="128" :dropdown-match-select-width="320" class="audit-rule-host"
           @change="$emit('change-rule-host', $event)" />
       </a-form-item>
-      <a-form-item v-if="mode === 'inspect' || mode === 'deploy'" label="主机" required>
+      <a-form-item v-if="mode === 'inspect'" label="主机" required>
         <a-select v-model:value="hostId" aria-label="主机" placeholder="请选择主机" style="min-width: 220px" show-search
-          :mode="mode === 'deploy' ? 'multiple' : undefined"
           option-filter-prop="label" :options="hostOptions" :loading="hosts.state.loading"
-          :disabled="deploying || outcomes.length > 0" :getPopupContainer="getPopupContainer">
-          <template #option="{ label, clockLabel, clock }">
-            {{ label }}
-            <a-tag v-if="clockLabel" :color="clock?.status === 'critical' ? 'error' : clock ? 'warning' : 'default'">
-              {{ clockLabel }}
-            </a-tag>
-          </template>
-        </a-select>
+          :getPopupContainer="getPopupContainer" />
       </a-form-item>
       <a-form-item v-if="mode === 'events' && !combined" label="来源">
         <a-select v-model:value="eventSource" aria-label="来源" :options="availableSources" :getPopupContainer="getPopupContainer" />
@@ -48,11 +40,23 @@
           {{ mode === 'events' ? '查询' : '检查' }}
         </a-button>
       </a-form-item>
-      <a-form-item v-else>
-        <a-button v-if="!deploying && outcomes.length" @click="close">完成</a-button>
-        <a-button v-else type="primary" :disabled="!targets.length || deploying" :loading="deploying" @click="confirmDeployment">确认绑定</a-button>
-      </a-form-item>
     </a-form>
+
+    <section v-if="mode === 'deploy' && !outcomes.length" class="audit-result" aria-label="候选主机">
+      <div class="audit-host-picker-toolbar">
+        <a-input v-model:value="hostSearch" aria-label="搜索候选主机" placeholder="按主机名或 IP 搜索" allow-clear :disabled="deploying" />
+        <span aria-live="polite">已选 {{ targets.length }} 台主机</span>
+      </div>
+      <a-table :columns="hostColumns" :data-source="filteredHosts" row-key="value" size="small"
+        :loading="hosts.state.loading" :row-selection="hostSelection" :pagination="hostPagination"
+        :scroll="{ x: 680, y: 320 }" :locale="{ emptyText: hostSearch.trim() ? '没有匹配的候选主机' : '没有可绑定的主机' }">
+        <template #bodyCell="{ column, record }">
+          <a-tag v-if="column.key === 'clock' && record.clockLabel" :color="record.clock?.status === 'critical' ? 'error' : record.clock ? 'warning' : 'default'">
+            {{ record.clockLabel }}
+          </a-tag>
+        </template>
+      </a-table>
+    </section>
 
     <a-alert v-if="clockWarnings.length && !outcomes.length" type="warning" show-icon class="audit-result"
       message="所选主机时钟偏差可能导致下发失败"
@@ -129,8 +133,11 @@
       <pre v-if="read.state.result.rules.length" class="audit-output">{{ read.state.result.rules.join('\n') }}</pre>
       <a-empty v-else description="主机没有审计规则" />
     </section>
-    <p v-if="mode === 'deploy'" class="audit-result">可选择一台或多台尚未绑定的主机，确认后逐台下发规则。</p>
     <a-alert v-for="result in outcomes" :key="result.id" :type="result.type" show-icon class="audit-result" :message="result.message" />
+    <div v-if="mode === 'deploy'" class="audit-result audit-host-picker-actions">
+      <a-button v-if="!deploying && outcomes.length" @click="close">完成</a-button>
+      <a-button v-else type="primary" :disabled="!targets.length || deploying" :loading="deploying" @click="confirmDeployment">确认绑定</a-button>
+    </div>
   </component>
 </template>
 
@@ -145,6 +152,7 @@ import { fetchAllPages } from '@/util/fetchAllPages'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { agentClockLabel, isAgentClockAbnormal } from '@/util/agentClock'
 import { formatTimeWithTimezone } from '@/util/timezone'
+import { createPagination } from '@/util/tableStyle'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime } from '@/util/timezoneRange'
 import { auditArchiveMaxRangeMs, auditError, auditEventParams, auditMaxRangeMs, auditRangeFormat, auditRuleLabel, isAuditKey,
   ownershipChanges, permissionPresets, ruleTypes, useAuditRead } from './auditState'
@@ -156,7 +164,7 @@ const props = defineProps({ mode: { type: String, required: true }, rule: Object
 const emit = defineEmits(['close', 'deployment-finished', 'change-rule-host'])
 const titles = { inspect: '检查主机审计', deploy: '创建主机绑定', events: props.allHosts ? '规则审计日志' : '主机审计日志' }
 const containerProps = computed(() => props.mode === 'events' ? { size: 'small' } : {
-  open: true, footer: null, width: 760, closable: !deploying.value, keyboard: !deploying.value,
+  open: true, footer: null, width: props.mode === 'deploy' ? 880 : 760, closable: !deploying.value, keyboard: !deploying.value,
   maskClosable: false, centered: true, onCancel: close,
 })
 const sources = [
@@ -191,7 +199,11 @@ const sourceLabel = computed(() => props.combined ? '跨规则归档' : sources.
 const commandRule = computed(() => props.rule?.rule_type === 'command')
 const syscallRule = computed(() => props.rule?.rule_type === 'syscall')
 const combinedKeys = ref('')
-const hostId = ref(props.mode === 'deploy' ? [] : undefined)
+const hostId = ref()
+const selectedHostIds = ref([])
+const hostSearch = ref('')
+const hostPage = ref(1)
+const hostPageSize = ref(10)
 const eventRange = shallowRef(null)
 const rangeShowTime = computed(() => buildUserTimezoneShowTime(userTimezone.value))
 const rangePresets = shallowRef([])
@@ -264,7 +276,38 @@ const hostOptions = computed(() => {
   const assigned = new Set(props.rule.assigned_hosts.map(host => host.id))
   return options.filter(option => !assigned.has(option.value))
 })
-const targets = computed(() => props.mode === 'deploy' ? hostOptions.value.filter(option => hostId.value.includes(option.value)) : [])
+const hostColumns = [
+  { title: '主机名称', dataIndex: 'name', width: 200 },
+  { title: 'IP 地址', dataIndex: 'ip', width: 145, customRender: display },
+  { title: '环境', dataIndex: 'environment', width: 105, customRender: display },
+  { title: '分组', dataIndex: 'group', width: 105, customRender: display },
+  { title: 'Agent 时钟', key: 'clock', dataIndex: 'clockLabel', width: 125, customRender: display },
+]
+const filteredHosts = computed(() => {
+  const keyword = hostSearch.value.trim().toLowerCase()
+  return keyword ? hostOptions.value.filter(({ label }) => label.toLowerCase().includes(keyword)) : hostOptions.value
+})
+const hostPagination = computed(() => createPagination(filteredHosts.value.length, hostPageSize.value, {
+  current: hostPage.value,
+  onChange(page, pageSize) {
+    hostPage.value = pageSize === hostPageSize.value ? page : 1
+    hostPageSize.value = pageSize
+  },
+}))
+watch(hostSearch, () => { hostPage.value = 1 })
+const hostSelection = computed(() => ({
+  selectedRowKeys: selectedHostIds.value,
+  preserveSelectedRowKeys: true,
+  getCheckboxProps: () => ({ disabled: deploying.value }),
+  onChange: (keys) => {
+    if (!deploying.value) selectedHostIds.value = keys
+  },
+}))
+const targets = computed(() => {
+  if (props.mode !== 'deploy') return []
+  const ids = new Set(selectedHostIds.value)
+  return hostOptions.value.filter(option => ids.has(option.value))
+})
 const clockWarnings = computed(() => targets.value
   .filter(option => isAgentClockAbnormal(option.clock))
   .map(option => `${option.label}：${option.clockLabel}`))
@@ -289,7 +332,8 @@ watch(hasArchiveTier, (configured) => {
 
 function loadHosts() {
   if (!allowed.value) return
-  hostId.value = props.mode === 'deploy' ? [] : undefined
+  hostId.value = undefined
+  selectedHostIds.value = []
   resetResult()
   return hosts.run(async () => {
     const records = await fetchAllPages(async (params) => {
@@ -303,6 +347,7 @@ function loadHosts() {
       const clock = host.agent_clock
       return {
         value: host.id, label: host.ip && host.ip !== name ? `${name} (${host.ip})` : name,
+        name, ip: host.ip, environment: host.environment_name, group: host.group_name,
         clock, clockLabel: props.mode === 'deploy' && host.agent_online ? agentClockLabel(clock) : '',
       }
     })
@@ -449,6 +494,21 @@ onMounted(() => {
 }
 .audit-result {
   margin-top: 16px;
+}
+.audit-host-picker-toolbar, .audit-host-picker-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.audit-host-picker-toolbar {
+  margin-bottom: 12px;
+}
+.audit-host-picker-toolbar :deep(.ant-input-affix-wrapper) {
+  width: min(100%, 280px);
+}
+.audit-host-picker-actions {
+  justify-content: flex-end;
 }
 .audit-output {
   max-height: 360px;

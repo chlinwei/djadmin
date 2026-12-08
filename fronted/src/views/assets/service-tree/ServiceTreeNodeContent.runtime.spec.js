@@ -2,6 +2,7 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import Antd from 'ant-design-vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ServiceTreeNodeContent from './ServiceTreeNodeContent.vue'
+import store from '@/store'
 import {
   getApplicationService, getApplicationServiceLogConfig, getApplicationDeployment, getApplicationDeploymentList,
   getDeploymentRuntimeSnapshots, refreshApplicationDeploymentRuntimeStatus,
@@ -19,6 +20,7 @@ vi.mock('@/api/assets/host', () => ({ getHostById: vi.fn() }))
 vi.mock('@/api/assets/application', () => ({
   getApplicationService: vi.fn(), getApplicationServiceLogConfig: vi.fn(),
   getApplicationDeployment: vi.fn(), getApplicationDeploymentList: vi.fn(),
+  getApplicationDeploymentTemplate: vi.fn(),
   getApplicationServiceList: vi.fn(), getBusinessEnvironmentList: vi.fn(),
   getBusinessSystem: vi.fn(), getBusinessSystemList: vi.fn(), getProjectList: vi.fn(),
   getDeploymentRuntimeSnapshots: vi.fn(), refreshApplicationDeploymentRuntimeStatus: vi.fn(),
@@ -36,6 +38,7 @@ describe('service-tree runtime snapshots', () => {
   let wrapper
   beforeEach(() => {
     vi.resetAllMocks()
+    store.state.perms = ['assets:applications:view']
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
     getApplicationService.mockImplementation((id) => Promise.resolve(response({ id, member_instances: [] })))
     getApplicationServiceLogConfig.mockResolvedValue(response({ logs: [] }))
@@ -87,6 +90,28 @@ describe('service-tree runtime snapshots', () => {
     expect(wrapper.text()).toContain('状态过期（1）')
     expect(wrapper.text()).not.toContain('运行正常')
     expect(wrapper.vm.descendants[0].runtime_status_output).toBe('output-running')
+  })
+
+  it('manually checks only enabled deployments in scope and applies the returned status and timestamp', async () => {
+    store.state.perms.push('assets:applications:update')
+    getApplicationDeploymentList.mockResolvedValue(list([deployment(10), { ...deployment(11), enabled: false }]))
+    const checked = deployment(10, 'running', 0)
+    refreshApplicationDeploymentRuntimeStatus.mockResolvedValue(list([checked]))
+    mountNode()
+    await flushPromises()
+
+    await wrapper.vm.refresh({ checkRuntime: true })
+    expect(refreshApplicationDeploymentRuntimeStatus.mock.calls).toEqual([[[10]]])
+    expect(wrapper.vm.descendants[0]).toMatchObject(checked)
+    expect(wrapper.vm.descendants[1].runtime_status).toBe('stopped')
+  })
+
+  it('does not send a manual Agent request with only view permission', async () => {
+    mountNode()
+    await flushPromises()
+    await wrapper.vm.refresh({ checkRuntime: true })
+    expect(getApplicationDeploymentList).toHaveBeenCalledTimes(2)
+    expect(refreshApplicationDeploymentRuntimeStatus).not.toHaveBeenCalled()
   })
 
   it('ignores a previous node response and stops polling while inactive', async () => {

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +168,60 @@ func TestSSHLoginHistoryPaginationUsesPinnedScope(t *testing.T) {
 		t.Fatalf("event = %+v", e)
 	}
 
+	if err := (*mock).ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSSHLoginStatisticsUsesHistoricalScopeAndFullCounts(t *testing.T) {
+	from := time.Date(2026, 12, 1, 0, 0, 1, 0, time.UTC)
+	mock, handler, endpoint := newESVerifyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode statistics search: %v", err)
+			return
+		}
+		q := string(body["query"])
+		if r.URL.Path != "/recorded-ssh-login-t*/_search" || r.URL.Query().Get("allow_partial_search_results") != "false" ||
+			string(body["size"]) != "0" || !strings.Contains(q, `"djadmin_ssh_host_id":["42"]`) ||
+			!strings.Contains(q, `"user.name":"ops"`) || !strings.Contains(q, `"source.ip":"192.0.2.1"`) ||
+			!strings.Contains(q, `"event.outcome":["success","failure"]`) {
+			t.Errorf("unexpected aggregation request: %s %v", r.URL, body)
+		}
+		fmt.Fprintf(w, `{"timed_out":false,"_shards":{"failed":0},"aggregations":{
+		  "success":{"doc_count":10001},"failure":{"doc_count":5,
+		   "source_ips":{"buckets":[{"key":"192.0.2.1","doc_count":5}]},
+		   "hosts":{"buckets":[{"key":"42","doc_count":5}]}},
+		  "trend":{"buckets":[{"key":%d,"doc_count":10006,"success":{"doc_count":10001}}]}}}`,
+			from.Truncate(time.Minute).UnixMilli())
+	})
+	(*mock).ExpectQuery("ListSSHLoginSettings").WillReturnRows(sshLoginTestSettings().
+		AddRow(42, 1, "recorded", "authlog", 3, false, false, "history-node").
+		AddRow(7, 1, "recorded", "authlog", 3, true, true, "other"))
+	expectLogFormatCluster(*mock, endpoint)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/statistics/?"+url.Values{
+		"from": {from.Format(time.RFC3339)}, "to": {from.Add(time.Hour).Format(time.RFC3339)},
+		"account": {"ops"}, "source_ip": {"192.0.2.1"}, "host_id": {"42"}, "outcome": {"failure"},
+	}.Encode(), nil)
+	handler.SSHLoginStatistics(c)
+	var result struct {
+		Code int
+		Data sshLoginStatistics
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || result.Code != 200 {
+		t.Fatalf("statistics response: %s (%v)", rec.Body.String(), err)
+	}
+	want := sshLoginStatistics{
+		Configured: true, Success: 10001, Failure: 5,
+		Trend:     []sshLoginTrendBucket{{from, from.Truncate(time.Minute).Add(time.Minute - time.Millisecond), 10001, 5}},
+		SourceIPs: []sshLoginRank{{"192.0.2.1", "192.0.2.1", 5}},
+		Hosts:     []sshLoginRank{{"42", "history-node", 5}},
+	}
+	if !reflect.DeepEqual(result.Data, want) {
+		t.Fatalf("statistics = %+v, want %+v", result.Data, want)
+	}
 	if err := (*mock).ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}

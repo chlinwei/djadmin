@@ -120,9 +120,10 @@ func TestDeploymentRuntimeSnapshotsReadStoredResultsOnly(t *testing.T) {
 	}
 	defer database.Close()
 	checkedAt := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
-	mock.ExpectQuery("SELECT id, runtime_status, runtime_status_output, last_status_check_time FROM assets_application_deployment WHERE id").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "runtime_status", "runtime_status_output", "last_status_check_time"}).
-			AddRow(60, "running", "observed", checkedAt))
+	containers := json.RawMessage(`[{"id":"container-one","state":"running","health":"healthy"}]`)
+	mock.ExpectQuery("SELECT id, runtime_status, runtime_status_output, last_status_check_time, COALESCE.*AS container_runtime FROM assets_application_deployment WHERE id").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "runtime_status", "runtime_status_output", "last_status_check_time", "container_runtime"}).
+			AddRow(60, "running", "observed", checkedAt, []byte(containers)))
 	handler := &Handler{service: newTestService(t, NewRepository(database))}
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -140,7 +141,7 @@ func TestDeploymentRuntimeSnapshotsReadStoredResultsOnly(t *testing.T) {
 	want := timestamp(checkedAt)
 	if envelope.Code != 200 || len(envelope.Data.Results) != 1 ||
 		!reflect.DeepEqual(envelope.Data.Results[0], deploymentRuntimeOutcome{
-			ID: 60, RuntimeStatus: "running", RuntimeStatusOutput: "observed", LastStatusCheckTime: &want,
+			ID: 60, RuntimeStatus: "running", RuntimeStatusOutput: "observed", LastStatusCheckTime: &want, ContainerRuntime: containers,
 		}) || recorder.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("unexpected snapshot: %s", recorder.Body.String())
 	}
@@ -201,7 +202,7 @@ func TestDeploymentRuntimeObservationPreservesDisabledAndReportsCheckFailures(t 
 				mock.ExpectQuery("WHERE d.id =").WithArgs(int64(60)).
 					WillReturnRows(applicationDeploymentRow(60).AddRow(
 						60, testRuleUpdatedAt, testRuleUpdatedAt, nil, "nacos", test.enabled, 107, "192.168.201.107",
-						status, output, testRuleUpdatedAt, "unknown", []byte(`{}`), int64(8),
+						status, output, testRuleUpdatedAt, "unknown", []byte(`{}`), []byte(`null`), int64(8),
 					))
 				mock.ExpectQuery("FROM assets_application_service_deployment").
 					WithArgs(serviceDeploymentLinkArgs(60)...).

@@ -1,0 +1,1 @@
+ALTER TABLE assets_application_deployment DROP COLUMN container_runtime;

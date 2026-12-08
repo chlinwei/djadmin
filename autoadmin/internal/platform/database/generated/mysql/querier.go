@@ -503,7 +503,7 @@ type Querier interface {
 	// event_type 决定路由匹配开关，status 决定是否跳过已成功的事件，labels 用于 matchers 匹配。
 	GetAlertNotificationEventDispatch(ctx context.Context, id int64) (GetAlertNotificationEventDispatchRow, error)
 	GetApplication(ctx context.Context, id int64) (GetApplicationRow, error)
-	// 按 id 取单个部署实例。列集与 ListApplicationDeployments 完全一致（同一份映射），
+	// 按 id 取单个部署实例。列表不返回容器运行快照，
 	// 供"保存后回读""进详情/控制"这类**按 id** 的场景使用。
 	//
 	// 存在的理由：这些场景原先复用列表查询（`LIMIT 1` 或 `Size: 100000`）在内存里找目标行，
@@ -569,8 +569,8 @@ type Querier interface {
 	GetHostHardware(ctx context.Context, hostID int64) (GetHostHardwareRow, error)
 	GetHostRuntime(ctx context.Context, hostID int64) (GetHostRuntimeRow, error)
 	GetHostRuntimeFingerprint(ctx context.Context, hostID int64) (string, error)
-	GetHostStatisticsDistributions(ctx context.Context) ([]GetHostStatisticsDistributionsRow, error)
-	GetHostStatisticsSummary(ctx context.Context) (GetHostStatisticsSummaryRow, error)
+	GetHostStatisticsDistributions(ctx context.Context, arg GetHostStatisticsDistributionsParams) ([]GetHostStatisticsDistributionsRow, error)
+	GetHostStatisticsSummary(ctx context.Context, arg GetHostStatisticsSummaryParams) (GetHostStatisticsSummaryRow, error)
 	GetHostSystem(ctx context.Context, hostID int64) (GetHostSystemRow, error)
 	GetHostTargetIdentity(ctx context.Context, id int64) (GetHostTargetIdentityRow, error)
 	GetInspectionExecutionForUpdate(ctx context.Context, id int64) (GetInspectionExecutionForUpdateRow, error)
@@ -785,7 +785,6 @@ type Querier interface {
 	// 保留档位列表（下拉/管理路径用：只列启用的）。
 	// 识别流名要的是**全部**档位码，用 ListRetentionTierCodes：停用一个档位不该让既有流变成"未识别"。
 	ListEnabledRetentionTiers(ctx context.Context) ([]ListEnabledRetentionTiersRow, error)
-	ListEnabledSSHLoginHosts(ctx context.Context) ([]ListEnabledSSHLoginHostsRow, error)
 	// 服务维度元数据（编码维度，便于与流名对齐）：存储水位页要"把每一层的成员都列出来（含没有任何
 	// 日志的）"，光靠流里解析出的服务码做不到——那样没日志的服务就不出现在统计里。
 	// 环境是**服务上的属性**（assets_business_environment 不挂在业务系统下），所以"某业务系统下的环境"
@@ -827,6 +826,7 @@ type Querier interface {
 	ListHostMonitors(ctx context.Context, hostID int64) ([]ListHostMonitorsRow, error)
 	ListHostSharedLogSourceLinks(ctx context.Context, hostIds []int64) ([]MonitorSharedLogSourceService, error)
 	ListHostSharedLogSources(ctx context.Context, hostIds []int64) ([]ListHostSharedLogSourcesRow, error)
+	ListHostStatisticsStatus(ctx context.Context) ([]ListHostStatisticsStatusRow, error)
 	// 列表直接带出持久化的系统/硬件快照（与 Django HostListSerializer 的 system/hardware 契约一致），
 	// 避免前端靠二阶段采集合并，agent 离线时也有上次采集值可显示。
 	ListHosts(ctx context.Context, arg ListHostsParams) ([]ListHostsRow, error)
@@ -927,6 +927,7 @@ type Querier interface {
 	// 对账用：仍在 running 的作业（含各自超时与开始时间），由对账循环判断是否已失联。
 	// 超时在任务表上、作业行只存 task_id，口径与 GetJobTyped 一致（无任务时回落 600s）。
 	ListRunningAutomationJobs(ctx context.Context) ([]ListRunningAutomationJobsRow, error)
+	ListSSHLoginHistoryHosts(ctx context.Context) ([]ListSSHLoginHistoryHostsRow, error)
 	ListSSHLoginSettings(ctx context.Context) ([]ListSSHLoginSettingsRow, error)
 	ListSSHLoginTiers(ctx context.Context) ([]ListSSHLoginTiersRow, error)
 	ListScanTargets(ctx context.Context, scanID int64) ([]ListScanTargetsRow, error)

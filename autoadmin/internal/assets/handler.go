@@ -366,12 +366,22 @@ func (h *Handler) ListHosts(c *gin.Context) {
 	}
 	agentStatus := strings.ToLower(strings.TrimSpace(c.Query("agent_status")))
 	switch agentStatus {
-	case "online", "offline", "clock_abnormal":
-		h.listHostsByAgentStatus(c, page, groupID, environmentID, agentStatus, ordering)
-		return
 	case "", "all":
+		agentStatus = ""
+	case "online", "offline", "clock_abnormal", "disconnected", "never_connected":
 	default:
 		response.Error(c, ErrInvalid)
+		return
+	}
+	collectionStatus := c.Query("collection_status")
+	switch collectionStatus {
+	case "", "collected", "failed", "never_collected":
+	default:
+		response.Error(c, ErrInvalid)
+		return
+	}
+	if agentStatus != "" || collectionStatus != "" {
+		h.listHostsByStatus(c, page, groupID, environmentID, agentStatus, collectionStatus, ordering)
 		return
 	}
 	rows, count, err := h.service.ListHosts(c.Request.Context(), c.Query("search"), groupID, environmentID, page, ordering)
@@ -386,7 +396,17 @@ func (h *Handler) ListHosts(c *gin.Context) {
 }
 
 func (h *Handler) HostStatistics(c *gin.Context) {
-	statistics, err := h.service.HostStatistics(c.Request.Context())
+	groupID, err := queryID(c, "group_id")
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	environmentID, err := queryID(c, "environment")
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	statistics, err := h.service.HostStatistics(c.Request.Context(), groupID, environmentID, h.gateway.IsOnline)
 	if err != nil {
 		respond(c, nil, err)
 		return
@@ -394,9 +414,10 @@ func (h *Handler) HostStatistics(c *gin.Context) {
 	response.Success(c, statistics)
 }
 
-func (h *Handler) listHostsByAgentStatus(c *gin.Context, page pagination.Page, groupID, environmentID int64, agentStatus, ordering string) {
+func (h *Handler) listHostsByStatus(c *gin.Context, page pagination.Page, groupID, environmentID int64, agentStatus, collectionStatus, ordering string) {
 	const batchSize int32 = 30
 	filtered := make([]Host, 0)
+	var matched int64
 	for batchNumber := int32(1); ; batchNumber++ {
 		batch, err := pagination.New(batchNumber, batchSize)
 		if err != nil {
@@ -410,23 +431,38 @@ func (h *Handler) listHostsByAgentStatus(c *gin.Context, page pagination.Page, g
 		}
 		for index := range rows {
 			h.applyAgentPresence(&rows[index])
-			clock := rows[index].AgentClock
-			if (agentStatus == "online" && rows[index].AgentOnline) || (agentStatus == "offline" && !rows[index].AgentOnline) ||
-				(agentStatus == "clock_abnormal" && clock != nil && (clock.Status == "warning" || clock.Status == "critical")) {
+			if !hostMatchesStatus(rows[index], agentStatus, collectionStatus) {
+				continue
+			}
+			// Count every match, but retain only the requested page.
+			if matched >= int64(page.Offset) && len(filtered) < int(page.Size) {
 				filtered = append(filtered, rows[index])
 			}
+			matched++
 		}
 		if int64(batchNumber)*int64(batchSize) >= count {
 			break
 		}
 	}
 
-	start := int(page.Offset)
-	if start > len(filtered) {
-		start = len(filtered)
+	response.Paginated(c, filtered, matched, page.Number, page.Size)
+}
+
+func hostMatchesStatus(host Host, agentStatus, collectionStatus string) bool {
+	if collectionStatus != "" && hostCollectionStatus(host.CollectStatus, host.CollectTime != nil) != collectionStatus {
+		return false
 	}
-	end := start + min(int(page.Size), len(filtered)-start)
-	response.Paginated(c, filtered[start:end], int64(len(filtered)), page.Number, page.Size)
+	switch agentStatus {
+	case "":
+		return true
+	case "offline":
+		return !host.AgentOnline
+	case "clock_abnormal":
+		clock := host.AgentClock
+		return clock != nil && (clock.Status == "warning" || clock.Status == "critical")
+	default:
+		return hostAgentStatus(host.AgentOnline, host.AgentOnlineTime != nil) == agentStatus
+	}
 }
 
 func (h *Handler) GetHost(c *gin.Context) {

@@ -91,6 +91,7 @@ type AssetsApplicationDeployment struct {
 	LastStatusCheckTime sql.NullTime    `json:"last_status_check_time"`
 	RuntimeStatus       string          `json:"runtime_status"`
 	RuntimeStatusOutput string          `json:"runtime_status_output"`
+	ContainerRuntime    json.RawMessage `json:"container_runtime"`
 	HaRole              string          `json:"ha_role"`
 	RuntimeVariables    json.RawMessage `json:"runtime_variables"`
 }

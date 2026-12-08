@@ -164,7 +164,7 @@ func (s *Service) persistHostInfo(ctx context.Context, hostID int64, status stri
 		OsVersionID:     nullableStrField(stringOrEmpty(resultData["os_version_id"])),
 		KernelVersion:   nullableStrField(stringOrEmpty(resultData["kernel_version"])),
 		Hostname:        nullableStrField(stringOrEmpty(resultData["hostname"])),
-		AgentVersion:    nullableStrField(stringOrEmpty(resultData["agent_version"])),
+		AgentVersion:    nullableStrField(hostInfoAgentVersion(resultData)),
 		TimezoneName:    nullableStrField(stringOrEmpty(resultData["os_timezone"])),
 		UtcOffset:       nullableStrField(stringOrEmpty(resultData["os_utc_offset"])),
 		CollectorSource: sql.NullString{String: "agent", Valid: true},
@@ -295,7 +295,7 @@ func buildStaticFingerprint(resultData map[string]any, disks []map[string]any) s
 		"os_version_id":   nullableStr(stringOrEmpty(resultData["os_version_id"])),
 		"kernel_version":  nullableStr(stringOrEmpty(resultData["kernel_version"])),
 		"hostname":        nullableStr(stringOrEmpty(resultData["hostname"])),
-		"agent_version":   nullableStr(stringOrEmpty(resultData["agent_version"])),
+		"agent_version":   nullableStr(hostInfoAgentVersion(resultData)),
 		"cpu_count":       intOrNil(resultData["cpu_count"]),
 		"cpu_model":       nullableStr(stringOrEmpty(resultData["cpu_model"])),
 		"memory_total_gb": floatOrNil(resultData["memory_total_gb"]),
@@ -308,6 +308,11 @@ func buildStaticFingerprint(resultData map[string]any, disks []map[string]any) s
 	encoded, _ := json.Marshal(payload)
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:])
+}
+
+func hostInfoAgentVersion(resultData map[string]any) string {
+	// get_host_info returns a labeled version; store the same raw version as Hello.
+	return strings.TrimPrefix(stringOrEmpty(resultData["agent_version"]), "dj_agent:")
 }
 
 // nullableStrField 把"空串即 NULL"的字段钉成 sqlc 的 sql.NullString

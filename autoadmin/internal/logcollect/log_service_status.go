@@ -113,10 +113,6 @@ func (handler *Handler) ServiceLogPendingHosts(context context.Context, serviceI
 	if err != nil {
 		return nil, err
 	}
-	outputIdentity, err := filebeatOutputIdentity(cluster.Hosts, cluster.Username, cluster.VerifyTls)
-	if err != nil {
-		return nil, err
-	}
 	sets, err := handler.loadHostLogRenderInputs(context, hostIDs)
 	if err != nil {
 		return nil, err
@@ -127,7 +123,7 @@ func (handler *Handler) ServiceLogPendingHosts(context context.Context, serviceI
 		for index := range set.Entries {
 			set.Entries[index].Prefix = cluster.IndexPrefix
 		}
-		rendered := renderHostLogConfig(set.Entries, set.Instances, outputIdentity)
+		rendered := renderHostLogConfig(set.Entries, set.Instances)
 		if err := rendered.configurationError(hostID); err != nil {
 			return nil, err
 		}

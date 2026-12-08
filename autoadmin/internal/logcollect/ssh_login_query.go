@@ -23,6 +23,7 @@ const (
 	sshLoginDefaultPageSize = 50
 	sshLoginResultWindow    = 10000
 	sshLoginHostField       = "djadmin_ssh_host_id"
+	sshLoginMaxRange        = 366 * 24 * time.Hour // Cover a full past year even when it includes leap day.
 )
 
 type sshLoginPagination struct {
@@ -67,8 +68,8 @@ type sshLoginFilter struct {
 func parseSSHLoginFilter(query url.Values) (sshLoginFilter, error) {
 	from, fromErr := time.Parse(time.RFC3339, query.Get("from"))
 	to, toErr := time.Parse(time.RFC3339, query.Get("to"))
-	if fromErr != nil || toErr != nil || !from.Before(to) || to.Sub(from) > 24*time.Hour {
-		return sshLoginFilter{}, errors.New("from、to 必须为 RFC3339 时间，且查询范围须大于零、不超过 24 小时")
+	if fromErr != nil || toErr != nil || !from.Before(to) || to.Sub(from) > sshLoginMaxRange {
+		return sshLoginFilter{}, errors.New("from、to 必须为 RFC3339 时间，且查询范围须大于零、不超过 366 天")
 	}
 	filter := sshLoginFilter{From: from.UTC(), To: to.UTC(), Account: query.Get("account")}
 	if outcome := query.Get("outcome"); outcome != "" {

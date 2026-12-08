@@ -30,7 +30,11 @@ type Handler struct {
 	refreshHostInfo func(ctx context.Context, hostID int64) error
 	// 批量动作的执行器（入队 + 有界并发 + 进度可查），见 log_batch_job.go。
 	// 由 router 在装配队列发布者后注入；未注入时批量作业接口直接报"执行器未装配"。
-	batchRunner        *LogBatchRunner
+	batchRunner *LogBatchRunner
+	// API is single-instance (the agent session is process-local). Serialize a host's
+	// config writes through the DB receipt so a later apply cannot commit out of order.
+	logConfigLockOnce  sync.Once
+	logConfigLocks     [64]chan struct{}
 	liveTail           *liveTailState
 	auditArchiveStates sync.Map
 	auditArchiveActive sync.Map

@@ -15,13 +15,13 @@ import (
 
 func pathCheckFragment(path, id, service, pattern string) filebeatConfigFile {
 	return filebeatConfigFile{Path: path, Content: fmt.Sprintf(
-		"- type: filestream\n  id: %s\n  enabled: true\n  paths: [%s]\n  fields:\n    service: %s\n    instance: %s\n    log_name: app.log\n",
+		"- type: filestream\n  id: %s\n  enabled: true\n  paths: [%s]\n  fields:\n    service: %s\n    service_id: '7'\n    instance: %s\n    log_name: app.log\n",
 		yamlQuote(id), yamlQuote(pattern), yamlQuote(service), yamlQuote(service+"-1"))}
 }
 
 func pathCheckParams(t *testing.T, files []filebeatConfigFile) map[string]any {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"files": files, "restart": false, "output": map[string]any{
+	raw, err := json.Marshal(map[string]any{"files": files, "output": map[string]any{
 		"url": "http://es:9200", "username": "", "password": "", "verify_tls": false,
 	}})
 	if err != nil {
@@ -32,6 +32,15 @@ func pathCheckParams(t *testing.T, files []filebeatConfigFile) map[string]any {
 		t.Fatal(err)
 	}
 	return params
+}
+
+func writeTestFilebeatMain(t *testing.T, path string) string {
+	t.Helper()
+	config := renderFilebeatMainConfig("http://es:9200", "", "", "none")
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return config
 }
 
 func TestFilebeatPathCheckRejectsPhysicalOverlap(t *testing.T) {
@@ -266,10 +275,9 @@ func TestFilebeatApplyRechecksBeforeAnyMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := filepath.Join(inputs, "stale.yml")
-	for _, path := range []string{main, stale} {
-		if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	canonical := writeTestFilebeatMain(t, main)
+	if err := os.WriteFile(stale, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	logFile := filepath.Join(dir, "app.log")
 	if err := os.WriteFile(logFile, []byte("original log"), 0o600); err != nil {
@@ -286,15 +294,15 @@ func TestFilebeatApplyRechecksBeforeAnyMutation(t *testing.T) {
 	if err := os.Link(logFile, filepath.Join(dir, "alias.log")); err != nil {
 		t.Fatal(err)
 	}
-	result := New(0).applyFilebeatConfigAt(context.Background(), protocol.Job{
-		JobID: "apply", Type: protocol.TaskTypeCustom, Action: actionApplyFilebeatConfig, Params: pathCheckParams(t, files),
+	result := applyFilebeatInputsAt(context.Background(), protocol.Job{
+		JobID: "apply", Type: protocol.TaskTypeCustom, Action: actionApplyFilebeatInputs, Params: pathCheckParams(t, files),
 	}, main, inputs)
 	if result.Status != protocol.StatusFailed || !strings.Contains(result.Error, "overlap") {
 		t.Fatalf("apply must reject new overlap: %+v", result)
 	}
-	for _, path := range []string{main, stale} {
+	for path, expected := range map[string]string{main: canonical, stale: "original"} {
 		raw, err := os.ReadFile(path)
-		if err != nil || string(raw) != "original" {
+		if err != nil || string(raw) != expected {
 			t.Fatalf("failed check changed existing file %s: %s %v", path, raw, err)
 		}
 	}
@@ -312,7 +320,11 @@ func TestFilebeatReconcilePreservesAuditArchiveAndRejectsOverlap(t *testing.T) {
 		t.Fatal(err)
 	}
 	auditLog := filepath.Join(dir, "audit.log")
-	archive := filepath.Join(inputs, auditArchiveInput)
+	auditDir := filepath.Join(dir, filepath.Base(filebeatAuditDir))
+	if err := os.Mkdir(auditDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(auditDir, ruleAuditArchiveInput)
 	content := fmt.Sprintf("- type: filestream\n  id: audit\n  paths: [%s]\n", yamlQuote(auditLog))
 	for path, data := range map[string]string{
 		main: renderFilebeatMainConfig("http://es:9200", "", "", "none"), archive: content, auditLog: "event",
@@ -324,7 +336,7 @@ func TestFilebeatReconcilePreservesAuditArchiveAndRejectsOverlap(t *testing.T) {
 	params := pathCheckParams(t, []filebeatConfigFile{})
 	params["output"] = map[string]any{"url": "http://es:9200", "username": "", "password": "", "verify_tls": false}
 	job := protocol.Job{Params: params}
-	if result := New(0).applyFilebeatConfigAt(context.Background(), job, main, inputs); result.Status != protocol.StatusSuccess {
+	if result := applyFilebeatInputsAt(context.Background(), job, main, inputs); result.Status != protocol.StatusSuccess {
 		t.Fatalf("ordinary reconcile failed: %+v", result)
 	}
 	if raw, err := os.ReadFile(archive); err != nil || string(raw) != content {
@@ -336,22 +348,39 @@ func TestFilebeatReconcilePreservesAuditArchiveAndRejectsOverlap(t *testing.T) {
 			params[k] = v
 		}
 	}
-	if result := New(0).applyFilebeatConfigAt(context.Background(), job, main, inputs); result.Status != protocol.StatusFailed ||
+	if result := applyFilebeatInputsAt(context.Background(), job, main, inputs); result.Status != protocol.StatusFailed ||
 		!strings.Contains(result.Error, "overlap") {
 		t.Fatalf("expected overlap rejection: %+v", result)
 	}
 }
 
-func TestFilebeatApplyWritesOutputAndInputsAfterCheck(t *testing.T) {
+func TestFilebeatApplyPreservesSSHLoginModuleLoader(t *testing.T) {
+	root := t.TempDir()
+	main, inputs := filepath.Join(root, "filebeat.yml"), filepath.Join(root, "inputs.d")
+	config := writeTestFilebeatMain(t, main)
+	params := pathCheckParams(t, []filebeatConfigFile{})
+	params["output"] = map[string]any{"url": "http://es:9200", "username": "", "password": "", "verify_tls": false}
+	result := applyFilebeatInputsAt(t.Context(), protocol.Job{Params: params}, main, inputs)
+	if result.Status != protocol.StatusSuccess {
+		t.Fatalf("unexpected apply result: %+v", result)
+	}
+	if raw, err := os.ReadFile(main); err != nil || string(raw) != config {
+		t.Fatalf("module loader was not preserved: %v", err)
+	}
+}
+
+func TestFilebeatInputsApplyDoesNotNeedServiceManager(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("PATH", dir)
 	main, inputs := filepath.Join(dir, "filebeat.yml"), filepath.Join(dir, "inputs.d")
+	writeTestFilebeatMain(t, main)
 	files := []filebeatConfigFile{
 		pathCheckFragment(filepath.Join(inputs, "a.yml"), "a", "svc-a", filepath.Join(dir, "future.log")),
 	}
-	result := New(0).applyFilebeatConfigAt(context.Background(), protocol.Job{
+	result := applyFilebeatInputsAt(context.Background(), protocol.Job{
 		Params: pathCheckParams(t, files),
 	}, main, inputs)
-	if result.Status != protocol.StatusSuccess || result.Data["path_check"] == nil {
+	if result.Status != protocol.StatusSuccess || result.Data["path_check"] == nil || result.Data["restarted"] != false {
 		t.Fatalf("checked apply failed: %+v", result)
 	}
 	raw, err := os.ReadFile(main)
@@ -362,9 +391,9 @@ func TestFilebeatApplyWritesOutputAndInputsAfterCheck(t *testing.T) {
 	if err != nil || string(raw) != files[0].Content {
 		t.Fatalf("missing inputs: %s %v", raw, err)
 	}
-	result = New(0).applyFilebeatConfigAt(context.Background(), protocol.Job{
-		Params: pathCheckParams(t, []filebeatConfigFile{}),
-	}, main, inputs)
+	empty := pathCheckParams(t, []filebeatConfigFile{})
+	empty["service_id"] = "0"
+	result = applyFilebeatInputsAt(context.Background(), protocol.Job{Params: empty}, main, inputs)
 	if result.Status != protocol.StatusSuccess {
 		t.Fatalf("empty configuration cleanup failed: %+v", result)
 	}
@@ -383,12 +412,12 @@ func TestFilebeatApplyReconcilesActualConfig(t *testing.T) {
 			t.Setenv("PATH", t.TempDir())
 			dir := t.TempDir()
 			main, inputs := filepath.Join(dir, "filebeat.yml"), filepath.Join(dir, "inputs.d")
+			writeTestFilebeatMain(t, main)
 			files := []filebeatConfigFile{
 				pathCheckFragment(filepath.Join(inputs, "a.yml"), "a", "svc-a", filepath.Join(dir, "future.log")),
 			}
 			job := protocol.Job{Params: pathCheckParams(t, files)}
-			executor := New(0)
-			if result := executor.applyFilebeatConfigAt(context.Background(), job, main, inputs); result.Status != protocol.StatusSuccess {
+			if result := applyFilebeatInputsAt(context.Background(), job, main, inputs); result.Status != protocol.StatusSuccess {
 				t.Fatalf("initial apply: %+v", result)
 			}
 			mainContent, err := os.ReadFile(main)
@@ -417,17 +446,29 @@ func TestFilebeatApplyReconcilesActualConfig(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "modified-input-fragment":
-				if err := os.WriteFile(files[0].Path, []byte("outdated"), 0o600); err != nil {
+				if err := os.WriteFile(files[0].Path, []byte(files[0].Content+"# outdated\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			case "stale-input-fragment":
 				if err := os.WriteFile(stale, []byte("outdated"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-			case "unchanged":
-				job.Params["restart"] = "true"
 			}
-			result := executor.applyFilebeatConfigAt(context.Background(), job, main, inputs)
+			result := applyFilebeatInputsAt(context.Background(), job, main, inputs)
+			if state == "missing-main-config" || state == "modified-main-config" {
+				if result.Status != protocol.StatusFailed || !strings.Contains(result.Error, "not canonical") {
+					t.Fatalf("fragment apply should reject main drift: %+v", result)
+				}
+				deployedInput, err := os.ReadFile(files[0].Path)
+				if err != nil || string(deployedInput) != files[0].Content {
+					t.Fatalf("main drift changed live input: %v", err)
+				}
+				if raw, err := os.ReadFile(main); (state == "missing-main-config" && !os.IsNotExist(err)) ||
+					(state == "modified-main-config" && (err != nil || string(raw) != "outdated")) {
+					t.Fatalf("fragment action wrote main: %v", err)
+				}
+				return
+			}
 			if result.Status != protocol.StatusSuccess || result.Data["path_check"] == nil {
 				t.Fatalf("config reconciliation failed: %+v", result)
 			}
@@ -505,7 +546,7 @@ func TestFilebeatPathCheckDoesNotConflictWithinOneInput(t *testing.T) {
 	}
 }
 
-func TestFilebeatCheckedApplyValidatesAndRestartsOnce(t *testing.T) {
+func TestFilebeatMainApplyValidatesAndRestartsOnce(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "commands.log")
 	t.Setenv("DJ_TEST_COMMAND_LOG", logPath)
@@ -517,21 +558,20 @@ func TestFilebeatCheckedApplyValidatesAndRestartsOnce(t *testing.T) {
 		}
 	}
 	main, inputs := filepath.Join(dir, "config", "filebeat.yml"), filepath.Join(dir, "config", "inputs.d")
-	params := pathCheckParams(t, []filebeatConfigFile{
-		pathCheckFragment(filepath.Join(inputs, "a.yml"), "a", "svc-a", filepath.Join(dir, "future.log")),
-	})
-	params["restart"] = true
-	job := protocol.Job{Params: params}
-	result := New(0).applyFilebeatConfigAt(context.Background(), job, main, inputs)
+	job := protocol.Job{Params: pathCheckParams(t, nil)}
+	result := applyFilebeatMainAt(context.Background(), job, main, inputs)
 	if result.Status != protocol.StatusSuccess || result.Data["restarted"] != true {
-		t.Fatalf("changed unified config must validate and restart: %+v", result)
+		t.Fatalf("changed main config must validate and restart: %+v", result)
 	}
-	result = New(0).applyFilebeatConfigAt(context.Background(), job, main, inputs)
+	result = applyFilebeatMainAt(context.Background(), job, main, inputs)
 	if result.Status != protocol.StatusSuccess || result.Data["restarted"] != false {
 		t.Fatalf("unchanged config must not restart: %+v", result)
 	}
 	raw, err := os.ReadFile(logPath)
 	if err != nil || string(raw) != "filebeat\nsystemctl\n" {
 		t.Fatalf("expected one test-config then one restart, got %q err=%v", raw, err)
+	}
+	if _, err := os.Stat(inputs); !os.IsNotExist(err) {
+		t.Fatalf("main apply must not write fragments: %v", err)
 	}
 }

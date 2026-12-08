@@ -11,29 +11,30 @@
     @cancel="emit('update:open', false)"
   >
     <a-spin :spinning="loading">
-      <a-alert v-if="error" type="error" show-icon :message="error" />
+      <template v-if="error">
+        <a-alert type="error" show-icon :message="error" />
+        <a-button v-if="hostCheckState" size="small" @click="reload()">重新比对</a-button>
+      </template>
       <template v-else-if="diff">
         <!-- 主机选择：差异是"某台主机的当前状态"与期望的对比，多台主机的已下发内容可能各不相同。 -->
         <div class="diff-toolbar">
           <a-select
+            v-if="hostOptions.length"
             :value="targetId"
             :options="hostOptions"
             :get-popup-container="getPopupContainer"
             style="width: 320px"
             @update:value="(value) => emit('change-host', value)"
           />
-          <a-tag :color="STATE_COLOR[diff.state] || 'default'">{{ STATE_LABEL[diff.state] || diff.state }}</a-tag>
-          <span class="apply-muted">全主机片段统计</span>
+          <a-tag :color="STATE_COLOR[scopeState] || 'default'">{{ STATE_LABEL[scopeState] || scopeState }}</a-tag>
+          <span class="apply-muted">{{ serviceId ? '本服务片段统计' : '主机业务片段统计' }}</span>
           <a-space :size="8" wrap>
-            <a-tag color="green">新增 {{ diff.summary.added }}</a-tag>
-            <a-tag color="orange">修改 {{ diff.summary.changed }}</a-tag>
-            <a-tag color="red">删除 {{ diff.summary.removed }}</a-tag>
-            <a-tag>未变 {{ diff.summary.unchanged }}</a-tag>
-            <a-tag v-if="diff.summary.unread" color="purple">读不全 {{ diff.summary.unread }}</a-tag>
+            <a-tag color="green">新增 {{ summary.added }}</a-tag>
+            <a-tag color="orange">修改 {{ summary.changed }}</a-tag>
+            <a-tag color="red">删除 {{ summary.removed }}</a-tag>
+            <a-tag>未变 {{ summary.unchanged }}</a-tag>
+            <a-tag v-if="summary.unread" color="purple">读不全 {{ summary.unread }}</a-tag>
           </a-space>
-          <a-checkbox :checked="showOtherServices" @change="(event) => showOtherServices = event.target.checked">
-            显示同机其他服务片段
-          </a-checkbox>
           <a-button size="small" @click="reload()">重新比对</a-button>
         </div>
 
@@ -43,11 +44,18 @@
           type="warning"
           show-icon
           class="diff-note"
-          :message="`读不到主机上已下发的配置：${diff.read_error}`"
-          description="下面是**将要下发**的内容（期望侧）。读不到主机上的现状时不给差异结论——不猜。主机恢复在线后可点「重新比对」。"
+          :message="diff.read_error"
+          description="下面只显示将要下发的期望配置，无法判断实际差异。根据上方原因排查后，可点「重新比对」。"
         />
         <a-alert
-          v-else-if="diff.state === 'synced' && !diff.summary.added && !diff.summary.removed && !diff.summary.changed"
+          v-else-if="HOST_CHECK_NOTE[hostCheckState]"
+          :type="hostCheckState === 'empty' ? 'success' : 'warning'"
+          show-icon
+          class="diff-note"
+          :message="HOST_CHECK_NOTE[hostCheckState]"
+        />
+        <a-alert
+          v-else-if="!isPending && !hasInputChanges"
           type="success"
           show-icon
           class="diff-note"
@@ -58,14 +66,14 @@
           type="warning"
           show-icon
           class="diff-note"
-          message="inputs.d 片段都未变化，但配置指纹仍未同步。此表不比较主配置 /etc/filebeat/filebeat.yml；下发时会同步主配置与指纹，未变片段不会改写。"
+          message="采集片段未变化，但下发记录仍未同步。此处不比较或修改 Filebeat 主配置。"
         />
         <a-alert
           v-else
           type="info"
           show-icon
           class="diff-note"
-          message="下发是完全替换：这里「删除」的片段会在下发时从主机上删掉，「修改/新增」的会被写入。"
+          message="下发仅写入或删除此范围内的业务采集片段，Filebeat 会热加载，不会重启。"
         />
 
         <div class="diff-meta">
@@ -99,11 +107,11 @@
                   {{ CONFIG_DIFF_STATUS[record.status]?.label || record.status }}
                 </a-tag>
               </a-tooltip>
-              <a-tag v-if="record.read_error" color="purple">读不全</a-tag>
+              <a-tag v-if="record.read_error || record.applied_truncated" color="purple">读不全</a-tag>
             </template>
             <template v-else-if="column.key === 'path'">
               <code>{{ record.base_name }}</code>
-              <a-tooltip v-if="record.service_id !== serviceId" :title="`这个片段属于同一台主机上的服务 #${record.service_id || '未知'}${record.service_code ? `（${record.service_code}）` : ''}，不属于当前服务。主机全量下发时会一并保留或按状态更新。`" placement="top">
+              <a-tooltip v-if="serviceId && record.service_id !== serviceId" :title="`这个片段属于同一台主机上的服务 #${record.service_id || '未知'}${record.service_code ? `（${record.service_code}）` : ''}，不属于当前服务。主机全量下发时会一并保留或按状态更新。`" placement="top">
                 <a-tag color="blue">同机其他服务</a-tag>
               </a-tooltip>
             </template>
@@ -112,9 +120,11 @@
               <span v-else>{{ lineDelta(record) }}</span>
             </template>
             <template v-else-if="column.key === 'actions'">
-              <a-button type="link" size="small" @click="toggleExpand(record)">
-                {{ expandedKeys.includes(record.path) ? '收起' : '看差异' }}
-              </a-button>
+              <a-tooltip title="查看" placement="top">
+                <a-button type="link" size="small" @click="toggleExpand(record)">
+                  {{ expandedKeys.includes(record.path) ? '收起' : '看差异' }}
+                </a-button>
+              </a-tooltip>
             </template>
           </template>
           <!-- 展开行 = 行级 diff：删除在前、新增在后（统一 diff 惯例），行号两侧各标各的。 -->
@@ -167,36 +177,50 @@ const props = defineProps({
   // 当前选中的采集目标 id + 可选主机列表（{label, value}），由页面给（它已经有一份承载主机清单）。
   targetId: { type: [Number, String], default: null },
   hostOptions: { type: Array, default: () => [] },
-  // 本服务 id：用来标注"他服务"的片段、以及"只看本服务"的默认过滤。
+  // 本服务 id 界定下发范围。
   serviceId: { type: [Number, String], default: null },
   hostLabel: { type: String, default: '' },
+  hostCheckState: { type: String, default: '' },
 })
 const emit = defineEmits(['update:open', 'change-host', 'reload'])
 
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
-const STATE_LABEL = { synced: '已同步', drift: '待下发', never: '从未下发', unknown: '状态未知' }
-const STATE_COLOR = { synced: 'green', drift: 'orange', never: 'red', unknown: 'default' }
+const STATE_LABEL = {
+  synced: '已同步', drift: '待下发', never: '从未下发', unknown: '状态未知',
+  empty: '无业务采集', cleanup: '待清理', changed: '片段有差异', unverified: '无法确认',
+}
+const STATE_COLOR = { synced: 'green', drift: 'orange', never: 'red', cleanup: 'orange', changed: 'orange' }
+const HOST_CHECK_NOTE = {
+  empty: '期望配置与主机上都没有业务采集片段，无需下发。',
+  cleanup: '当前无需业务采集，但主机上仍有旧片段。请先核对下方清单；本次比对不会删除文件。',
+  unverified: '业务片段未完整读取，或与列表的期望配置不一致，无法确认。请刷新列表后重新比对。',
+}
 
-const showOtherServices = ref(false)
 const expandedKeys = ref([])
-const hasInputChanges = computed(() => {
-  const summary = props.diff?.summary
-  return Boolean(summary && (summary.added || summary.removed || summary.changed || summary.unread))
+const scopeState = computed(() => props.hostCheckState || (props.diff?.read_error ? 'unknown' :
+  props.diff?.service ? (props.diff.service.pending ? 'drift' : 'synced') : props.diff?.state))
+const summary = computed(() => {
+  if (!props.serviceId && props.diff?.summary) return props.diff.summary
+  const counts = { added: 0, removed: 0, changed: 0, unchanged: 0, unread: 0 }
+  for (const file of visibleFiles.value) {
+    if (Object.hasOwn(counts, file.status)) counts[file.status]++
+  }
+  return counts
 })
-const isPending = computed(() => Boolean(
-  props.diff && (props.diff.state !== 'synced' || props.diff.service?.pending),
-))
+const hasInputChanges = computed(() => {
+  const counts = summary.value
+  return Boolean(counts.added || counts.removed || counts.changed || counts.unread)
+})
+const isPending = computed(() => scopeState.value !== 'synced')
 
 watch(() => props.open, (open) => {
   if (!open) return
-  // 每次打开都重置：上一次的主机/展开态与这一个主机无关。
-  showOtherServices.value = false
   expandedKeys.value = []
 })
 
 const visibleFiles = computed(() => {
   const files = props.diff?.files || []
-  if (showOtherServices.value || !props.serviceId) return files
+  if (!props.serviceId) return files
   return files.filter((file) => String(file.service_id) === String(props.serviceId))
 })
 

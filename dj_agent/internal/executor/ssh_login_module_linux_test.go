@@ -63,20 +63,65 @@ func TestSSHLoginPreflightRejectsDifferentOutputBeforeConfiguring(t *testing.T) 
 	if err := checkArchiveFilebeatSettings(main, "http://127.0.0.2:9200"); err == nil {
 		t.Fatal("module must not use a different Elasticsearch output")
 	}
+	oldMain := bytes.Replace(main, []byte(filebeatInputsGlob), []byte(filebeatInputsDir+"/*.yml"), 1)
+	if err := checkArchiveFilebeatSettings(oldMain, matching); err == nil || !strings.Contains(err.Error(), "audits.d") {
+		t.Fatalf("expected an explicit reapply request for the old input glob, got %v", err)
+	}
 }
 
-func TestSSHLoginModuleLoaderPreservesInputsAndRejectsOtherLoaders(t *testing.T) {
-	const main = "filebeat.config.inputs:\n  path: /etc/filebeat/inputs.d/*.yml\n"
-	updated, err := withSSHLoginModuleLoader([]byte(main))
-	if err != nil || !bytes.HasPrefix(updated, []byte(main)) || !bytes.Contains(updated, []byte(sshLoginModuleDir+"/*.yml")) {
-		t.Fatalf("module loader merge failed: %s, %v", updated, err)
+func TestFilebeatInputGlobSeparatesInputsFromModules(t *testing.T) {
+	root := t.TempDir()
+	business := filepath.Join(root, "inputs.d", "service.yml")
+	audit := filepath.Join(root, "audits.d", ruleAuditArchiveInput)
+	module := filepath.Join(root, "audits.d", "modules", sshLoginArchiveInput)
+	write := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	again, err := withSSHLoginModuleLoader(updated)
-	if err != nil || !bytes.Equal(again, updated) {
-		t.Fatalf("module loader merge must be idempotent: %v", err)
+	for _, path := range []string{business, audit, module} {
+		write(path)
 	}
-	if _, err := withSSHLoginModuleLoader([]byte(main + "filebeat.config.modules:\n  path: /other/*.yml\n")); err == nil {
-		t.Fatal("existing module loader must not be overwritten")
+	glob := strings.Replace(filebeatInputsGlob, "/etc/filebeat", root, 1)
+	matches, err := filepath.Glob(glob)
+	if err != nil || len(matches) != 2 || matches[0] != audit || matches[1] != business {
+		t.Fatalf("Filebeat input glob matched %v, %v", matches, err)
+	}
+	if err := checkFilebeatInputLayout(glob); err != nil {
+		t.Fatal(err)
+	}
+	oldModule := filepath.Join(root, "audits.d", sshLoginArchiveInput)
+	write(oldModule)
+	if err := checkFilebeatInputLayout(glob); err == nil {
+		t.Fatal("old SSH module at the input root must block reconfiguration")
+	}
+	if err := os.Remove(oldModule); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(root, "indits.d", "unmanaged.yml"))
+	if err := checkFilebeatInputLayout(glob); err == nil {
+		t.Fatal("unmanaged matching directory must block reconfiguration")
+	}
+}
+
+func TestSSHLoginRequiresCanonicalModuleLoader(t *testing.T) {
+	main := renderFilebeatMainConfig("http://es:9200", "", "", "none")
+	if err := checkSSHLoginModuleLoader([]byte(main)); err != nil {
+		t.Fatal(err)
+	}
+	for _, altered := range []string{
+		strings.TrimSuffix(main, renderSSHLoginModuleLoader()),
+		strings.Replace(main, sshLoginModuleDir, "/other", 1),
+		strings.Replace(main, "reload.period: 10s\n", "reload.period: 5s\n", 2),
+		main + "filebeat.modules: []\n",
+	} {
+		if err := checkSSHLoginModuleLoader([]byte(altered)); err == nil {
+			t.Fatal("missing or conflicting loader must be rejected, not installed by SSH")
+		}
 	}
 }
 

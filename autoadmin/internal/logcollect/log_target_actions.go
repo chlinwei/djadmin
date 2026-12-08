@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,7 +29,7 @@ import (
 
 // Filebeat 纳管目标（monitor_log_collection_target）的运维操作：
 // 安装/卸载（离线 playbook，与 exporter 安装同链路）、启停/查状态（agent 通用命令）、
-// 下发配置（agent 文件预检 + apply_filebeat_config 动作）、取消/删除/批量操作。
+// 分离主配置与业务片段下发、取消/删除/批量操作。
 
 const filebeatServiceName = "filebeat"
 
@@ -366,13 +367,16 @@ func (handler *Handler) runLogTargetInstall(ctx context.Context, dispatch logTar
 	if !committed {
 		return "failed", "任务已结束，忽略迟到的安装结果"
 	}
-	// 安装成功后自动下发一次采集配置（写 /etc/filebeat/filebeat.yml + inputs.d 并启动），
-	// 这样"安装"即可用，不用再手动点「下发配置」；失败不影响安装结论，但把原因写进
-	// last_error 供前端展示（常见：agent 版本落后不认新动作、没有默认 ES 集群、没有可下发片段）。
+	// 二进制安装与配置应用分别报告。主配置失败时不继续写业务片段。
 	if finalStatus == dispatch.desiredStatus && dispatch.action == "install" {
-		if _, applyErr := handler.applyLogTargetConfigRow(background, row); applyErr != nil {
-			_ = asyncQueries.SetLogTargetLastError(background, generated.SetLogTargetLastErrorParams{
-				LastError: applyErr.Error(), UpdateTime: time.Now().UTC(), ID: row.ID,
+		configContext, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		defer stop()
+		if applyErr := handler.initializeLogTargetConfig(configContext, row); applyErr != nil {
+			message = applyErr.Error()
+			saveContext, finish := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer finish()
+			_ = asyncQueries.SetLogTargetLastError(saveContext, generated.SetLogTargetLastErrorParams{
+				LastError: message, UpdateTime: time.Now().UTC(), ID: row.ID,
 			})
 		}
 	}
@@ -502,15 +506,9 @@ func (handler *Handler) persistLogTargetRuntimeStatus(context context.Context, i
 	})
 }
 
-// ---- 下发配置（agent 文件预检与统一配置应用） ----
+// ---- 下发业务片段（agent 文件预检与应用） ----
 
-// ApplyLogTargetConfig 单条「下发配置」。
-//
-// 与批量下发（BatchApplyLogTargets）走**同一条**全流程 applyLogTargetConfigRow：读默认集群 →
-// 渲染期望片段 → 文件预检 → Agent 按实际文件应用主配置和 inputs.d 片段 →
-// 回写 config_fingerprint。
-//
-// 不单独更新 output，防止文件检查失败前就改变主机当前配置。
+// ApplyLogTargetConfig 与整机批量 apply 同路，只下发 inputs.d 的业务片段。
 func (handler *Handler) ApplyLogTargetConfig(context *gin.Context) {
 	row, err := loadLogTarget(context, handler.db, parseID(context.Param("id")))
 	if err == sql.ErrNoRows {
@@ -521,7 +519,7 @@ func (handler *Handler) ApplyLogTargetConfig(context *gin.Context) {
 		response.Error(context, err)
 		return
 	}
-	result, err := handler.applyLogTargetConfigRow(context, row)
+	result, err := handler.applyLogTargetConfigRow(context.Request.Context(), row)
 	if err != nil {
 		response.BusinessError(context, 400, err.Error(), nil)
 		return
@@ -553,7 +551,7 @@ func firstElasticsearchURL(clusterHosts string) (string, error) {
 	return "", fmt.Errorf("Elasticsearch 集群地址无效: %s", clusterHosts)
 }
 
-// filebeatOutputParams 是 apply_filebeat_config 的 output 参数。
+// filebeatOutputParams 是 Filebeat 配置动作共用的 output 参数。
 type filebeatOutputParams struct {
 	URL       string `json:"url"`
 	Username  string `json:"username"`
@@ -568,19 +566,6 @@ func buildFilebeatOutputParams(clusterHosts, username, password string, verifyTL
 		return filebeatOutputParams{}, err
 	}
 	return filebeatOutputParams{URL: url, Username: username, Password: password, VerifyTLS: verifyTLS}, nil
-}
-
-// filebeatOutputIdentity 输出段对配置指纹的贡献：Elasticsearch 地址 / 账号 / TLS 开关。
-// 主配置 filebeat.yml 的内容由这三者决定，所以它们变化必须能被判成配置漂移。
-//
-// **不含口令**：指纹会随 apply/preview 响应与主机列表返回给前端，把口令（哪怕只是哈希）
-// 放进去等于给出离线猜测的口子。代价是"只改口令"不判为漂移，需人工重新下发一次。
-func filebeatOutputIdentity(clusterHosts, username string, verifyTLS bool) (string, error) {
-	url, err := firstElasticsearchURL(clusterHosts)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("url=%s\nusername=%s\nverify_tls=%t", url, username, verifyTLS), nil
 }
 
 // ---- 取消/删除/批量 ----
@@ -668,88 +653,91 @@ func (handler *Handler) batchServiceControl(context *gin.Context, action string)
 	})
 }
 
-// applyLogTargetConfigRow 是全流程下发：读默认集群 → 渲染期望片段（含 output 指纹）→
-// Agent 实际文件预检 → 按实际文件幂等应用主配置及片段 → 回写 config_fingerprint。
-//
-// 入参是 context.Context：批量作业的执行在队列消费者里跑，没有 *gin.Context 可依附；
-// 而 *gin.Context 不能带出请求生命周期（请求一结束就被取消，会把已下发的片段结果丢掉）。
-func (handler *Handler) applyLogTargetConfigRow(context context.Context, row logTargetRow) (gin.H, error) {
+func (handler *Handler) applyLogTargetConfigRow(ctx context.Context, row logTargetRow) (gin.H, error) {
+	return handler.applyLogTargetInputs(ctx, row, 0)
+}
+
+func (handler *Handler) applyLogTargetInputs(ctx context.Context, row logTargetRow, serviceID int64) (gin.H, error) {
+	unlock, err := handler.lockLogTargetConfig(ctx, row.HostID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return handler.applyLogTargetInputsLocked(ctx, row, serviceID)
+}
+
+// Render the entire desired host to catch cross-service conflicts, but preflight,
+// publish pipelines, and send only the files owned by the selected service.
+func (handler *Handler) applyLogTargetInputsLocked(ctx context.Context, row logTargetRow, serviceID int64) (gin.H, error) {
 	if handler.gateway == nil || !handler.gateway.IsOnline(row.HostName) {
 		return nil, fmt.Errorf("host agent is offline")
 	}
 	queries := generated.New(handler.db)
-	cluster, err := queries.GetDefaultEnabledElasticsearchCluster(context)
+	cluster, err := queries.GetDefaultEnabledElasticsearchCluster(ctx)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("没有已启用的默认 Elasticsearch 集群，请先在日志存储里配置")
 	}
 	if err != nil {
 		return nil, err
 	}
-	indexPrefix := cluster.IndexPrefix
-	// 输出段标识先算：指纹必须覆盖它，而它不需要解密口令。
-	outputIdentity, err := filebeatOutputIdentity(cluster.Hosts, cluster.Username, cluster.VerifyTls)
+	outputParams, err := handler.filebeatOutputForCluster(cluster)
 	if err != nil {
 		return nil, err
 	}
-
+	indexPrefix := cluster.IndexPrefix
 	// 渲染服务级 inputs.d 片段（index = logs-<项目>-<业务>-<环境>-<服务>-<档位>）。
-	entries, instances, renderErr := handler.loadHostLogRenderInput(context, row.HostID)
+	entries, instances, renderErr := handler.loadHostLogRenderInput(ctx, row.HostID)
 	if renderErr != nil {
 		return nil, fmt.Errorf("渲染 Filebeat 配置失败: %w", renderErr)
 	}
 	for index := range entries {
 		entries[index].Prefix = indexPrefix
 	}
-	rendered := renderHostLogConfig(entries, instances, outputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	// 先验证整机配置，再同步 ES 包装或触碰 Agent，避免冲突配置造成部分下发。
 	if err := rendered.configurationError(row.HostID); err != nil {
 		return nil, err
 	}
+	files := filterLogConfigFragments(rendered.Fragments, serviceID)
 	// 文件身份会随文件创建/链接变化而变，数据库指纹相同也必须先检查。
-	// 失败发生在 ES 包装、主配置/片段写入和同步记录之前，禁止回退到未检查的旧下发链路。
-	pathCheck, err := handler.checkLogTargetPaths(context, row, rendered.Fragments)
+	_, err = handler.checkLogTargetPaths(ctx, row, files)
 	if err != nil {
 		return nil, fmt.Errorf("主机 %d 日志文件检查失败，已拒绝下发（请确认 Agent 已升级且在线）: %w", row.HostID, err)
 	}
 	// 先补齐包装再下发引用它的配置；也覆盖升级后的存量服务与模板继承日志。
 	syncedServices := map[int64]bool{}
 	for _, entry := range entries {
-		if entry.Pipeline == "" || syncedServices[entry.ServiceID] {
+		if (serviceID > 0 && entry.ServiceID != serviceID) || entry.Pipeline == "" || syncedServices[entry.ServiceID] {
 			continue
 		}
-		if err := handler.SyncServiceLogPipelines(context, entry.ServiceID); err != nil {
+		if err := handler.SyncServiceLogPipelines(ctx, entry.ServiceID); err != nil {
 			return nil, fmt.Errorf("同步服务日志包装失败: %w", err)
 		}
 		syncedServices[entry.ServiceID] = true
 	}
-	if len(rendered.Fragments) == 0 {
-		// 没有任何启用的日志采集配置时不报错：output 配置（filebeat.yml）仍然下发，
-		// inputs 清空并启动，主机先"纳管可用"；之后开启采集再下发一次即可。
-		rendered.Warnings = append(rendered.Warnings,
-			"未发现启用的日志采集配置，仅下发 output.elasticsearch（请在服务的日志设置里开启采集后再下发一次）")
+	if len(files) == 0 {
+		rendered.Warnings = append(rendered.Warnings, "所选范围没有启用的日志采集配置，本次仅清理该范围内的业务片段")
 	}
 
-	// 数据库指纹不能证明主机文件仍存在；所有下发都交给 Agent 按实际内容幂等对账，
-	// 才能恢复丢失的主配置/目录/片段。Agent 仅在文件有写入或删除时校验并重启。
-	password, err := handler.secrets.Decrypt(cluster.Password)
+	params := gin.H{"files": files, "output": outputParams}
+	serviceKey := strconv.FormatInt(serviceID, 10)
+	if serviceID > 0 {
+		params["service_id"] = serviceKey
+	}
+	fragmentParams, err := json.Marshal(params)
 	if err != nil {
 		return nil, err
 	}
-	outputParams, err := buildFilebeatOutputParams(cluster.Hosts, cluster.Username, password, cluster.VerifyTls)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	applyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 135*time.Second)
+	defer cancel()
+	fragmentResult, err := handler.gateway.Execute(applyCtx, row.HostName, &pb.AutomationExecuteRequest{JobId: uuid.NewString(), Type: "custom", Action: "apply_filebeat_inputs", ParamsJson: string(fragmentParams), TimeoutSeconds: 120})
 	if err != nil {
 		return nil, err
 	}
-	// Agent 在与撤销共用的锁内复检文件，再一次性处理主配置和片段；
-	// 不先单独更新 output，防止第二次检查失败时已改变主配置。
-	fragmentParams, err := json.Marshal(gin.H{"files": rendered.Fragments, "output": outputParams, "restart": "true"})
-	if err != nil {
-		return nil, err
-	}
-	fragmentResult, err := handler.gateway.Execute(context, row.HostName, &pb.AutomationExecuteRequest{JobId: fmt.Sprintf("filebeat-fragments-%d", time.Now().UnixNano()), Type: "custom", Action: "apply_filebeat_config", ParamsJson: string(fragmentParams), TimeoutSeconds: 120})
-	if err != nil {
-		return nil, err
-	}
-	pathCheck, err = validateLogPathReceipt(fragmentResult, rendered.Fragments)
+	pathCheck, err := validateLogPathReceipt(fragmentResult, files)
 	if err != nil {
 		return nil, fmt.Errorf("Filebeat 配置应用失败，未记录同步指纹: %w", err)
 	}
@@ -759,26 +747,67 @@ func (handler *Handler) applyLogTargetConfigRow(context context.Context, row log
 	if err := json.Unmarshal([]byte(fragmentResult.ResultDataJson), &applied); err != nil {
 		return nil, fmt.Errorf("Filebeat 配置应用回执无效，未记录同步指纹: %w", err)
 	}
-	if applied.Restarted == nil {
-		return nil, fmt.Errorf("Filebeat 配置应用回执缺少 restarted，未记录同步指纹")
-	}
-	// 内容未变时 Agent 不重启，不能把原本停止/异常的进程标成运行中。
-	restarted := int64(0)
-	if *applied.Restarted {
-		restarted = 1
+	if applied.Restarted == nil || *applied.Restarted {
+		return nil, fmt.Errorf("Filebeat 片段应用回执必须为 restarted=false，未记录同步指纹")
 	}
 	rendered.Warnings = append(rendered.Warnings, logPathCheckWarnings(pathCheck)...)
 	now := time.Now().UTC()
+	if serviceID > 0 {
+		fingerprint := rendered.ServiceFingerprints[serviceKey]
+		if err := handler.recordLogTargetServiceApplied(applyCtx, row.ID, serviceKey, fingerprint, now); err != nil {
+			return nil, err
+		}
+		return gin.H{"applied_at": now, "service_id": serviceID, "fingerprint": fingerprint, "warnings": rendered.Warnings, "path_check": pathCheck, "restarted": false}, nil
+	}
 	// service_fingerprints **整体替换**为本次渲染的服务集合：服务停采/移出主机时它的 key 会消失，
 	// 服务视图据此判"待下发（需下发一次清理）"。
 	serviceFingerprintJSON, _ := json.Marshal(rendered.ServiceFingerprints)
-	if err = queries.MarkLogTargetConfigSynced(context, generated.MarkLogTargetConfigSyncedParams{
+	if err = queries.MarkLogTargetConfigSynced(applyCtx, generated.MarkLogTargetConfigSyncedParams{
 		LastAppliedTime: sql.NullTime{Time: now, Valid: true}, ConfigFingerprint: rendered.Fingerprint,
-		ServiceFingerprints: serviceFingerprintJSON, Restarted: restarted, UpdateTime: now, ID: row.ID,
+		ServiceFingerprints: serviceFingerprintJSON, UpdateTime: now, ID: row.ID,
 	}); err != nil {
 		return nil, err
 	}
-	return gin.H{"skipped": false, "applied_at": now, "fingerprint": rendered.Fingerprint, "service_num": rendered.ServiceNum, "warnings": rendered.Warnings, "path_check": pathCheck}, nil
+	return gin.H{"skipped": false, "applied_at": now, "fingerprint": rendered.Fingerprint, "service_num": rendered.ServiceNum, "warnings": rendered.Warnings, "path_check": pathCheck, "restarted": false}, nil
+}
+
+func (handler *Handler) recordLogTargetServiceApplied(ctx context.Context, targetID int64, key, fingerprint string, now time.Time) error {
+	tx, err := handler.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	queries := generated.New(tx)
+	prior, err := queries.GetLogTargetFingerprintsForUpdate(ctx, targetID)
+	if err != nil {
+		return err
+	}
+	fingerprints := map[string]string{}
+	if err := json.Unmarshal(prior.ServiceFingerprints, &fingerprints); err != nil {
+		return err
+	}
+	if fingerprints[key] != fingerprint {
+		// A changed subset invalidates the last full snapshot, including when desired
+		// configuration later rolls back to that snapshot. Only a full apply can certify it.
+		if fingerprint == "" {
+			delete(fingerprints, key)
+		} else {
+			if fingerprints == nil {
+				fingerprints = map[string]string{}
+			}
+			fingerprints[key] = fingerprint
+		}
+		raw, err := json.Marshal(fingerprints)
+		if err != nil {
+			return err
+		}
+		if err := queries.UpdateLogTargetScopedFingerprints(ctx, generated.UpdateLogTargetScopedFingerprintsParams{
+			ID: targetID, ConfigFingerprint: "partial", ServiceFingerprints: raw, UpdateTime: now,
+		}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ---- 批量创建（纳管 Filebeat） ----

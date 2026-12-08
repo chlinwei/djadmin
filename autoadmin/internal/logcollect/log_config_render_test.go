@@ -25,7 +25,7 @@ func TestRenderExcludeFilePatterns(t *testing.T) {
 		ExcludeFilePatterns: raw,
 	}
 	instances := []hostInstanceInput{{ServiceID: 1, Instance: "app-1"}}
-	rendered := renderHostLogConfig([]hostLogRenderInput{entry}, instances, testOutputIdentity)
+	rendered := renderHostLogConfig([]hostLogRenderInput{entry}, instances)
 	if len(rendered.Errors) != 0 || len(rendered.Fragments) != 1 {
 		t.Fatalf("render file exclusions: %+v", rendered)
 	}
@@ -44,11 +44,11 @@ func TestRenderExcludeFilePatterns(t *testing.T) {
 		t.Fatal("rendered expression does not preserve the requested filename scope")
 	}
 	entry.ExcludeFilePatterns = []byte(`[]`)
-	if without := renderHostLogConfig([]hostLogRenderInput{entry}, instances, testOutputIdentity); without.Fingerprint == rendered.Fingerprint {
+	if without := renderHostLogConfig([]hostLogRenderInput{entry}, instances); without.Fingerprint == rendered.Fingerprint {
 		t.Fatal("file exclusion changes must invalidate deployed config fingerprint")
 	}
 	entry.ExcludeFilePatterns = []byte(`["["]`)
-	if invalid := renderHostLogConfig([]hostLogRenderInput{entry}, instances, testOutputIdentity); len(invalid.Errors) == 0 || len(invalid.Fragments) != 0 {
+	if invalid := renderHostLogConfig([]hostLogRenderInput{entry}, instances); len(invalid.Errors) == 0 || len(invalid.Fragments) != 0 {
 		t.Fatalf("invalid regex must block deployment: %+v", invalid)
 	}
 }
@@ -60,7 +60,7 @@ func TestRenderExcludeDirectories(t *testing.T) {
 		ExcludeDirectories: []byte(`["${LOG_DIR}/backup","${LOG_DIR}/test-*"]`),
 	}
 	instances := []hostInstanceInput{{ServiceID: 1, Instance: "app-1", Macros: map[string]string{"LOG_DIR": "/logs"}}}
-	rendered := renderHostLogConfig([]hostLogRenderInput{entry}, instances, testOutputIdentity)
+	rendered := renderHostLogConfig([]hostLogRenderInput{entry}, instances)
 	if len(rendered.Errors) != 0 || len(rendered.Fragments) != 1 {
 		t.Fatalf("render exclusions: %+v", rendered)
 	}
@@ -76,19 +76,16 @@ func TestRenderExcludeDirectories(t *testing.T) {
 		t.Fatalf("Filebeat exclusions differ from discovery: %+v %v", inputs, err)
 	}
 	entry.ExcludeDirectories = []byte(`[]`)
-	without := renderHostLogConfig([]hostLogRenderInput{entry}, instances, testOutputIdentity)
+	without := renderHostLogConfig([]hostLogRenderInput{entry}, instances)
 	if without.Fingerprint == rendered.Fingerprint {
 		t.Fatal("exclusion changes must invalidate deployed config fingerprint")
 	}
 	entry.ExcludeDirectories = []byte(`["${MISSING}/backup"]`)
-	invalid := renderHostLogConfig([]hostLogRenderInput{entry}, instances, testOutputIdentity)
+	invalid := renderHostLogConfig([]hostLogRenderInput{entry}, instances)
 	if len(invalid.Errors) == 0 || len(invalid.Fragments) != 0 {
 		t.Fatalf("unresolved exclusion must block apply: %+v", invalid)
 	}
 }
-
-// 测试里的输出段标识（地址/账号/TLS）。真实值由 filebeatOutputIdentity 从默认集群算出。
-const testOutputIdentity = "url=http://127.0.0.1:9200\nusername=admin\nverify_tls=false"
 
 func TestRenderRejectsEmptyRetentionTier(t *testing.T) {
 	for _, tier := range []string{"", " ", "\t"} {
@@ -97,7 +94,7 @@ func TestRenderRejectsEmptyRetentionTier(t *testing.T) {
 			Pipeline: "rule", LogName: "app.log", ResolvedPath: "/logs/app.log",
 		}
 		rendered := renderHostLogConfig([]hostLogRenderInput{entry},
-			[]hostInstanceInput{{ServiceID: 122, Instance: "app-1"}}, testOutputIdentity)
+			[]hostInstanceInput{{ServiceID: 122, Instance: "app-1"}})
 		if len(rendered.Fragments) != 0 || len(rendered.ServiceFingerprints) != 0 ||
 			rendered.configurationError(1) == nil || !strings.Contains(strings.Join(rendered.Errors, ";"), "有效保留档位") {
 			t.Fatalf("empty tier must block apply without emitting an input: %+v", rendered)
@@ -114,7 +111,7 @@ func TestRenderInvalidRetentionTierReportedOncePerService(t *testing.T) {
 		})
 	}
 	entries = append(entries, hostLogRenderInput{Application: "app", Service: "other", ServiceID: 123, LogName: "other.log"})
-	rendered := renderHostLogConfig(entries, nil, testOutputIdentity)
+	rendered := renderHostLogConfig(entries, nil)
 	if len(rendered.Errors) != 2 || len(rendered.Warnings) != 2 || len(rendered.Fragments) != 0 {
 		t.Fatalf("invalid tiers must be reported once per service and block all invalid inputs: %+v", rendered)
 	}
@@ -148,14 +145,14 @@ func TestRenderHostLogConfigIndependentOfQueryOrder(t *testing.T) {
 				}
 			}
 			original := append([]hostLogRenderInput(nil), entries...)
-			want := renderHostLogConfig(entries, instances, testOutputIdentity)
+			want := renderHostLogConfig(entries, instances)
 			if !reflect.DeepEqual(entries, original) {
 				t.Fatal("renderer mutated caller entries")
 			}
 			for _, order := range [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
 				shuffled := []hostLogRenderInput{entries[order[0]], entries[order[1]], entries[order[2]]}
 				reversed := []hostInstanceInput{instances[2], instances[1], instances[0]}
-				got := renderHostLogConfig(shuffled, reversed, testOutputIdentity)
+				got := renderHostLogConfig(shuffled, reversed)
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("query order %v changed fragments, fingerprints or diagnostics:\ngot %+v\nwant %+v", order, got, want)
 				}
@@ -173,7 +170,7 @@ func TestRenderHostLogConfigIndependentOfQueryOrder(t *testing.T) {
 // 指纹必须覆盖输出段：主配置 filebeat.yml 由集群地址/账号/TLS 决定，漏掉就会出现
 // 「只改集群 → 指纹没变 → 下发被跳过 → 主配置停留在旧值」；同时确认指纹对同一输入稳定
 // （否则每次下发都判成漂移、无谓重启 Filebeat）。
-func TestRenderFingerprintCoversOutputIdentity(t *testing.T) {
+func TestRenderFingerprintCoversFragmentContent(t *testing.T) {
 	entries := []hostLogRenderInput{
 		{
 			Prefix: "autoadmin", Application: "mgmt", Service: "mgmt", ServiceID: 1,
@@ -184,30 +181,17 @@ func TestRenderFingerprintCoversOutputIdentity(t *testing.T) {
 	}
 	instances := []hostInstanceInput{{Service: "mgmt", ServiceID: 1, Instance: "nginx-106", HostIP: "192.168.201.106"}}
 
-	base := renderHostLogConfig(entries, instances, testOutputIdentity)
+	base := renderHostLogConfig(entries, instances)
 	if len(base.Fragments) == 0 {
 		t.Fatal("前置条件不成立：需要产出片段才能比较指纹")
 	}
-	if again := renderHostLogConfig(entries, instances, testOutputIdentity); again.Fingerprint != base.Fingerprint {
+	if again := renderHostLogConfig(entries, instances); again.Fingerprint != base.Fingerprint {
 		t.Fatalf("同一输入的指纹必须稳定：%s != %s", again.Fingerprint, base.Fingerprint)
 	}
 
-	// 集群地址、账号、TLS 开关任一变化都必须改变指纹。
-	for name, identity := range map[string]string{
-		"地址变化":   "url=http://10.0.0.9:9200\nusername=admin\nverify_tls=false",
-		"账号变化":   "url=http://127.0.0.1:9200\nusername=filebeat\nverify_tls=false",
-		"TLS 变化": "url=http://127.0.0.1:9200\nusername=admin\nverify_tls=true",
-		"无输出段":   "",
-	} {
-		if changed := renderHostLogConfig(entries, instances, identity); changed.Fingerprint == base.Fingerprint {
-			t.Errorf("%s：指纹未变化（%s），会导致该变更被跳过", name, changed.Fingerprint)
-		}
-	}
-
-	// 片段本身变化同样要改指纹（回归保护：加入 output 段不能把片段挤掉）。
 	mutated := append([]hostLogRenderInput{}, entries...)
 	mutated[0].ResolvedPath = "/data/logs/other.log"
-	if changed := renderHostLogConfig(mutated, instances, testOutputIdentity); changed.Fingerprint == base.Fingerprint {
+	if changed := renderHostLogConfig(mutated, instances); changed.Fingerprint == base.Fingerprint {
 		t.Error("片段内容变化未改变指纹")
 	}
 }
@@ -228,7 +212,7 @@ func TestRenderHostLogConfig(t *testing.T) {
 		{Service: "tomcat-svc", ServiceID: 7, Instance: "tomcat1", HostIP: "192.168.201.211", Macros: map[string]string{"APP_HOME": "/data/tomcat1"}},
 		{Service: "tomcat-svc", ServiceID: 7, Instance: "tomcat2"},
 	}
-	rendered := renderHostLogConfig(entries, instances, testOutputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	if len(rendered.Fragments) != 1 {
 		t.Fatalf("fragments = %d, want 1 (inputs.yml only)", len(rendered.Fragments))
 	}
@@ -325,7 +309,7 @@ func TestRenderHostLogConfigAllSkipped(t *testing.T) {
 	instances := []hostInstanceInput{
 		{Service: "tomcat-svc", ServiceID: 7, Instance: "tomcat1"},
 	}
-	rendered := renderHostLogConfig(entries, instances, testOutputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	if len(rendered.Fragments) != 0 {
 		t.Fatalf("fragments = %d, want 0 when all instances unresolved", len(rendered.Fragments))
 	}
@@ -347,10 +331,7 @@ func indexOf(haystack, needle string) int {
 	return -1
 }
 
-// 同一台主机上多个服务：渲染是**主机完整视图**，改/下发服务 B 不会丢服务 A 的片段
-// （2026-09-20 现场疑问：A、B 共用主机，改 B 会不会影响 A？）。
-// 这也是 agent 侧 `apply_filebeat_config` 的前提：片段目录全量托管、清单外的 *.yml 会被删——
-// 如果渲染只带"当前服务"，B 下发时就会把 A 的片段删掉。
+// 整机渲染涵盖所有服务；服务级下发只在渲染后过滤发送给 Agent 的文件。
 func TestRenderHostLogConfigKeepsOtherServicesOnSameHost(t *testing.T) {
 	entries := []hostLogRenderInput{
 		{Prefix: "autoadmin", Application: "app", Service: "svc-a", ServiceID: 1, Project: "p", Environment: "e", BusinessSystem: "b", Tier: "std", Pipeline: "rule-a", LogName: "a.log", ResolvedPath: "${HOME}/a.log"},
@@ -360,7 +341,7 @@ func TestRenderHostLogConfigKeepsOtherServicesOnSameHost(t *testing.T) {
 		{Service: "svc-a", ServiceID: 1, Instance: "i1", HostIP: "10.0.0.1", Macros: map[string]string{"HOME": "/srv/a"}},
 		{Service: "svc-b", ServiceID: 2, Instance: "i1", HostIP: "10.0.0.1", Macros: map[string]string{"HOME": "/srv/b"}},
 	}
-	rendered := renderHostLogConfig(entries, instances, testOutputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	if len(rendered.Errors) != 0 {
 		t.Fatalf("两个服务路径不同，不应有硬问题：%v", rendered.Errors)
 	}
@@ -395,7 +376,7 @@ func TestRenderHostLogConfigServiceFingerprintsIsolateServices(t *testing.T) {
 		{Prefix: "autoadmin", Application: "app", Service: "svc-a", ServiceID: 1, Project: "p", Environment: "e", BusinessSystem: "b", Tier: "std", Pipeline: "rule-a", LogName: "a.log", ResolvedPath: "${HOME}/a.log"},
 		{Prefix: "autoadmin", Application: "app", Service: "svc-b", ServiceID: 2, Project: "p", Environment: "e", BusinessSystem: "b", Tier: "std", Pipeline: "rule-b", LogName: "b.log", ResolvedPath: "${HOME}/b.log"},
 	}
-	base := renderHostLogConfig(entries, instances, testOutputIdentity)
+	base := renderHostLogConfig(entries, instances)
 	if len(base.ServiceFingerprints) != 2 {
 		t.Fatalf("应有两个服务的子指纹，得到 %#v", base.ServiceFingerprints)
 	}
@@ -403,7 +384,7 @@ func TestRenderHostLogConfigServiceFingerprintsIsolateServices(t *testing.T) {
 	// 只改 B 的 pipeline（内容变）。
 	changed := append([]hostLogRenderInput(nil), entries...)
 	changed[1].Pipeline = "rule-b2"
-	after := renderHostLogConfig(changed, instances, testOutputIdentity)
+	after := renderHostLogConfig(changed, instances)
 
 	if after.ServiceFingerprints["1"] != base.ServiceFingerprints["1"] {
 		t.Fatalf("改 B 不应改变 A 的子指纹：before=%s after=%s", base.ServiceFingerprints["1"], after.ServiceFingerprints["1"])
@@ -420,12 +401,12 @@ func TestRenderHostLogConfigServiceFingerprintsIsolateServices(t *testing.T) {
 func TestRenderHostLogConfigServiceFingerprintIsolatesServices(t *testing.T) {
 	instancesOnlyA := []hostInstanceInput{{Service: "svc-a", ServiceID: 1, Instance: "i1", HostIP: "10.0.0.1", Macros: map[string]string{"HOME": "/srv/a"}}}
 	entryA := hostLogRenderInput{Prefix: "autoadmin", Application: "app", Service: "svc-a", ServiceID: 1, Project: "p", Environment: "e", BusinessSystem: "b", Tier: "std", Pipeline: "rule-a", LogName: "a.log", ResolvedPath: "${HOME}/a.log"}
-	onlyA := renderHostLogConfig([]hostLogRenderInput{entryA}, instancesOnlyA, testOutputIdentity)
+	onlyA := renderHostLogConfig([]hostLogRenderInput{entryA}, instancesOnlyA)
 
 	instancesBoth := append([]hostInstanceInput(nil), instancesOnlyA...)
 	instancesBoth = append(instancesBoth, hostInstanceInput{Service: "svc-b", ServiceID: 2, Instance: "i1", HostIP: "10.0.0.1", Macros: map[string]string{"HOME": "/srv/b"}})
 	entryB := hostLogRenderInput{Prefix: "autoadmin", Application: "app", Service: "svc-b", ServiceID: 2, Project: "p", Environment: "e", BusinessSystem: "b", Tier: "std", Pipeline: "rule-b", LogName: "b.log", ResolvedPath: "${HOME}/b.log"}
-	both := renderHostLogConfig([]hostLogRenderInput{entryA, entryB}, instancesBoth, testOutputIdentity)
+	both := renderHostLogConfig([]hostLogRenderInput{entryA, entryB}, instancesBoth)
 
 	if both.ServiceFingerprints["1"] != onlyA.ServiceFingerprints["1"] {
 		t.Fatalf("新增 B 不应改变 A 的子指纹：onlyA=%s both=%s", onlyA.ServiceFingerprints["1"], both.ServiceFingerprints["1"])
@@ -461,7 +442,7 @@ func TestRenderSkipsMacroInLogDefinitionName(t *testing.T) {
 		},
 	}
 	instances := []hostInstanceInput{{Service: "mgmt", Instance: "yilake-nginx-106", HostIP: "192.168.201.106"}}
-	rendered := renderHostLogConfig(entries, instances, testOutputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	if len(rendered.Fragments) != 0 {
 		t.Fatalf("fragments = %d, want 0 when log name contains macro", len(rendered.Fragments))
 	}
@@ -481,7 +462,7 @@ func TestRenderSkipsWhenNoProcessingRule(t *testing.T) {
 		},
 	}
 	instances := []hostInstanceInput{{Service: "mgmt", Instance: "nginx-106", HostIP: "192.168.201.106"}}
-	rendered := renderHostLogConfig(entries, instances, testOutputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	if len(rendered.Fragments) != 0 {
 		t.Fatalf("fragments = %d, want 0 when no processing rule", len(rendered.Fragments))
 	}
@@ -524,7 +505,7 @@ func TestRenderHostLogConfigSkipsUncompilableMultilinePattern(t *testing.T) {
 		},
 	}
 
-	rendered := renderHostLogConfig(entries, instances, testOutputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	var paths []string
 	for _, fragment := range rendered.Fragments {
 		paths = append(paths, fragment.Path)

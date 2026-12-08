@@ -10,7 +10,17 @@ const scopeQueryFields = {
   deploymentId: 'deployment_id', nodeTitle: 'node_title',
 }
 
-export function useServiceTreeLocation(scope, panel, { panels, label }) {
+export function serviceTreeScopeQuery(scope) {
+  if (scope.nodeType === 'all') return {}
+  const query = { node_type: scope.nodeType }
+  for (const [field, key] of Object.entries(scopeQueryFields)) {
+    const value = scope[field]
+    if (value !== undefined && value !== null && value !== '') query[key] = String(value)
+  }
+  return query
+}
+
+export function useServiceTreeLocation(scope, panel, { panels, label, readRootFilters = false }) {
   const route = useRoute()
   const router = useRouter()
   const pagePath = route.path
@@ -27,13 +37,7 @@ export function useServiceTreeLocation(scope, panel, { panels, label }) {
     for (const key of Object.values(scopeQueryFields)) delete query[key]
     delete query.node_type
     delete query.panel
-    if (scope.value.nodeType !== 'all') {
-      query.node_type = scope.value.nodeType
-      for (const [field, key] of Object.entries(scopeQueryFields)) {
-        const value = scope.value[field]
-        if (value !== undefined && value !== null && value !== '') query[key] = String(value)
-      }
-    }
+    Object.assign(query, serviceTreeScopeQuery(scope.value))
     if (panel.value !== panels[0]) query.panel = panel.value
     try {
       // Node navigation shares one workspace; replace avoids filling browser history on every selection.
@@ -52,6 +56,8 @@ export function useServiceTreeLocation(scope, panel, { panels, label }) {
 
   function applyLocation() {
     const query = route.query
+    const ids = (key) => (Array.isArray(query[key]) ? query[key] : [query[key]])
+      .map(Number).filter((value) => Number.isSafeInteger(value) && value > 0)
     const id = (key) => {
       const value = Number(query[key])
       return Number.isSafeInteger(value) && value > 0 ? value : undefined
@@ -73,7 +79,10 @@ export function useServiceTreeLocation(scope, panel, { panels, label }) {
       message.error(`${label}定位参数无效，请重新选择节点`)
       scope.value = { nodeType: 'all', nodeTitle: '全部业务' }
     } else {
-      scope.value = nodeType === 'all' ? { nodeType: 'all', nodeTitle: '全部业务' } : {
+      scope.value = nodeType === 'all' ? {
+        nodeType: 'all', nodeTitle: '全部业务',
+        ...(readRootFilters ? { projectIds: ids('project_ids'), environmentIds: ids('environment_ids') } : {}),
+      } : {
         nodeType, nodeTitle: String(query.node_title || titles[nodeType]),
         projectId: id('project_id'), projectName: String(query.project_name || ''),
         businessSystemId: id('business_system_id'), businessSystemName: String(query.business_system_name || ''),

@@ -24,8 +24,8 @@ import (
 // 现在的形态是「入队 + 有界并发 + 进度可查 + 可续跑」：
 //
 //   - 入队：API 只写 monitor_log_batch_job / _item 两张表，再向 rabbitmq.LogCollectRoute 投一条消息；
-//   - 有界并发：一条消息内用信号量按动作各自的并发上限跑（安装 20 / 下发 5，见 §9 第 9 条：
-//     下发并发放小，避免 1000 台同时重启 Filebeat）；
+//   - 有界并发：一条消息内用信号量按动作的并发上限跑（安装 20 / 下发 5），
+//     限制同时写入或重启 Filebeat 的主机数；
 //   - 进度可查：每台的结果落在 item 行上，头表计数从 item 表重算，前端轮询作业详情接口；
 //   - 可续跑：一条消息只跑 Budget 时长（分片），到点投一条续跑消息后返回（ack 掉当前消息）；
 //     进程被杀时消息未 ack、重启后被重投，只处理仍是 pending 的 item，已成功的不会重跑。
@@ -36,8 +36,9 @@ import (
 
 // 批量作业的动作。取值即 monitor_log_batch_job.action。
 const (
-	// LogBatchActionApply 下发采集配置（渲染片段 + output，由 Agent 按实际文件幂等应用）。
-	LogBatchActionApply = "apply"
+	// LogBatchActionApply 下发业务片段；作业可携带一个服务范围。
+	LogBatchActionApply     = "apply"
+	LogBatchActionApplyMain = "apply_main"
 	// LogBatchActionInstall 安装/重新安装 Filebeat（离线 ansible playbook）。
 	LogBatchActionInstall = "install"
 )
@@ -66,7 +67,7 @@ type LogBatchOptions struct {
 	// Prefetch 是队列侧的未确认上限，也是"同时在跑的批量作业数"。
 	Prefetch int
 	// InstallConcurrency / ApplyConcurrency 是单个作业内的并发上限，按动作分开配置：
-	// 安装是离线包分发（磁盘/带宽型），可以高一些；下发会重启 Filebeat，必须低。
+	// 安装是离线包分发，主配置下发可能重启 Filebeat，业务片段下发仅由 Filebeat 热加载。
 	InstallConcurrency int
 	ApplyConcurrency   int
 	// Budget 是单条消息的时间预算。必须明显小于 RabbitMQ 的 consumer_timeout（默认 30 分钟，
@@ -240,7 +241,7 @@ func (runner *LogBatchRunner) run(ctx context.Context, jobID int64) error {
 		if len(items) == 0 {
 			return runner.settle(ctx, queries, jobID)
 		}
-		runner.processItems(ctx, queries, jobID, overview.Action, concurrency, items)
+		runner.processItems(ctx, queries, jobID, overview.Action, overview.ServiceID.Int64, concurrency, items)
 		if time.Now().After(deadline) {
 			break
 		}
@@ -257,7 +258,7 @@ func (runner *LogBatchRunner) run(ctx context.Context, jobID int64) error {
 // concurrency 取该动作的并发上限（§9 第 9 条：安装与下发分开配置）。
 func (runner *LogBatchRunner) concurrency(action string) int {
 	switch action {
-	case LogBatchActionApply:
+	case LogBatchActionApply, LogBatchActionApplyMain:
 		return runner.options.ApplyConcurrency
 	case LogBatchActionInstall:
 		return runner.options.InstallConcurrency
@@ -267,7 +268,7 @@ func (runner *LogBatchRunner) concurrency(action string) int {
 }
 
 // processItems 以该动作的并发上限处理一批待处理项（同批内并发、批与批之间串行）。
-func (runner *LogBatchRunner) processItems(ctx context.Context, queries *generated.Queries, jobID int64, action string, concurrency int, items []generated.ListPendingLogBatchJobItemsRow) {
+func (runner *LogBatchRunner) processItems(ctx context.Context, queries *generated.Queries, jobID int64, action string, serviceID int64, concurrency int, items []generated.ListPendingLogBatchJobItemsRow) {
 	permits := make(chan struct{}, concurrency)
 	var running sync.WaitGroup
 	for index := range items {
@@ -277,14 +278,14 @@ func (runner *LogBatchRunner) processItems(ctx context.Context, queries *generat
 		go func() {
 			defer running.Done()
 			defer func() { <-permits }()
-			runner.runItem(ctx, queries, jobID, action, item)
+			runner.runItem(ctx, queries, jobID, action, serviceID, item)
 		}()
 	}
 	running.Wait()
 }
 
 // runItem 执行单台主机的一项，并把结果落库。
-func (runner *LogBatchRunner) runItem(ctx context.Context, queries *generated.Queries, jobID int64, action string, item generated.ListPendingLogBatchJobItemsRow) {
+func (runner *LogBatchRunner) runItem(ctx context.Context, queries *generated.Queries, jobID int64, action string, serviceID int64, item generated.ListPendingLogBatchJobItemsRow) {
 	startedAt := time.Now().UTC()
 	if err := queries.MarkLogBatchJobItemRunning(ctx, generated.MarkLogBatchJobItemRunningParams{
 		StartedAt: sql.NullTime{Time: startedAt, Valid: true}, UpdateTime: startedAt, ID: item.ID,
@@ -292,7 +293,7 @@ func (runner *LogBatchRunner) runItem(ctx context.Context, queries *generated.Qu
 		slog.Error("mark log batch item running", "item_id", item.ID, "error", err)
 		return
 	}
-	executionErr := runner.execute(ctx, action, item)
+	executionErr := runner.execute(ctx, action, serviceID, item)
 	finishedAt := time.Now().UTC()
 	status, message := logBatchItemSuccess, ""
 	if executionErr != nil {
@@ -312,7 +313,7 @@ func (runner *LogBatchRunner) runItem(ctx context.Context, queries *generated.Qu
 }
 
 // execute 执行单台主机的动作。返回 nil 表示这一台成功。
-func (runner *LogBatchRunner) execute(ctx context.Context, action string, item generated.ListPendingLogBatchJobItemsRow) error {
+func (runner *LogBatchRunner) execute(ctx context.Context, action string, serviceID int64, item generated.ListPendingLogBatchJobItemsRow) error {
 	// 每台重新读一次目标行：批量作业可能跑十几分钟，期间目标的状态（已装/禁用/主机名）会变，
 	// 用创建作业时的快照会让下发判据失真。这是 worker 侧的逐台查询，不影响请求路径。
 	row, err := loadLogTarget(ctx, runner.handler.db, item.TargetID)
@@ -324,18 +325,21 @@ func (runner *LogBatchRunner) execute(ctx context.Context, action string, item g
 	}
 	switch action {
 	case LogBatchActionApply:
-		// 指纹一致时 applyLogTargetConfigRow 返回 skipped，同样是"这一台已经是最新"。
-		if _, err = runner.handler.applyLogTargetConfigRow(ctx, row); err != nil {
-			return err
+		if serviceID > 0 && !row.ManagedEnabled {
+			return fmt.Errorf("日志采集目标已停用")
 		}
-		return nil
+		_, err = runner.handler.applyLogTargetInputs(ctx, row, serviceID)
+		return err
+	case LogBatchActionApplyMain:
+		_, err = runner.handler.applyLogTargetMainConfig(ctx, row)
+		return err
 	case LogBatchActionInstall:
 		dispatch, prepareErr := runner.handler.prepareLogTargetInstall(ctx, row)
 		if prepareErr != nil {
 			return prepareErr
 		}
 		finalStatus, message := runner.handler.runLogTargetInstall(ctx, dispatch)
-		if finalStatus != dispatch.desiredStatus {
+		if finalStatus != dispatch.desiredStatus || message != "" {
 			if message == "" {
 				message = "Filebeat 任务执行失败"
 			}
@@ -457,7 +461,8 @@ func logBatchJobDTO(row generated.GetLogBatchJobRow) map[string]any {
 func logBatchJobTaskDTO(row generated.GetActiveLogBatchJobByActionRow) map[string]any {
 	return map[string]any{
 		"id": row.ID, "action": row.Action, "status": row.Status,
-		"total_count": row.TotalCount, "success_count": row.SuccessCount,
+		"application_service_id": logBatchServiceID(row.ServiceID),
+		"total_count":            row.TotalCount, "success_count": row.SuccessCount,
 		"failed_count": row.FailedCount, "pending_count": pendingCount(row.TotalCount, row.SuccessCount, row.FailedCount),
 		"concurrency": row.Concurrency, "message": row.Message,
 		"requested_username": row.RequestedUsername,
@@ -470,13 +475,21 @@ func logBatchJobTaskDTO(row generated.GetActiveLogBatchJobByActionRow) map[strin
 func logBatchJobMap(row generated.GetLogBatchJobRow) map[string]any {
 	return map[string]any{
 		"id": row.ID, "action": row.Action, "status": row.Status,
-		"total_count": row.TotalCount, "success_count": row.SuccessCount,
+		"application_service_id": logBatchServiceID(row.ServiceID),
+		"total_count":            row.TotalCount, "success_count": row.SuccessCount,
 		"failed_count": row.FailedCount, "pending_count": pendingCount(row.TotalCount, row.SuccessCount, row.FailedCount),
 		"concurrency": row.Concurrency, "message": row.Message,
 		"requested_username": row.RequestedUsername,
 		"started_at":         nullTimeValue(row.StartedAt), "finished_at": nullTimeValue(row.FinishedAt),
 		"create_time": row.CreateTime, "update_time": row.UpdateTime,
 	}
+}
+
+func logBatchServiceID(serviceID sql.NullInt64) any {
+	if serviceID.Valid {
+		return serviceID.Int64
+	}
+	return nil
 }
 
 func logBatchItemDTO(row generated.ListLogBatchJobItemsRow) map[string]any {

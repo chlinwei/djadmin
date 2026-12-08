@@ -2,10 +2,12 @@ package logcollect
 
 import (
 	"context"
+	"io/fs"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"autoadmin/internal/api/response"
@@ -14,6 +16,7 @@ import (
 	db "autoadmin/internal/platform/database/generated"
 
 	"github.com/gin-gonic/gin"
+	"gopkg.in/yaml.v3"
 )
 
 // 采集配置差异（"我知道有差异，但不知道差在哪"）。
@@ -117,6 +120,10 @@ func (handler *Handler) GetHostLogConfigDiff(c *gin.Context) {
 		return
 	}
 	serviceID := parseID(c.Query("application_service_id"))
+	if c.Query("application_service_id") != "" && serviceID < 1 {
+		response.Error(c, apperror.ErrInvalidRequest)
+		return
+	}
 	queries := db.New(handler.db)
 	target, err := loadLogTarget(diffContext, handler.db, targetID)
 	if err != nil {
@@ -141,14 +148,12 @@ func (handler *Handler) GetHostLogConfigDiff(c *gin.Context) {
 		return
 	}
 	cluster, clusterErr := queries.GetDefaultEnabledElasticsearchCluster(diffContext)
-	outputIdentity := ""
 	if clusterErr == nil {
 		for index := range entries {
 			entries[index].Prefix = cluster.IndexPrefix
 		}
-		outputIdentity, _ = filebeatOutputIdentity(cluster.Hosts, cluster.Username, cluster.VerifyTls)
 	}
-	rendered := renderHostLogConfig(entries, instances, outputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	result.ExpectedFingerprint = rendered.Fingerprint
 	result.Warnings = rendered.Warnings
 	result.State = LogConfigSynced
@@ -160,11 +165,16 @@ func (handler *Handler) GetHostLogConfigDiff(c *gin.Context) {
 	}
 
 	// 已下发侧：读主机上的 inputs.d。读不到就只回期望侧（并说明原因）。
-	deployed, readErr := handler.readDeployedLogConfigFiles(diffContext, target.HostName)
+	deployed, readErr := handler.readDeployedLogConfigFiles(diffContext, target.HostName, serviceID)
 	if readErr != nil {
 		result.ReadError = readErr.Error()
 	}
-	files, summary := diffLogConfigFragments(rendered.Fragments, deployed)
+	files, summary := diffLogConfigFragments(filterLogConfigFragments(rendered.Fragments, serviceID), deployed)
+	if serviceID > 0 {
+		for i := range files {
+			files[i].ServiceID = serviceID
+		}
+	}
 	result.Files = files
 	result.Summary = summary
 
@@ -192,8 +202,8 @@ type deployedLogConfigFragment struct {
 //
 // 只读**这个目录下的 .yml**：路径来自 agent 的目录项，逐项校验基名（不允许含路径分隔符与
 // 上跳段），所以不存在"读任意文件"的口子——这与下发写入的范围严格对称。
-// 返回的 error 只表示"整批读不到"（未接线/离线/目录打不开），单文件失败记在该文件的 ReadError 上。
-func (handler *Handler) readDeployedLogConfigFiles(ctx context.Context, agentID string) ([]deployedLogConfigFragment, error) {
+// 目录不存在表示没有已下发片段；其他目录读取失败返回 error，单文件失败记在该文件的 ReadError 上。
+func (handler *Handler) readDeployedLogConfigFiles(ctx context.Context, agentID string, serviceID int64) ([]deployedLogConfigFragment, error) {
 	if handler.gateway == nil {
 		return nil, apperror.New(apperror.CodeInvalidArgument, "读不到主机上已下发的配置：agent 数据面未接线")
 	}
@@ -208,14 +218,25 @@ func (handler *Handler) readDeployedLogConfigFiles(ctx context.Context, agentID 
 		return nil, apperror.New(apperror.CodeInvalidArgument, "读不到主机上已下发的配置：agent 未返回结果")
 	}
 	if remoteError := listing.GetError(); remoteError != "" {
+		// ListResponse only carries the text of os.ReadDir's error; accept only
+		// the exact ENOENT for the requested directory, not a general read failure.
+		missing := &fs.PathError{Op: "open", Path: filebeatInputsDir, Err: syscall.ENOENT}
+		if listing.GetCurrentPath() == filebeatInputsDir && remoteError == missing.Error() {
+			return nil, nil
+		}
 		return nil, apperror.New(apperror.CodeInvalidArgument, "读不到主机上已下发的配置："+remoteError+"（目录 "+filebeatInputsDir+"）")
 	}
 	names := make([]string, 0, len(listing.GetEntries()))
 	for _, entry := range listing.GetEntries() {
-		if entry.GetIsDir() || !strings.HasSuffix(entry.GetName(), ".yml") || entry.GetName() == "djadmin-ssh-login.yml" {
+		if entry.GetIsDir() || !strings.HasSuffix(entry.GetName(), ".yml") {
 			continue
 		}
-		if !safeConfigBaseName(strings.TrimSuffix(entry.GetName(), ".yml")) {
+		switch entry.GetName() {
+		case "djadmin-linux-audit.yml", "djadmin-linux-rule-audit.yml", "djadmin-ssh-login.yml":
+			continue
+		}
+		base := strings.TrimSuffix(entry.GetName(), ".yml")
+		if !safeConfigBaseName(base) {
 			// 目录里有怪名字（含分隔符/上跳段）：不读它，也不让它在差异里出现。
 			continue
 		}
@@ -226,37 +247,101 @@ func (handler *Handler) readDeployedLogConfigFiles(ctx context.Context, agentID 
 	fragments := make([]deployedLogConfigFragment, 0, len(names))
 	for _, name := range names {
 		item := deployedLogConfigFragment{Path: filebeatInputsDir + "/" + name}
+		// A filename is only a hint for unreadable rows. Scope readable files
+		// by their YAML owner, as the agent does, and never expose unknown owners.
+		fileNameMatches := serviceID == 0 || serviceIDFromBaseName(strings.TrimSuffix(name, ".yml")) == serviceID
 		stat, statErr := handler.gateway.StatFile(ctx, agentID, item.Path)
 		if statErr != nil {
 			item.ReadError = "读取失败：" + statErr.Error()
-			fragments = append(fragments, item)
+			if fileNameMatches {
+				fragments = append(fragments, item)
+			}
 			continue
 		}
 		if stat == nil || stat.GetError() != "" {
 			item.ReadError = firstNonEmpty(stat.GetError(), "文件状态未知")
-			fragments = append(fragments, item)
+			if fileNameMatches {
+				fragments = append(fragments, item)
+			}
 			continue
 		}
 		length := stat.GetSize()
 		if length > logConfigDiffMaxFileBytes {
+			if serviceID > 0 {
+				if fileNameMatches {
+					item.Truncated = true
+					item.ReadError = "文件过大，无法确认片段归属"
+					fragments = append(fragments, item)
+				}
+				continue
+			}
 			length = logConfigDiffMaxFileBytes
 			item.Truncated = true
 		}
 		chunk, chunkErr := handler.gateway.ReadFileChunk(ctx, agentID, item.Path, 0, length)
 		if chunkErr != nil {
 			item.ReadError = "读取失败：" + chunkErr.Error()
-			fragments = append(fragments, item)
+			if fileNameMatches {
+				fragments = append(fragments, item)
+			}
 			continue
 		}
 		if chunk == nil || chunk.GetError() != "" {
 			item.ReadError = firstNonEmpty(chunk.GetError(), "文件内容为空或不可读")
-			fragments = append(fragments, item)
+			if fileNameMatches {
+				fragments = append(fragments, item)
+			}
 			continue
+		}
+		if serviceID > 0 {
+			ownerID := logConfigFragmentServiceID(chunk.GetData())
+			if ownerID != serviceID {
+				if fileNameMatches {
+					item.ReadError = "无法确认片段属于所选服务"
+					fragments = append(fragments, item)
+				}
+				continue
+			}
 		}
 		item.Content = string(chunk.GetData())
 		fragments = append(fragments, item)
 	}
 	return fragments, nil
+}
+
+func filterLogConfigFragments(fragments []logConfigFragment, serviceID int64) []logConfigFragment {
+	if serviceID == 0 {
+		return fragments
+	}
+	files := []logConfigFragment{}
+	for _, fragment := range fragments {
+		if fragment.ownerID == serviceID {
+			files = append(files, fragment)
+		}
+	}
+	return files
+}
+
+func logConfigFragmentServiceID(content []byte) int64 {
+	var inputs []struct {
+		Fields struct {
+			ServiceID              string `yaml:"service_id"`
+			SharedSourceID         string `yaml:"shared_source_id"`
+			SharedSourceGeneration string `yaml:"shared_source_generation"`
+		} `yaml:"fields"`
+	}
+	if yaml.Unmarshal(content, &inputs) != nil {
+		return 0
+	}
+	var owner int64
+	for _, item := range inputs {
+		id, err := strconv.ParseInt(item.Fields.ServiceID, 10, 64)
+		if err != nil || id < 1 || item.Fields.SharedSourceID != "" || item.Fields.SharedSourceGeneration != "" || (owner != 0 && owner != id) {
+			return 0
+		}
+		owner = id
+	}
+	return owner
 }
 
 // safeConfigBaseName 片段基名白名单：字母数字与 `_ . -`，且不含路径分隔符与 `..`。

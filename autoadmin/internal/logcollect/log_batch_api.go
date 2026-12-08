@@ -25,7 +25,7 @@ import (
 
 // CreateLogBatchJob POST /monitor/log-targets/batch-jobs/
 //
-// body：{"action":"apply"|"install","ids":[...]}。
+// body：{"action":"apply"|"apply_main"|"install","ids":[...]}。
 // ids 可省略：省略且 action=apply 时表示"全部待下发的主机"（一键应用 N 台待下发），
 // 由服务端按配置态实时算（§2.4：筛选/统计场景允许一次全量渲染）。
 func (handler *Handler) CreateLogBatchJob(context *gin.Context) {
@@ -38,8 +38,8 @@ func (handler *Handler) CreateLogBatchJob(context *gin.Context) {
 		return
 	}
 	action := strings.TrimSpace(input.Action)
-	if action != LogBatchActionApply && action != LogBatchActionInstall {
-		response.BusinessError(context, 400, "action must be apply|install", nil)
+	if !validLogBatchAction(action) {
+		response.BusinessError(context, 400, "action must be apply|apply_main|install", nil)
 		return
 	}
 	targetIDs := input.IDs
@@ -99,11 +99,18 @@ func (handler *Handler) GetLogBatchJob(context *gin.Context) {
 // 用 404 表达"没有"会让前端弹一个无意义的错误提示（拦截器把所有非 200 业务码都当失败提示）。
 func (handler *Handler) GetActiveLogBatchJob(context *gin.Context) {
 	action := strings.TrimSpace(context.Query("action"))
-	if action != LogBatchActionApply && action != LogBatchActionInstall {
-		response.BusinessError(context, 400, "action must be apply|install", nil)
+	if !validLogBatchAction(action) {
+		response.BusinessError(context, 400, "action must be apply|apply_main|install", nil)
 		return
 	}
-	row, err := generated.New(handler.db).GetActiveLogBatchJobByAction(context, action)
+	serviceID := parseID(context.Query("application_service_id"))
+	if context.Query("application_service_id") != "" && (serviceID < 1 || action != LogBatchActionApply) {
+		response.BusinessError(context, 400, "application_service_id must identify a service for action=apply", nil)
+		return
+	}
+	row, err := generated.New(handler.db).GetActiveLogBatchJobByAction(context, generated.GetActiveLogBatchJobByActionParams{
+		Action: action, ServiceID: sql.NullInt64{Int64: serviceID, Valid: true},
+	})
 	if err == sql.ErrNoRows {
 		response.Success(context, nil)
 		return
@@ -187,6 +194,14 @@ func (handler *Handler) pendingApplyTargetIDs(context context.Context) ([]int64,
 
 // createLogBatchJob 建作业与明细并入队。任一目标状态不满足就整体失败（避免"部分入队"的中间态）。
 func (handler *Handler) createLogBatchJob(context context.Context, action string, targetIDs []int64, username string) (gin.H, error) {
+	return handler.createScopedLogBatchJob(context, action, targetIDs, username, 0)
+}
+
+func validLogBatchAction(action string) bool {
+	return action == LogBatchActionApply || action == LogBatchActionApplyMain || action == LogBatchActionInstall
+}
+
+func (handler *Handler) createScopedLogBatchJob(context context.Context, action string, targetIDs []int64, username string, serviceID int64) (gin.H, error) {
 	if handler.batchRunner == nil {
 		return nil, apperror.New(apperror.CodeInternal, "批量作业执行器未装配（缺少队列发布者），无法下发")
 	}
@@ -199,22 +214,24 @@ func (handler *Handler) createLogBatchJob(context context.Context, action string
 		return nil, apperror.New(apperror.CodeNotFound, "没有匹配的日志采集目标")
 	}
 	// 建目标与入队间可能发生删除；不能把不在作业明细中的主机也报告为已受理。
-	if action == LogBatchActionInstall {
+	if action != LogBatchActionApply || serviceID > 0 {
 		found := make(map[int64]bool, len(targets))
 		for _, target := range targets {
 			found[target.ID] = true
 		}
 		for _, id := range targetIDs {
 			if !found[id] {
-				return nil, apperror.New(apperror.CodeNotFound, fmt.Sprintf("日志采集目标 #%d 不存在，安装作业未下发", id))
+				return nil, apperror.New(apperror.CodeNotFound, fmt.Sprintf("日志采集目标 #%d 不存在，批量作业未下发", id))
 			}
 		}
 	}
 	now := time.Now().UTC()
+	scope := sql.NullInt64{Int64: serviceID, Valid: serviceID > 0}
 	jobID, err := queries.CreateLogBatchJob(context, generated.CreateLogBatchJobParams{
 		CreateTime: now, UpdateTime: now, Action: action, TotalCount: int32(len(targets)),
 		Concurrency:       int32(handler.batchRunner.concurrency(action)),
 		RequestedUsername: username,
+		ServiceID:         scope,
 	})
 	if err != nil {
 		return nil, err
@@ -243,6 +260,7 @@ func (handler *Handler) createLogBatchJob(context context.Context, action string
 	// 发布成功即已受理；返回创建时的快照，实际执行进度由 GET 查询。
 	return logBatchJobDTO(generated.GetLogBatchJobRow{
 		ID: jobID, Action: action, Status: LogBatchStatusPending, TotalCount: int32(len(targets)),
+		ServiceID:   scope,
 		Concurrency: int32(handler.batchRunner.concurrency(action)), RequestedUsername: username, CreateTime: now, UpdateTime: now,
 	}), nil
 }

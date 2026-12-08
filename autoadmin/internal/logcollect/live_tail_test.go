@@ -143,7 +143,7 @@ func TestLiveTailOrigin(t *testing.T) {
 func TestLiveTailMetadataRendered(t *testing.T) {
 	rendered := renderHostLogConfig([]hostLogRenderInput{{
 		ServiceID: 7, Service: "svc", LogName: "main", ResolvedPath: "/logs/app.log", Pipeline: "rule", Tier: "std",
-	}}, []hostInstanceInput{{ServiceID: 7, Instance: "app"}}, "")
+	}}, []hostInstanceInput{{ServiceID: 7, Instance: "app"}})
 	if len(rendered.Fragments) != 1 {
 		t.Fatalf("fragments: %+v", rendered)
 	}

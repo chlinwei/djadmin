@@ -15,7 +15,7 @@ import (
 const (
 	// LogConfigSynced 期望配置与已下发的一致。
 	LogConfigSynced = "synced"
-	// LogConfigDrift 下发过，但配置已变更（路径/宏/档位/日志定义开关，或默认集群的输出段改了）。
+	// LogConfigDrift 下发过，但业务片段已变更或只下发了一个服务。
 	LogConfigDrift = "drift"
 	// LogConfigNever 从未下发过（指纹为空）。
 	LogConfigNever = "never"
@@ -65,11 +65,6 @@ func (handler *Handler) EvaluateLogConfigStates(context context.Context, refs []
 	if err != nil {
 		return nil, err
 	}
-	outputIdentity, err := filebeatOutputIdentity(cluster.Hosts, cluster.Username, cluster.VerifyTls)
-	if err != nil {
-		return nil, err
-	}
-
 	hostIDs := make([]int64, 0, len(refs))
 	for _, ref := range refs {
 		hostIDs = append(hostIDs, ref.HostID)
@@ -85,7 +80,7 @@ func (handler *Handler) EvaluateLogConfigStates(context context.Context, refs []
 		for index := range set.Entries {
 			set.Entries[index].Prefix = cluster.IndexPrefix
 		}
-		rendered := renderHostLogConfig(set.Entries, set.Instances, outputIdentity)
+		rendered := renderHostLogConfig(set.Entries, set.Instances)
 		if err := rendered.configurationError(ref.HostID); err != nil {
 			return nil, err
 		}
@@ -127,10 +122,6 @@ func (handler *Handler) EvaluateServiceLogConfigStates(context context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	outputIdentity, err := filebeatOutputIdentity(cluster.Hosts, cluster.Username, cluster.VerifyTls)
-	if err != nil {
-		return nil, err
-	}
 	hostIDs := make([]int64, 0, len(refs))
 	for _, ref := range refs {
 		hostIDs = append(hostIDs, ref.HostID)
@@ -144,7 +135,7 @@ func (handler *Handler) EvaluateServiceLogConfigStates(context context.Context, 
 		for index := range set.Entries {
 			set.Entries[index].Prefix = cluster.IndexPrefix
 		}
-		rendered := renderHostLogConfig(set.Entries, set.Instances, outputIdentity)
+		rendered := renderHostLogConfig(set.Entries, set.Instances)
 		if err := rendered.configurationError(ref.HostID); err != nil {
 			return nil, err
 		}

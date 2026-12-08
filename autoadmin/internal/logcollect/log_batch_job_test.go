@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"autoadmin/internal/job"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/gin-gonic/gin"
 )
 
 // 批量作业执行器的回归用例：终态判定、分片续跑、失联对账。
@@ -50,9 +53,9 @@ func batchJobRows(status string, total, success, failed int32) *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
 		"id", "action", "status", "total_count", "success_count", "failed_count",
 		"concurrency", "message", "requested_username", "started_at", "finished_at",
-		"create_time", "update_time",
+		"create_time", "update_time", "service_id",
 	}).AddRow(int64(1), LogBatchActionInstall, status, total, success, failed,
-		int32(4), "", "admin", time.Now(), nil, time.Now(), time.Now())
+		int32(4), "", "admin", time.Now(), nil, time.Now(), time.Now(), nil)
 }
 
 func batchPendingItemRows(ids ...int64) *sqlmock.Rows {
@@ -70,6 +73,43 @@ func newLogBatchRunner(t *testing.T, database *sql.DB, publisher *fakeLogBatchPu
 	options.ApplyConcurrency = 1
 	options.Budget = budget
 	return NewLogBatchRunner(&Handler{db: database}, publisher, options)
+}
+
+func TestMainConfigBatchRequiresAndQueuesSelectedIDs(t *testing.T) {
+	pool, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	options := DefaultLogBatchOptions()
+	publisher := &fakeLogBatchPublisher{}
+	handler := &Handler{db: pool}
+	handler.SetLogBatchRunner(NewLogBatchRunner(handler, publisher, options))
+	router := gin.New()
+	router.POST("/batch-jobs/", handler.CreateLogBatchJob)
+	request := func(body string) string {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/batch-jobs/", strings.NewReader(body)))
+		return recorder.Body.String()
+	}
+	if result := request(`{"action":"apply_main"}`); !strings.Contains(result, "ids must be a non-empty array") {
+		t.Fatalf("main apply must never select hosts implicitly: %s", result)
+	}
+
+	mock.ExpectQuery("ListLogBatchTargets").WithArgs(sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "host_id", "host_name", "host_ip"}).
+			AddRow(1, 42, "host-01", "192.0.2.42"))
+	expectCreatedBatchRow(mock, "CreateLogBatchJob :", 100, sqlmock.AnyArg(), sqlmock.AnyArg(),
+		"apply_main", int64(1), int64(options.ApplyConcurrency), nil, "", nil)
+	mock.ExpectExec("CreateLogBatchJobItem").WillReturnResult(sqlmock.NewResult(0, 1))
+	if result := request(`{"action":"apply_main","ids":[1]}`); !strings.Contains(result, `"action":"apply_main"`) ||
+		len(publisher.messages) != 1 || publisher.messages[0].ResourceID != 100 {
+		t.Fatalf("expected persistently queued main-only job, got %s", result)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // 整批都失败（目标在作业执行期间被删）时：每台落 failed + 原因，作业终态是 failed，

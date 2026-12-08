@@ -25,7 +25,7 @@ import (
 // 字段提取/时间戳归一由 Elasticsearch ingest pipeline（处理规则 pipeline_body）承担；
 // input 做文件监听 + 维度字段注入，index 用 LogDataStreamName（服务级数据流命名）。
 // output（Elasticsearch 地址/账号）与 filebeat.config.inputs 在主配置 filebeat.yml，
-// 由 agent 的 apply_filebeat_config 与片段一并下发。
+// 由 agent 的 apply_filebeat_main_config 独立下发，不计入片段指纹。
 //
 // 渲染是纯函数（数据由 loader 填充），与 SQL 解耦，便于单测。
 
@@ -36,6 +36,7 @@ const (
 type logConfigFragment struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
+	ownerID int64
 }
 
 type renderedHostLogConfig struct {
@@ -121,11 +122,7 @@ func yamlScalar(value string) string {
 
 // renderHostLogConfig 纯函数：每个 服务×日志定义 一个 inputs.d/<base>.yml，文件内每个实例一个
 // filestream input（instance/host_ip 等维度必须按实例区分，不能合并成单 input 多 paths）。
-//
-// outputIdentity 是**输出段**对指纹的贡献（Elasticsearch 地址/账号/TLS，见 filebeatOutputIdentity）。
-// 它不参与片段渲染，但必须进指纹：主配置 filebeat.yml 的内容由它决定，漏掉就会出现
-// 「只改集群地址 → 指纹没变 → 下发被跳过 → 主配置停留在旧值」。
-func renderHostLogConfig(entries []hostLogRenderInput, instances []hostInstanceInput, outputIdentity string) renderedHostLogConfig {
+func renderHostLogConfig(entries []hostLogRenderInput, instances []hostInstanceInput) renderedHostLogConfig {
 	// 单主机与批量查询的行序可能不同；复制后按片段身份排序，使路径冲突与指纹不依赖查询计划。
 	entries = append([]hostLogRenderInput(nil), entries...)
 	sort.SliceStable(entries, func(i, j int) bool {
@@ -337,7 +334,7 @@ func renderHostLogConfig(entries []hostLogRenderInput, instances []hostInstanceI
 		if len(pair.inputs) == 0 {
 			continue
 		}
-		fragment := logConfigFragment{Path: filebeatInputsDir + "/" + base + ".yml", Content: strings.Join(pair.inputs, "\n")}
+		fragment := logConfigFragment{Path: filebeatInputsDir + "/" + base + ".yml", Content: strings.Join(pair.inputs, "\n"), ownerID: pairService[base]}
 		fragments = append(fragments, fragment)
 		if serviceID := pairService[base]; serviceID != 0 {
 			grouped[serviceID] = append(grouped[serviceID], fragment)
@@ -347,12 +344,14 @@ func renderHostLogConfig(entries []hostLogRenderInput, instances []hostInstanceI
 	serviceFingerprints := map[string]string{}
 	for serviceID, serviceFragments := range grouped {
 		sort.Slice(serviceFragments, func(i, j int) bool { return serviceFragments[i].Path < serviceFragments[j].Path })
-		digest := sha256.Sum256([]byte(fmt.Sprintf("output:%s\n%v", outputIdentity, serviceFragments)))
+		raw, _ := json.Marshal(serviceFragments)
+		digest := sha256.Sum256(raw)
 		// JSON 的 key 必须是字符串，用服务 id 的十进制串（见 serviceFingerprints 的消费方）。
 		serviceFingerprints[strconv.FormatInt(serviceID, 10)] = fmt.Sprintf("%x", digest)
 	}
-	// 指纹 = 输出段标识 + 全部片段内容。两者任一变化都必须触发重新下发。
-	digest := sha256.Sum256([]byte(fmt.Sprintf("output:%s\n%v", outputIdentity, fragments)))
+	// 主配置独立比对；这里的指纹只代表业务片段。
+	raw, _ := json.Marshal(fragments)
+	digest := sha256.Sum256(raw)
 	return renderedHostLogConfig{
 		Fragments:           fragments,
 		Fingerprint:         fmt.Sprintf("%x", digest),
@@ -507,15 +506,12 @@ func (handler *Handler) GetHostLogConfigPreview(context *gin.Context) {
 		response.Error(context, err)
 		return
 	}
-	// 与下发一致：索引前缀/数据流名/pipeline 名都用默认集群的 index_prefix；
-	// 输出段标识也取自同一个集群，这样预览指纹与下发时写入的指纹可比。
-	outputIdentity := ""
+	// 与下发一致：索引前缀/数据流名/pipeline 名都用默认集群的 index_prefix。
 	if cluster, clusterErr := db.New(handler.db).GetDefaultEnabledElasticsearchCluster(context); clusterErr == nil {
 		for index := range entries {
 			entries[index].Prefix = cluster.IndexPrefix
 		}
-		outputIdentity, _ = filebeatOutputIdentity(cluster.Hosts, cluster.Username, cluster.VerifyTls)
 	}
-	rendered := renderHostLogConfig(entries, instances, outputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 	response.Success(context, rendered)
 }

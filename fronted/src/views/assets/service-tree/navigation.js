@@ -1,3 +1,16 @@
+import { serviceTreeScopeQuery } from '@/util/serviceTreeLocation'
+
+export const serviceTreeAbnormalRoute = '/assets/service-tree/abnormal-instances'
+
+export function buildAbnormalInstancesLocation(scope) {
+  const query = serviceTreeScopeQuery(scope)
+  if (scope.nodeType === 'all') {
+    if (scope.projectIds?.length) query.project_ids = scope.projectIds.map(String)
+    if (scope.environmentIds?.length) query.environment_ids = scope.environmentIds.map(String)
+  }
+  return { path: serviceTreeAbnormalRoute, query }
+}
+
 export function buildDeploymentWebSSHRoute(deployment, host) {
   return {
     path: '/assets/hosts/webssh',

@@ -14,17 +14,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 服务维度的下发（架构文档 §8「服务级下发」）。
-//
-// 为什么"服务级下发"只能是入口与聚合、底层仍是主机级：agent 侧 `apply_filebeat_config` 的语义是
-// **"本次交付的这套文件就是该主机 inputs.d 的全量，没交付的 .yml 一律删除"**
-// （dj_agent/internal/executor/builtin_actions.go）。所以"只把某个服务的片段推下去"会把同一主机上
-// 其他服务的配置删掉——下发的最小完整单位只能是主机。服务维度做的是：解析出承载该服务的主机、
-// 逐个全量重下发、并把各主机的配置态聚合给用户看。
-//
-// 幂等由 Agent 对实际配置文件的内容比对保证：缺失会补齐，未变不改写或重启，
-// 所以"把服务的主机都下发一遍"不必先筛待下发。
-
 // serviceApplyTarget 一台承载该服务的主机及其采集目标（未纳管时 TargetID 为 0）。
 type serviceApplyTarget struct {
 	HostID            int64  `json:"host_id"`
@@ -208,7 +197,7 @@ func (handler *Handler) GetServiceLogConfigState(context *gin.Context) {
 //
 // body: {"application_service_id": <必填>}
 //
-// 语义：对**承载该服务的全部已纳管主机**逐个做一次全量重下发（一次批量作业，进度可查）。
+// 语义：对承载该服务的全部已纳管主机下发本服务片段，服务范围持久化到作业。
 // 不带 service 启用态过滤：停用服务后也要能下发一次来移除主机上的旧片段（见查询里的说明）。
 func (handler *Handler) ApplyLogTargetsForService(context *gin.Context) {
 	var input struct {
@@ -235,7 +224,7 @@ func (handler *Handler) ApplyLogTargetsForService(context *gin.Context) {
 	for _, target := range managed {
 		targetIDs = append(targetIDs, target.TargetID)
 	}
-	result, err := handler.createLogBatchJob(context, LogBatchActionApply, targetIDs, requestedUsername(context))
+	result, err := handler.createScopedLogBatchJob(context, LogBatchActionApply, targetIDs, requestedUsername(context), input.ApplicationServiceID)
 	if err != nil {
 		response.BusinessError(context, 400, err.Error(), nil)
 		return

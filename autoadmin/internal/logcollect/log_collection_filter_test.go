@@ -133,7 +133,7 @@ func TestRenderEmitsIncludeAndExcludeLines(t *testing.T) {
 		},
 	}
 	instances := []hostInstanceInput{{Service: "tomcat-svc", ServiceID: 7, Instance: "tomcat1", HostIP: "192.168.201.211"}}
-	rendered := renderHostLogConfig(entries, instances, testOutputIdentity)
+	rendered := renderHostLogConfig(entries, instances)
 
 	var content string
 	for _, fragment := range rendered.Fragments {
@@ -156,7 +156,7 @@ func TestRenderEmitsIncludeAndExcludeLines(t *testing.T) {
 		Prefix: "logs", Application: "tib", Service: "redis", ServiceID: 9, Project: "kul",
 		Environment: "test", BusinessSystem: "tib", Tier: "std", Pipeline: "redis-log",
 		LogName: "redis.log", ResolvedPath: "/var/log/redis/redis.log",
-	}}, []hostInstanceInput{{Service: "redis", ServiceID: 9, Instance: "redis1", HostIP: "10.0.0.9"}}, testOutputIdentity)
+	}}, []hostInstanceInput{{Service: "redis", ServiceID: 9, Instance: "redis1", HostIP: "10.0.0.9"}})
 	for _, fragment := range withoutFilter.Fragments {
 		if strings.Contains(fragment.Content, "include_lines") || strings.Contains(fragment.Content, "exclude_lines") {
 			t.Errorf("没配过滤时不该出现过滤配置：\n%s", fragment.Content)
@@ -181,7 +181,7 @@ func TestRenderKeepsDistinctPathsAndSkipsDuplicateOnSameHost(t *testing.T) {
 	differentPaths := renderHostLogConfig(entries, []hostInstanceInput{
 		{Service: "tomcat-svc", ServiceID: 7, Instance: "tomcat1", HostIP: "10.0.0.1", Macros: map[string]string{"APP_HOME": "/home/esb/tomcat1"}},
 		{Service: "tomcat-svc", ServiceID: 7, Instance: "tomcat2", HostIP: "10.0.0.1", Macros: map[string]string{"APP_HOME": "/home/esb/tomcat2"}},
-	}, testOutputIdentity)
+	})
 	var content string
 	for _, fragment := range differentPaths.Fragments {
 		if strings.Contains(fragment.Path, "inputs.d") {
@@ -207,7 +207,7 @@ func TestRenderKeepsDistinctPathsAndSkipsDuplicateOnSameHost(t *testing.T) {
 	samePath := renderHostLogConfig(entries, []hostInstanceInput{
 		{Service: "tomcat-svc", ServiceID: 7, Instance: "tomcat1", HostIP: "10.0.0.1", Macros: map[string]string{"APP_HOME": "/home/esb/tomcat"}},
 		{Service: "tomcat-svc", ServiceID: 7, Instance: "tomcat2", HostIP: "10.0.0.1", Macros: map[string]string{"APP_HOME": "/home/esb/tomcat"}},
-	}, testOutputIdentity)
+	})
 	var sameContent string
 	for _, fragment := range samePath.Fragments {
 		if strings.Contains(fragment.Path, "inputs.d") {

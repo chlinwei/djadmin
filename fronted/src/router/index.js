@@ -3,6 +3,8 @@ import { getToken } from '@/api/user/index.js'
 import { getMenuList } from '@/api/menu/index.js'
 import { canViewLinuxLogin, linuxLoginPath } from '@/util/linuxLoginPermissions'
 import { canViewHostAuditEvents, hostAuditArchiveRoute, hostAuditEventsRoute, ruleAuditEventsRoute } from '@/views/security/linux-audit/eventRoute'
+import { serviceTreeAbnormalRoute } from '@/views/assets/service-tree/navigation'
+import { canViewAbnormalInstances } from '@/views/assets/service-tree/configPermissions'
 // 菜单动态入口不包含测试文件，避免组件测试及 Vitest 被打入生产懒加载包。
 export const modules = import.meta.glob(["../views/**", "!../views/**/*.{spec,test}.{js,ts}"]);
 
@@ -294,6 +296,15 @@ export const staticRouterMap = [
                 name: '服务树管理',
                 component: () => import('../views/assets/service-tree/index.vue'),
                 alias: ['/assets/service-tree/index'],
+            },
+            {
+                path: serviceTreeAbnormalRoute,
+                name: '异常实例明细',
+                component: () => import('../views/assets/service-tree/AbnormalInstances.vue'),
+                beforeEnter: () => {
+                    if (!getToken()) return { path: '/login' }
+                    return canViewAbnormalInstances() || { path: '/index' }
+                },
             },
             {
                 path: '/assets/hosts/detail/:id',

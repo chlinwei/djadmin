@@ -1137,13 +1137,29 @@ UPDATE monitor_log_collection_target
 SET last_applied_time=sqlc.arg(last_applied_time), update_time=sqlc.arg(update_time)
 WHERE id = sqlc.arg(id);
 
--- 指纹变化并下发成功后：记下发时间与指纹。
+-- 整机业务片段下发成功后：记下发时间与指纹，不改变 Filebeat 运行状态。
 -- name: MarkLogTargetConfigSynced :exec
 UPDATE monitor_log_collection_target
 SET last_applied_time=sqlc.arg(last_applied_time),
-    runtime_status=CASE WHEN sqlc.arg(restarted) = 1 THEN 'running' ELSE runtime_status END, last_error='',
+    last_error='',
     config_fingerprint=sqlc.arg(config_fingerprint), service_fingerprints=sqlc.arg(service_fingerprints),
     update_time=sqlc.arg(update_time)
+WHERE id = sqlc.arg(id);
+
+-- name: GetLogTargetFingerprintsForUpdate :one
+SELECT COALESCE(config_fingerprint, '') AS config_fingerprint,
+       COALESCE(service_fingerprints, '{}') AS service_fingerprints
+FROM monitor_log_collection_target WHERE id = sqlc.arg(id) FOR UPDATE;
+
+-- name: UpdateLogTargetScopedFingerprints :exec
+UPDATE monitor_log_collection_target
+SET config_fingerprint=sqlc.arg(config_fingerprint), service_fingerprints=sqlc.arg(service_fingerprints),
+    update_time=sqlc.arg(update_time)
+WHERE id = sqlc.arg(id);
+
+-- name: MarkLogTargetMainConfigRestarted :exec
+UPDATE monitor_log_collection_target
+SET runtime_status='running', update_time=sqlc.arg(update_time)
 WHERE id = sqlc.arg(id);
 
 -- name: GetLatestLogTargetInstallHistoryForUpdate :one
@@ -1579,9 +1595,9 @@ UPDATE sys_agent_token SET last_used_at = sqlc.arg(last_used_at) WHERE id = sqlc
 -- name: CreateLogBatchJob :one
 INSERT INTO monitor_log_batch_job
   (create_time,update_time,remark,action,status,total_count,success_count,failed_count,concurrency,message,
-   requested_user_id,requested_username,started_at,finished_at)
+   requested_user_id,requested_username,started_at,finished_at,service_id)
 VALUES (sqlc.arg(create_time),sqlc.arg(update_time),NULL,sqlc.arg(action),'pending',sqlc.arg(total_count),0,0,
-        sqlc.arg(concurrency),'',sqlc.narg(requested_user_id),sqlc.arg(requested_username),NULL,NULL)
+        sqlc.arg(concurrency),'',sqlc.narg(requested_user_id),sqlc.arg(requested_username),NULL,NULL,sqlc.narg(service_id))
 RETURNING id;
 
 -- 首次认领（pending → running）：拿到 0 行说明作业已被别的分片认领或已结束，直接 ack。
@@ -1599,15 +1615,16 @@ WHERE id=sqlc.arg(id) AND status='pending';
 
 -- name: GetLogBatchJob :one
 SELECT id, action, status, total_count, success_count, failed_count, concurrency, message,
-       COALESCE(requested_username, ''), started_at, finished_at, create_time, update_time
+       COALESCE(requested_username, ''), started_at, finished_at, create_time, update_time, service_id
 FROM monitor_log_batch_job WHERE id=sqlc.arg(id);
 
 -- 页面上挂着的"进行中的批量作业"（刷新页面后仍能接着看进度）。
 -- name: GetActiveLogBatchJobByAction :one
 SELECT id, action, status, total_count, success_count, failed_count, concurrency, message,
-       COALESCE(requested_username, ''), started_at, finished_at, create_time, update_time
+       COALESCE(requested_username, ''), started_at, finished_at, create_time, update_time, service_id
 FROM monitor_log_batch_job
 WHERE action=sqlc.arg(action) AND status IN ('pending','running')
+  AND COALESCE(service_id, 0)=sqlc.arg(service_id)
 ORDER BY id DESC LIMIT 1;
 
 -- 批量作业明细的建 item 前一步：一次取回全部目标（主机名/IP 作为快照写入 item）。

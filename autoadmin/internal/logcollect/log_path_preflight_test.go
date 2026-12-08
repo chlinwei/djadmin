@@ -3,6 +3,7 @@ package logcollect
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -109,7 +110,7 @@ func TestLogPathPreflightAlwaysReachesConfigReconciliation(t *testing.T) {
 	result, err := (&Handler{db: pool, gateway: gateway, secrets: secrets}).applyLogTargetConfigRow(context.Background(),
 		logTargetRow{ID: 1, HostID: 42, HostName: "host-01"})
 	if err != nil || result["skipped"] != false || len(requests) != 2 ||
-		requests[0] != "check_filebeat_paths" || requests[1] != "apply_filebeat_config" ||
+		requests[0] != "check_filebeat_paths" || requests[1] != "apply_filebeat_inputs" ||
 		result["path_check"] == nil {
 		t.Fatalf("apply must reconcile actual config even with no inputs: %v %v requests=%v", result, err, requests)
 	}
@@ -125,7 +126,7 @@ func TestLogPathCheckedApplyUsesOneConfigAction(t *testing.T) {
 		restarted      bool
 		missingRestart bool
 	}{
-		{name: "success-with-restart", restarted: true},
+		{name: "fragment-restart-rejected", restarted: true},
 		{name: "success-without-restart"},
 		{name: "apply-recheck-fails", failedRecheck: true},
 		{name: "missing-restart-receipt", missingRestart: true},
@@ -144,15 +145,17 @@ func TestLogPathCheckedApplyUsesOneConfigAction(t *testing.T) {
 				}
 				requests = append(requests, request.Action)
 				var params struct {
-					Files  []logConfigFragment   `json:"files"`
-					Output *filebeatOutputParams `json:"output"`
+					Files     []logConfigFragment   `json:"files"`
+					Output    *filebeatOutputParams `json:"output"`
+					ServiceID *string               `json:"service_id"`
+					Restart   *string               `json:"restart"`
 				}
 				if err := json.Unmarshal([]byte(request.ParamsJson), &params); err != nil {
 					t.Error(err)
 				}
-				if request.Action == "apply_filebeat_config" {
-					if params.Output == nil || params.Output.URL != "http://es:9200" {
-						t.Error("main output config must accompany inputs in a single checked apply")
+				if request.Action == "apply_filebeat_inputs" {
+					if params.Output == nil || params.Output.URL != "http://es:9200" || params.ServiceID != nil || params.Restart != nil {
+						t.Error("host inputs apply must only pass files and canonical output")
 					}
 					if testCase.failedRecheck {
 						return testPathResponse(request, "failed", "", "log file overlap after preflight")
@@ -161,7 +164,7 @@ func TestLogPathCheckedApplyUsesOneConfigAction(t *testing.T) {
 					t.Errorf("unexpected config action: %s", request.Action)
 				}
 				data := testPathReceipt(params.Files, 2, testCase.restarted)
-				if request.Action == "apply_filebeat_config" && testCase.missingRestart {
+				if request.Action == "apply_filebeat_inputs" && testCase.missingRestart {
 					var envelope map[string]json.RawMessage
 					if err := json.Unmarshal([]byte(data), &envelope); err != nil {
 						t.Error(err)
@@ -183,13 +186,9 @@ func TestLogPathCheckedApplyUsesOneConfigAction(t *testing.T) {
 				mock.ExpectQuery("name: ListServiceExtraPipelineRows").
 					WithArgs(serviceID).WillReturnRows(sqlmock.NewRows([]string{"service_id"}))
 			}
-			if !testCase.failedRecheck && !testCase.missingRestart {
-				restarted := int64(0)
-				if testCase.restarted {
-					restarted = 1
-				}
+			if !testCase.failedRecheck && !testCase.missingRestart && !testCase.restarted {
 				mock.ExpectExec("UPDATE monitor_log_collection_target SET last_applied_time").
-					WithArgs(sqlmock.AnyArg(), restarted, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), int64(1)).
+					WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), int64(1)).
 					WillReturnResult(sqlmock.NewResult(0, 1))
 			}
 			secrets, err := assets.NewSecretEncryptor("", "test-secret")
@@ -198,15 +197,110 @@ func TestLogPathCheckedApplyUsesOneConfigAction(t *testing.T) {
 			}
 			result, err := (&Handler{db: pool, gateway: gateway, secrets: secrets}).applyLogTargetConfigRow(
 				context.Background(), logTargetRow{ID: 1, HostID: 42, HostName: "host-01"})
-			if testCase.failedRecheck || testCase.missingRestart {
+			if testCase.failedRecheck || testCase.missingRestart || testCase.restarted {
 				if err == nil || result != nil || !strings.Contains(err.Error(), "未记录同步指纹") {
 					t.Fatalf("failed apply-time check must not mark synced: %v %v", result, err)
 				}
 			} else if err != nil || result["skipped"] != false || result["path_check"] == nil {
 				t.Fatalf("checked apply failed: %v %v", result, err)
 			}
-			if len(requests) != 2 || requests[0] != "check_filebeat_paths" || requests[1] != "apply_filebeat_config" {
+			if len(requests) != 2 || requests[0] != "check_filebeat_paths" || requests[1] != "apply_filebeat_inputs" {
 				t.Fatalf("expected read-only preflight then one checked apply, got %v", requests)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+type scopedFingerprints struct{ removed bool }
+
+func (expected scopedFingerprints) Match(value driver.Value) bool {
+	raw, ok := value.([]byte)
+	var actual map[string]string
+	if !ok || json.Unmarshal(raw, &actual) != nil || actual["10"] != "sibling" {
+		return false
+	}
+	selected, present := actual["20"]
+	if expected.removed {
+		return !present && len(actual) == 1
+	}
+	return selected != "" && selected != "stale" && len(actual) == 2
+}
+
+func TestScopedFilebeatInputsUpdatesOnlySelectedServiceFingerprint(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		removed bool
+	}{
+		{"apply selected service", false},
+		{"remove discontinued service fragments", true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			pool, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			calls := 0
+			gateway := startTestAgent(t, func(frame *pb.ServerFrame) *pb.AgentFrame {
+				request := frame.GetAutomationExecuteRequest()
+				if request == nil {
+					return nil
+				}
+				calls++
+				var params struct {
+					Files     []logConfigFragment `json:"files"`
+					ServiceID string              `json:"service_id"`
+				}
+				if err := json.Unmarshal([]byte(request.ParamsJson), &params); err != nil {
+					t.Error(err)
+				}
+				switch request.Action {
+				case "check_filebeat_paths":
+					if calls != 1 || params.ServiceID != "" {
+						t.Error("expected read-only preflight first")
+					}
+				case "apply_filebeat_inputs":
+					if calls != 2 || params.ServiceID != "20" {
+						t.Error("agent must receive selected service as a decimal string")
+					}
+				default:
+					t.Errorf("unexpected action: %s", request.Action)
+				}
+				inputs := 0
+				if !testCase.removed {
+					inputs = 1
+				}
+				if params.Files == nil || len(params.Files) != inputs ||
+					inputs == 1 && logConfigFragmentServiceID([]byte(params.Files[0].Content)) != 20 {
+					t.Errorf("expected only selected service inputs, got %v", params.Files)
+				}
+				return testPathResponse(request, "success", testPathReceipt(params.Files, inputs, false), "")
+			})
+			expectPathApplyCluster(mock)
+			if testCase.removed {
+				mock.ExpectQuery("FROM assets_application_service_deployment").WillReturnRows(sqlmock.NewRows([]string{"host_id"}))
+				mock.ExpectQuery("FROM assets_application_service s").WillReturnRows(sqlmock.NewRows([]string{"host_id"}))
+			} else {
+				expectServiceConflictInputs(mock, "/data/app/logs/other.log")
+				mock.ExpectQuery("ListServiceExtraPipelineRows").WithArgs(int64(20)).
+					WillReturnRows(sqlmock.NewRows([]string{"service_id"}))
+			}
+			mock.ExpectBegin()
+			mock.ExpectQuery("GetLogTargetFingerprintsForUpdate.*FOR UPDATE").
+				WillReturnRows(sqlmock.NewRows([]string{"config_fingerprint", "service_fingerprints"}).
+					AddRow("last-full", []byte(`{"10":"sibling","20":"stale"}`)))
+			mock.ExpectExec("UpdateLogTargetScopedFingerprints").
+				WithArgs("partial", scopedFingerprints{removed: testCase.removed}, sqlmock.AnyArg(), int64(1)).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectCommit()
+			_, err = (&Handler{db: pool, gateway: gateway}).applyLogTargetInputs(t.Context(), logTargetRow{
+				ID: 1, HostID: 42, HostName: "host-01",
+			}, 20)
+			if err != nil || calls != 2 {
+				t.Fatalf("scoped apply: calls=%d, err=%v", calls, err)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)

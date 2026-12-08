@@ -1,8 +1,47 @@
 package logcollect
 
 import (
+	"strings"
 	"testing"
+
+	"autoadmin/internal/agent/pb"
 )
+
+func TestReadDeployedLogConfigFilesMissingDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name, remotePath, remoteError string
+		wantError                     bool
+	}{
+		{"absent inputs", filebeatInputsDir, "open /etc/filebeat/inputs.d: no such file or directory", false},
+		{"permission denied", filebeatInputsDir, "open /etc/filebeat/inputs.d: permission denied", true},
+		{"different path", "/other", "open /other: no such file or directory", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := startTestAgent(t, func(frame *pb.ServerFrame) *pb.AgentFrame {
+				if req := frame.GetListRequest(); req != nil && req.GetPath() == filebeatInputsDir {
+					return &pb.AgentFrame{Payload: &pb.AgentFrame_ListResponse{ListResponse: &pb.ListResponse{
+						RequestId: req.RequestId, CurrentPath: tc.remotePath, Error: tc.remoteError,
+					}}}
+				}
+				return nil
+			})
+			deployed, err := (&Handler{gateway: gateway}).readDeployedLogConfigFiles(t.Context(), "host-01", 0)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), tc.remoteError) {
+					t.Fatalf("expected original directory read error, got %v", err)
+				}
+				return
+			}
+			if err != nil || len(deployed) != 0 {
+				t.Fatalf("missing inputs must be an empty deployed side: %v, %v", deployed, err)
+			}
+			_, summary := diffLogConfigFragments([]logConfigFragment{fragment(filebeatInputsDir+"/test.yml", "input")}, deployed)
+			if summary != (logConfigDiffSummary{Added: 1}) {
+				t.Fatalf("expected fragment should be reported as added: %+v", summary)
+			}
+		})
+	}
+}
 
 // 采集配置差异的判定（架构文档 §8.8 的补充能力）：期望片段 vs 主机上已下发的片段。
 //

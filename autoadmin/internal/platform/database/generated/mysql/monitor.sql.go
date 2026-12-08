@@ -960,9 +960,9 @@ const createLogBatchJob = `-- name: CreateLogBatchJob :execlastid
 
 INSERT INTO monitor_log_batch_job
   (create_time,update_time,remark,action,status,total_count,success_count,failed_count,concurrency,message,
-   requested_user_id,requested_username,started_at,finished_at)
+   requested_user_id,requested_username,started_at,finished_at,service_id)
 VALUES (?,?,NULL,?,'pending',?,0,0,
-        ?,'',?,?,NULL,NULL)
+        ?,'',?,?,NULL,NULL,?)
 `
 
 type CreateLogBatchJobParams struct {
@@ -973,6 +973,7 @@ type CreateLogBatchJobParams struct {
 	Concurrency       int32         `json:"concurrency"`
 	RequestedUserID   sql.NullInt64 `json:"requested_user_id"`
 	RequestedUsername string        `json:"requested_username"`
+	ServiceID         sql.NullInt64 `json:"service_id"`
 }
 
 // ---- 日志采集批量动作的作业与进度（monitor_log_batch_job / _item）----
@@ -988,6 +989,7 @@ func (q *Queries) CreateLogBatchJob(ctx context.Context, arg CreateLogBatchJobPa
 		arg.Concurrency,
 		arg.RequestedUserID,
 		arg.RequestedUsername,
+		arg.ServiceID,
 	)
 	if err != nil {
 		return 0, err
@@ -1747,31 +1749,38 @@ func (q *Queries) FinishTargetInstallState(ctx context.Context, arg FinishTarget
 
 const getActiveLogBatchJobByAction = `-- name: GetActiveLogBatchJobByAction :one
 SELECT id, action, status, total_count, success_count, failed_count, concurrency, message,
-       COALESCE(requested_username, ''), started_at, finished_at, create_time, update_time
+       COALESCE(requested_username, ''), started_at, finished_at, create_time, update_time, service_id
 FROM monitor_log_batch_job
 WHERE action=? AND status IN ('pending','running')
+  AND COALESCE(service_id, 0)=?
 ORDER BY id DESC LIMIT 1
 `
 
+type GetActiveLogBatchJobByActionParams struct {
+	Action    string        `json:"action"`
+	ServiceID sql.NullInt64 `json:"service_id"`
+}
+
 type GetActiveLogBatchJobByActionRow struct {
-	ID                int64        `json:"id"`
-	Action            string       `json:"action"`
-	Status            string       `json:"status"`
-	TotalCount        int32        `json:"total_count"`
-	SuccessCount      int32        `json:"success_count"`
-	FailedCount       int32        `json:"failed_count"`
-	Concurrency       int32        `json:"concurrency"`
-	Message           string       `json:"message"`
-	RequestedUsername string       `json:"requested_username"`
-	StartedAt         sql.NullTime `json:"started_at"`
-	FinishedAt        sql.NullTime `json:"finished_at"`
-	CreateTime        time.Time    `json:"create_time"`
-	UpdateTime        time.Time    `json:"update_time"`
+	ID                int64         `json:"id"`
+	Action            string        `json:"action"`
+	Status            string        `json:"status"`
+	TotalCount        int32         `json:"total_count"`
+	SuccessCount      int32         `json:"success_count"`
+	FailedCount       int32         `json:"failed_count"`
+	Concurrency       int32         `json:"concurrency"`
+	Message           string        `json:"message"`
+	RequestedUsername string        `json:"requested_username"`
+	StartedAt         sql.NullTime  `json:"started_at"`
+	FinishedAt        sql.NullTime  `json:"finished_at"`
+	CreateTime        time.Time     `json:"create_time"`
+	UpdateTime        time.Time     `json:"update_time"`
+	ServiceID         sql.NullInt64 `json:"service_id"`
 }
 
 // 页面上挂着的"进行中的批量作业"（刷新页面后仍能接着看进度）。
-func (q *Queries) GetActiveLogBatchJobByAction(ctx context.Context, action string) (GetActiveLogBatchJobByActionRow, error) {
-	row := q.db.QueryRowContext(ctx, getActiveLogBatchJobByAction, action)
+func (q *Queries) GetActiveLogBatchJobByAction(ctx context.Context, arg GetActiveLogBatchJobByActionParams) (GetActiveLogBatchJobByActionRow, error) {
+	row := q.db.QueryRowContext(ctx, getActiveLogBatchJobByAction, arg.Action, arg.ServiceID)
 	var i GetActiveLogBatchJobByActionRow
 	err := row.Scan(
 		&i.ID,
@@ -1787,6 +1796,7 @@ func (q *Queries) GetActiveLogBatchJobByAction(ctx context.Context, action strin
 		&i.FinishedAt,
 		&i.CreateTime,
 		&i.UpdateTime,
+		&i.ServiceID,
 	)
 	return i, err
 }
@@ -2323,24 +2333,25 @@ func (q *Queries) GetLatestTargetInstallHistory(ctx context.Context, targetID sq
 
 const getLogBatchJob = `-- name: GetLogBatchJob :one
 SELECT id, action, status, total_count, success_count, failed_count, concurrency, message,
-       COALESCE(requested_username, ''), started_at, finished_at, create_time, update_time
+       COALESCE(requested_username, ''), started_at, finished_at, create_time, update_time, service_id
 FROM monitor_log_batch_job WHERE id=?
 `
 
 type GetLogBatchJobRow struct {
-	ID                int64        `json:"id"`
-	Action            string       `json:"action"`
-	Status            string       `json:"status"`
-	TotalCount        int32        `json:"total_count"`
-	SuccessCount      int32        `json:"success_count"`
-	FailedCount       int32        `json:"failed_count"`
-	Concurrency       int32        `json:"concurrency"`
-	Message           string       `json:"message"`
-	RequestedUsername string       `json:"requested_username"`
-	StartedAt         sql.NullTime `json:"started_at"`
-	FinishedAt        sql.NullTime `json:"finished_at"`
-	CreateTime        time.Time    `json:"create_time"`
-	UpdateTime        time.Time    `json:"update_time"`
+	ID                int64         `json:"id"`
+	Action            string        `json:"action"`
+	Status            string        `json:"status"`
+	TotalCount        int32         `json:"total_count"`
+	SuccessCount      int32         `json:"success_count"`
+	FailedCount       int32         `json:"failed_count"`
+	Concurrency       int32         `json:"concurrency"`
+	Message           string        `json:"message"`
+	RequestedUsername string        `json:"requested_username"`
+	StartedAt         sql.NullTime  `json:"started_at"`
+	FinishedAt        sql.NullTime  `json:"finished_at"`
+	CreateTime        time.Time     `json:"create_time"`
+	UpdateTime        time.Time     `json:"update_time"`
+	ServiceID         sql.NullInt64 `json:"service_id"`
 }
 
 func (q *Queries) GetLogBatchJob(ctx context.Context, id int64) (GetLogBatchJobRow, error) {
@@ -2360,6 +2371,7 @@ func (q *Queries) GetLogBatchJob(ctx context.Context, id int64) (GetLogBatchJobR
 		&i.FinishedAt,
 		&i.CreateTime,
 		&i.UpdateTime,
+		&i.ServiceID,
 	)
 	return i, err
 }
@@ -2474,6 +2486,24 @@ type GetLogTargetFingerprintsRow struct {
 func (q *Queries) GetLogTargetFingerprints(ctx context.Context, id int64) (GetLogTargetFingerprintsRow, error) {
 	row := q.db.QueryRowContext(ctx, getLogTargetFingerprints, id)
 	var i GetLogTargetFingerprintsRow
+	err := row.Scan(&i.ConfigFingerprint, &i.ServiceFingerprints)
+	return i, err
+}
+
+const getLogTargetFingerprintsForUpdate = `-- name: GetLogTargetFingerprintsForUpdate :one
+SELECT COALESCE(config_fingerprint, '') AS config_fingerprint,
+       COALESCE(service_fingerprints, '{}') AS service_fingerprints
+FROM monitor_log_collection_target WHERE id = ? FOR UPDATE
+`
+
+type GetLogTargetFingerprintsForUpdateRow struct {
+	ConfigFingerprint   string          `json:"config_fingerprint"`
+	ServiceFingerprints json.RawMessage `json:"service_fingerprints"`
+}
+
+func (q *Queries) GetLogTargetFingerprintsForUpdate(ctx context.Context, id int64) (GetLogTargetFingerprintsForUpdateRow, error) {
+	row := q.db.QueryRowContext(ctx, getLogTargetFingerprintsForUpdate, id)
+	var i GetLogTargetFingerprintsForUpdateRow
 	err := row.Scan(&i.ConfigFingerprint, &i.ServiceFingerprints)
 	return i, err
 }
@@ -6768,7 +6798,7 @@ func (q *Queries) MarkLogTargetConfigApplied(ctx context.Context, arg MarkLogTar
 const markLogTargetConfigSynced = `-- name: MarkLogTargetConfigSynced :exec
 UPDATE monitor_log_collection_target
 SET last_applied_time=?,
-    runtime_status=CASE WHEN ? = 1 THEN 'running' ELSE runtime_status END, last_error='',
+    last_error='',
     config_fingerprint=?, service_fingerprints=?,
     update_time=?
 WHERE id = ?
@@ -6776,18 +6806,16 @@ WHERE id = ?
 
 type MarkLogTargetConfigSyncedParams struct {
 	LastAppliedTime     sql.NullTime    `json:"last_applied_time"`
-	Restarted           interface{}     `json:"restarted"`
 	ConfigFingerprint   string          `json:"config_fingerprint"`
 	ServiceFingerprints json.RawMessage `json:"service_fingerprints"`
 	UpdateTime          time.Time       `json:"update_time"`
 	ID                  int64           `json:"id"`
 }
 
-// 指纹变化并下发成功后：记下发时间与指纹。
+// 整机业务片段下发成功后：记下发时间与指纹，不改变 Filebeat 运行状态。
 func (q *Queries) MarkLogTargetConfigSynced(ctx context.Context, arg MarkLogTargetConfigSyncedParams) error {
 	_, err := q.db.ExecContext(ctx, markLogTargetConfigSynced,
 		arg.LastAppliedTime,
-		arg.Restarted,
 		arg.ConfigFingerprint,
 		arg.ServiceFingerprints,
 		arg.UpdateTime,
@@ -6809,6 +6837,22 @@ type MarkLogTargetInstallPendingParams struct {
 
 func (q *Queries) MarkLogTargetInstallPending(ctx context.Context, arg MarkLogTargetInstallPendingParams) error {
 	_, err := q.db.ExecContext(ctx, markLogTargetInstallPending, arg.UpdateTime, arg.ID)
+	return err
+}
+
+const markLogTargetMainConfigRestarted = `-- name: MarkLogTargetMainConfigRestarted :exec
+UPDATE monitor_log_collection_target
+SET runtime_status='running', update_time=?
+WHERE id = ?
+`
+
+type MarkLogTargetMainConfigRestartedParams struct {
+	UpdateTime time.Time `json:"update_time"`
+	ID         int64     `json:"id"`
+}
+
+func (q *Queries) MarkLogTargetMainConfigRestarted(ctx context.Context, arg MarkLogTargetMainConfigRestartedParams) error {
+	_, err := q.db.ExecContext(ctx, markLogTargetMainConfigRestarted, arg.UpdateTime, arg.ID)
 	return err
 }
 
@@ -7329,6 +7373,30 @@ func (q *Queries) UpdateLogRetentionTier(ctx context.Context, arg UpdateLogReten
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const updateLogTargetScopedFingerprints = `-- name: UpdateLogTargetScopedFingerprints :exec
+UPDATE monitor_log_collection_target
+SET config_fingerprint=?, service_fingerprints=?,
+    update_time=?
+WHERE id = ?
+`
+
+type UpdateLogTargetScopedFingerprintsParams struct {
+	ConfigFingerprint   string          `json:"config_fingerprint"`
+	ServiceFingerprints json.RawMessage `json:"service_fingerprints"`
+	UpdateTime          time.Time       `json:"update_time"`
+	ID                  int64           `json:"id"`
+}
+
+func (q *Queries) UpdateLogTargetScopedFingerprints(ctx context.Context, arg UpdateLogTargetScopedFingerprintsParams) error {
+	_, err := q.db.ExecContext(ctx, updateLogTargetScopedFingerprints,
+		arg.ConfigFingerprint,
+		arg.ServiceFingerprints,
+		arg.UpdateTime,
+		arg.ID,
+	)
+	return err
 }
 
 const updateMonitorTargetPatch = `-- name: UpdateMonitorTargetPatch :exec

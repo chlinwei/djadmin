@@ -22,7 +22,7 @@ func TestSSHLoginFilters(t *testing.T) {
 	tests := []struct{ field, value string }{
 		{"from", ""},
 		{"to", "2026-12-02"},
-		{"to", "2026-12-02T00:00:00.001Z"},
+		{"to", "2027-12-02T00:00:00.001Z"},
 		{"to", "2026-12-01T00:00:00Z"},
 		{"host_id", ""},
 		{"host_id", "-1"},
@@ -43,13 +43,14 @@ func TestSSHLoginFilters(t *testing.T) {
 		})
 	}
 	query := sshLoginTestQuery()
+	query.Set("to", "2027-12-02T00:00:00Z")
 	query.Set("host_id", "42")
 	query.Set("source_ip", "2001:0DB8::0001")
 	query.Set("account", "Ops *")
 	query.Set("outcome", "failure")
 	filter, err := parseSSHLoginFilter(query)
 	if err != nil || filter.HostID != 42 || filter.SourceIP != "2001:db8::1" || filter.Account != "Ops *" || filter.Outcome != "failure" ||
-		filter.From.Location() != time.UTC || filter.To.Sub(filter.From) != 24*time.Hour {
+		filter.From.Location() != time.UTC || filter.To.Sub(filter.From) != 366*24*time.Hour {
 		t.Fatalf("filter = %+v, err = %v", filter, err)
 	}
 }

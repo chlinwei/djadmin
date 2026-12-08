@@ -57,6 +57,44 @@ func TestRequiredIDListQuery(t *testing.T) {
 	}
 }
 
+func TestPersistHostInfoStoresRawAgentVersion(t *testing.T) {
+	database, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	service := newTestService(t, NewRepository(database))
+	const hostID int64 = 42
+	const version = "6f9bf4eb-dirty"
+	mock.ExpectExec("UPDATE assets_host").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT .*static_fingerprint").
+		WithArgs(hostID).WillReturnError(sql.ErrNoRows)
+	mock.ExpectExec("INSERT INTO assets_hostruntime").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO assets_hostsystem").
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), hostID, nil, nil, nil, nil, nil, nil, nil,
+			version, nil, nil, "agent", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO assets_hosthardware").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectBegin()
+	mock.ExpectExec("DELETE FROM assets_hostdisk").WithArgs(hostID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	report := map[string]any{"agent_version": "dj_agent:" + version}
+	if persisted, err := service.persistHostInfo(context.Background(), hostID, "success", report, ""); err != nil || !persisted {
+		t.Fatalf("persistHostInfo = %v, %v", persisted, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := buildStaticFingerprint(report, nil), buildStaticFingerprint(map[string]any{"agent_version": version}, nil); got != want {
+		t.Fatalf("the same Agent version produced different fingerprints: %s != %s", got, want)
+	}
+}
+
 func TestDeploymentRuntimeObservationRejectsInvalidIDs(t *testing.T) {
 	for _, query := range []string{"", "?ids=", "?ids=0", "?ids=1,bad", "?ids=1&ids=2"} {
 		t.Run(query, func(t *testing.T) {

@@ -72,13 +72,13 @@ func TestRenderPointsServiceToWrapperPipeline(t *testing.T) {
 		Prefix: "autoadmin", Application: "app-a", Service: "svc-a", ServiceID: 10,
 		Instance: "inst-1", Project: "p", Environment: "e", BusinessSystem: "b", Tier: "std",
 		Pipeline: "rule-a", LogName: "app.log", ResolvedPath: "/data/app.log",
-	}}, []hostInstanceInput{{Service: "svc-a", ServiceID: 10, Instance: "inst-1", HostIP: "10.0.0.1"}}, "")
+	}}, []hostInstanceInput{{Service: "svc-a", ServiceID: 10, Instance: "inst-1", HostIP: "10.0.0.1"}})
 	wrapper := renderHostLogConfig([]hostLogRenderInput{{
 		Prefix: "autoadmin", Application: "app-a", Service: "svc-a", ServiceID: 10,
 		Instance: "inst-1", Project: "p", Environment: "e", BusinessSystem: "b", Tier: "std",
 		Pipeline: "rule-a", LogName: "app.log", ResolvedPath: "/data/app.log",
 		ExtraProcessors: extra,
-	}}, []hostInstanceInput{{Service: "svc-a", ServiceID: 10, Instance: "inst-1", HostIP: "10.0.0.1"}}, "")
+	}}, []hostInstanceInput{{Service: "svc-a", ServiceID: 10, Instance: "inst-1", HostIP: "10.0.0.1"}})
 
 	if !strings.Contains(base.Fragments[0].Content, "pipeline: 'autoadmin-app-a-rule-a@s10'") {
 		t.Fatalf("未启用后处理时也应指包装 pipeline:\n%s", base.Fragments[0].Content)

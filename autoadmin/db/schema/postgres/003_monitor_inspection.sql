@@ -341,6 +341,7 @@ CREATE TABLE monitor_log_batch_job (
   update_time timestamp(6) NOT NULL,
   remark text,
   action varchar(16) NOT NULL,
+  service_id bigint DEFAULT NULL,
   status varchar(16) NOT NULL,
   total_count integer NOT NULL,
   success_count integer NOT NULL,

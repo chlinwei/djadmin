@@ -1,6 +1,7 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount as mountVue, RouterLinkStub } from '@vue/test-utils'
 import Antd from 'ant-design-vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
 
 vi.mock('@/api/assets/application', () => ({
   getBusinessSystem: vi.fn(),
@@ -41,10 +42,17 @@ vi.mock('@/util/timezone', () => ({
 import * as applicationApi from '@/api/assets/application'
 import store from '@/store'
 import permission from '@/directives/permission'
+import AbnormalInstances from './AbnormalInstances.vue'
 import ServiceTreeNodeContent from './ServiceTreeNodeContent.vue'
+import { serviceTreeAbnormalRoute } from './navigation'
 
 const listResponse = (results) => ({
   data: { data: { results, count: results.length, totalPages: 1 } },
+})
+
+const mount = (component, options = {}) => mountVue(component, {
+  ...options,
+  global: { ...options.global, stubs: { RouterLink: RouterLinkStub, ...options.global?.stubs } },
 })
 
 describe('ServiceTreeNodeContent', () => {
@@ -357,7 +365,7 @@ describe('ServiceTreeNodeContent', () => {
     { nodeType: 'environment', businessSystemId: 7, environment: 72 },
     { nodeType: 'service', applicationServiceId: 21 },
   ])('异常数字与明细一致，可查看诊断并定位实例，且只读用户不触发检查 %j', async (scope) => {
-    store.state.perms = ['assets:applications:view']
+    store.state.perms = ['assets:service-tree:view', 'assets:applications:view']
     applicationApi.getBusinessSystemList.mockResolvedValue(listResponse([
       { id: 7, name: '订单系统', project: 5, project_name: '订单项目' },
     ]))
@@ -380,14 +388,7 @@ describe('ServiceTreeNodeContent', () => {
       },
       global: {
         plugins: [Antd], directives: { permission },
-        stubs: {
-          FontAwesomeIcon: true,
-          AModal: {
-            name: 'AModal',
-            props: ['open', 'title', 'footer'],
-            template: '<section v-if="open" class="abnormal-dialog"><h3>{{ title }}</h3><slot /></section>',
-          },
-        },
+        stubs: { FontAwesomeIcon: true, RouterLink: RouterLinkStub },
       },
     })
     try {
@@ -395,10 +396,11 @@ describe('ServiceTreeNodeContent', () => {
       expect(wrapper.find('.abnormal-count-link').text()).toBe('8')
       expect(wrapper.find('.node-content-header').text()).not.toContain('8 个异常实例')
       expect(wrapper.findAll('.abnormal-count-link')).toHaveLength(1)
+      expect(wrapper.getComponent(RouterLinkStub).props('to')).toMatchObject({ path: serviceTreeAbnormalRoute })
+      expect(wrapper.find('.abnormal-details-table').exists()).toBe(false)
       const requestCount = applicationApi.getApplicationDeploymentList.mock.calls.length
-      await wrapper.find('.abnormal-count-link').trigger('click')
-      const modal = wrapper.findComponent({ name: 'AModal' })
-      expect(modal.props('footer')).toBeNull()
+      await wrapper.setProps({ abnormalOnly: true })
+      expect(wrapper.get('h2').text()).toBe('异常实例明细（8）')
       const table = wrapper.findAllComponents({ name: 'ATable' })
         .find((component) => component.classes().includes('abnormal-details-table'))
       expect(table.props('dataSource').map((item) => item.id)).toEqual([31, 32, 33, 34, 35, 36, 37, 38])
@@ -428,16 +430,59 @@ describe('ServiceTreeNodeContent', () => {
         applicationServiceId: scope.nodeType === 'service' ? 21 : 22,
         businessSystemId: 7, environment: 72, projectId: 5, projectName: '订单项目',
       })
-      expect(modal.props('open')).toBe(false)
-      await wrapper.find('.abnormal-count-link').trigger('click')
       await wrapper.find('.abnormal-instance-link').trigger('click')
       expect(wrapper.emitted('navigate').at(-1)[0]).toMatchObject({
         nodeType: 'deployment', deploymentId: 31, applicationServiceId: 21,
       })
-      await wrapper.find('.abnormal-count-link').trigger('click')
-      await wrapper.setProps({ scope: { nodeType: 'all', nodeTitle: '其他范围' } })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('点击根节点异常数字打开独立路由，刷新时保留项目和环境范围，点实例返回服务树定位', async () => {
+    store.state.perms = ['assets:service-tree:view', 'assets:applications:view']
+    applicationApi.getProjectList.mockResolvedValue(listResponse([
+      { id: 5, business_systems: [7] }, { id: 6, business_systems: [8] },
+    ]))
+    applicationApi.getApplicationServiceList.mockResolvedValue(listResponse([
+      { id: 21, name: '订单 API', business_system: 7, environment: 72 },
+      { id: 22, name: '其他项目', business_system: 8, environment: 72 },
+      { id: 23, name: '其他环境', business_system: 7, environment: 73 },
+    ]))
+    applicationApi.getApplicationDeploymentList.mockResolvedValue(listResponse([21, 22, 23].map((id) => ({
+      id: id + 10, instance_name: `实例-${id}`, application_service_ids: [id], runtime_status: 'error',
+    }))))
+    const treePath = '/assets/service-tree/index'
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: treePath, component: ServiceTreeNodeContent, props: { scope: { nodeType: 'all', projectIds: [5], environmentIds: [72] } } },
+        { path: serviceTreeAbnormalRoute, component: AbnormalInstances },
+      ],
+    })
+    await router.push(treePath)
+    const wrapper = mountVue({ template: '<router-view />' }, {
+      global: { plugins: [Antd, router], directives: { permission }, stubs: { FontAwesomeIcon: true } },
+    })
+    try {
       await flushPromises()
-      expect(modal.props('open')).toBe(false)
+      expect(wrapper.get('.abnormal-count-link').text()).toBe('1')
+      await wrapper.get('.abnormal-count-link').trigger('click')
+      await flushPromises()
+      const link = router.currentRoute.value.fullPath
+      expect(link).toBe(`${serviceTreeAbnormalRoute}?project_ids=5&environment_ids=72`)
+      expect(wrapper.get('h2').text()).toBe('异常实例明细（1）')
+      expect(wrapper.findComponent({ name: 'AModal' }).exists()).toBe(false)
+      await router.push(treePath)
+      await router.push(link)
+      await flushPromises()
+      expect(wrapper.findAll('.abnormal-instance-link').map((item) => item.text())).toEqual(['实例-21'])
+      await wrapper.get('.abnormal-instance-link').trigger('click')
+      await flushPromises()
+      expect(router.currentRoute.value).toMatchObject({
+        path: treePath, query: { node_type: 'deployment', deployment_id: '31', application_service_id: '21' },
+      })
+      expect(applicationApi.refreshApplicationDeploymentRuntimeStatus).not.toHaveBeenCalled()
     } finally {
       wrapper.unmount()
     }
@@ -567,6 +612,7 @@ describe('ServiceTreeNodeContent', () => {
     [['error', 'running', 'unknown'], '1 个异常实例', 'error'],
     [['stopped', 'error', 'unknown'], '2 个异常实例', 'error'],
   ])('各层级将运行状态 %j 汇总为「%s」', async (statuses, label, color) => {
+    store.state.perms = ['assets:service-tree:view', 'assets:applications:view']
     applicationApi.getApplicationDeploymentList.mockResolvedValue(listResponse(statuses.map((status, index) => ({
       id: index + 31, instance_name: `order-api-${index + 1}`,
       application_service_ids: [21], environment: 72, runtime_status: status, ha_role: 'unknown',
@@ -580,7 +626,7 @@ describe('ServiceTreeNodeContent', () => {
     ]
     const wrapper = mount(ServiceTreeNodeContent, {
       props: { scope: scopes[0] },
-      global: { plugins: [Antd], directives: { permission }, stubs: { FontAwesomeIcon: true } },
+      global: { plugins: [Antd], directives: { permission }, stubs: { FontAwesomeIcon: true, RouterLink: RouterLinkStub } },
     })
     try {
       for (const scope of scopes) {

@@ -6,7 +6,7 @@
 // install/uninstall_playbook_template_id、service_file_content），不是运行时兜底；
 // 用户可以在软件仓库编辑弹窗里看到并修改。派发方注入的额外变量：
 // service_name（固定 filebeat）、package_local_directory、package_file_name、package_sha256。
-// 安装只解压 + enable，不 start：此时还没有 filebeat.yml，首次「下发配置」写入后再启动。
+// 安装只解压 + enable，不 start：主配置初始化成功后启动，再下发热加载的业务片段。
 package filebeat
 
 // ServiceUnit Filebeat 默认 systemd unit 内容：写入软件包配置的 service_file_content，

@@ -108,7 +108,7 @@ func collectLogConfigProblems(sets map[int64]renderInputSet, hostIDs []int64) []
 		if len(set.Entries) == 0 {
 			continue
 		}
-		rendered := renderHostLogConfig(set.Entries, set.Instances, "")
+		rendered := renderHostLogConfig(set.Entries, set.Instances)
 		for _, problem := range rendered.Errors {
 			// 同一路径冲突可能同时发生在多台主机，不能去重后丢失受影响的主机身份。
 			problems[fmt.Sprintf("主机 %d：%s", hostID, problem)] = true

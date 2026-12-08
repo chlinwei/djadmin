@@ -84,33 +84,54 @@ describe('LogConfigDiffDialog', () => {
     document.body.innerHTML = ''
   })
 
+  it('shows an empty whole-host check without a service or host selector', () => {
+    const wrapper = mountDialog({
+      serviceId: null,
+      hostOptions: [],
+      hostCheckState: 'empty',
+      diff: diffPayload({
+        service: null,
+        files: [],
+        summary: { added: 0, removed: 0, changed: 0, unchanged: 0, unread: 0 },
+      }),
+    })
+
+    expect(wrapper.text()).toContain('期望配置与主机上都没有业务采集片段，无需下发')
+    expect(wrapper.find('.ant-select').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('summarises what this delivery will change', () => {
     const wrapper = mountDialog()
 
     expect(wrapper.text()).toContain('新增 0')
     expect(wrapper.text()).toContain('修改 1')
-    expect(wrapper.text()).toContain('删除 1')
+    expect(wrapper.text()).toContain('删除 0')
     expect(wrapper.text()).toContain('未变 1')
-    expect(wrapper.text()).toContain('全主机片段统计')
-    // 下发是全量替换：这一点必须写在明面上（否则"删除"会被读成"下发不动它"）。
-    expect(wrapper.text()).toContain('完全替换')
+    expect(wrapper.text()).toContain('本服务片段统计')
+    expect(wrapper.text()).toContain('仅写入或删除此范围内的业务采集片段')
     expect(wrapper.text()).toContain('本服务待下发')
+    expect(wrapper.text()).not.toContain('tomcat__pay__16__b')
     wrapper.unmount()
   })
 
-  it('hides same-host services by default and can show them explicitly', async () => {
-    const wrapper = mountDialog()
+  it('shows the cleanup list in whole-host mode without filtering by service', () => {
+    const stale = file({ status: 'removed', service_id: 16, expected: null })
+    const wrapper = mountDialog({
+      hostOptions: [],
+      serviceId: null,
+      hostCheckState: 'cleanup',
+      diff: diffPayload({
+        service: null,
+        files: [stale],
+        summary: { added: 0, removed: 1, changed: 0, unchanged: 0, unread: 0 },
+      }),
+    })
 
-    const rows = () => wrapper.findAll('.ant-table-tbody tr.ant-table-row').map((row) => row.text())
-    // 默认只看本服务（服务 15 的两个片段），同主机其他服务（服务 16）的折叠掉。
-    expect(rows()).toHaveLength(2)
-    expect(rows().join('|')).not.toContain('tomcat__pay__16__b')
-
-    const checkbox = wrapper.find('.diff-toolbar input[type="checkbox"]')
-    await checkbox.setValue(true)
-    expect(rows()).toHaveLength(3)
-    // 展开同机服务时明确它不属于当前服务。
-    expect(rows().join('|')).toContain('同机其他服务')
+    expect(wrapper.text()).toContain('待清理')
+    expect(wrapper.text()).toContain(stale.base_name)
+    expect(wrapper.text()).toContain('删除 1')
+    expect(wrapper.text()).not.toContain('同机其他服务')
     wrapper.unmount()
   })
 
@@ -122,9 +143,8 @@ describe('LogConfigDiffDialog', () => {
       }),
     })
 
-    expect(wrapper.text()).toContain('inputs.d 片段都未变化，但配置指纹仍未同步')
-    expect(wrapper.text()).toContain('不比较主配置 /etc/filebeat/filebeat.yml')
-    expect(wrapper.text()).toContain('未变片段不会改写')
+    expect(wrapper.text()).toContain('采集片段未变化，但下发记录仍未同步')
+    expect(wrapper.text()).toContain('不比较或修改 Filebeat 主配置')
     wrapper.unmount()
   })
 
@@ -166,6 +186,7 @@ describe('LogConfigDiffDialog', () => {
     const wrapper = mountDialog({
       diff: diffPayload({
         state: 'synced',
+        service: { service_id: 15, pending: false },
         files: [file({ status: 'unchanged', expected: 'same\n', applied: 'same\n' })],
         summary: { added: 0, removed: 0, changed: 0, unchanged: 1, unread: 0 },
       }),

@@ -252,6 +252,7 @@
           {{ archiveSyncLabels[host.status] }} · {{ host.detail }}
         </li>
       </ul>
+      <FilebeatMainConfigLink v-if="archiveSync.results.some(({ status }) => status === 'failed')" />
     </a-spin>
   </a-modal>
 
@@ -266,6 +267,7 @@ import { message, Modal } from 'ant-design-vue'
 import store from '@/store'
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import { checkPermission } from '@/directives/permission/permission'
+import FilebeatMainConfigLink from '@/components/FilebeatMainConfigLink.vue'
 import { tableLocale } from '@/util/tableStyle'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'

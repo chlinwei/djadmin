@@ -82,7 +82,8 @@ const route = useRoute()
 const canView = computed(canViewLinuxLogin)
 const timezone = computed(() => store.state.user?.timezone || 'Asia/Shanghai')
 const rangeShowTime = computed(() => buildUserTimezoneShowTime(timezone.value))
-const maxRangeMs = 24 * 3_600_000
+const defaultRangeMs = 24 * 3_600_000
+const maxRangeMs = 366 * defaultRangeMs
 const presetEndpoints = new WeakSet()
 function availablePresets() {
   const presets = buildUserTimezoneRangePresets(timezone.value)
@@ -94,7 +95,7 @@ function availablePresets() {
   return presets
 }
 const rangePresets = shallowRef(availablePresets())
-const dates = shallowRef(rangePresets.value.at(-1).value)
+const dates = shallowRef(rangePresets.value.find(({ value: [start, end] }) => end.diff(start) === defaultRangeMs).value)
 const refreshRangePresets = (open) => {
   if (open) rangePresets.value = availablePresets()
 }
@@ -163,7 +164,7 @@ function filterQuery() {
   const [from, to] = dates.value.map(rangeEndpointISO)
   const elapsed = Date.parse(to) - Date.parse(from)
   if (elapsed <= 0 || elapsed > maxRangeMs) {
-    rangeError.value = '开始时间须早于结束时间，且查询范围不得超过 24 小时。'
+    rangeError.value = '开始时间须早于结束时间，且查询范围不得超过 366 天。'
     return null
   }
   const filters = { from, to }

@@ -361,10 +361,10 @@ make test PKG=./internal/assets TESTFLAGS='-run TestLogConfigSerializablePrevent
 ### 下发前的实际文件重叠检查
 
 保存服务、模板和实例仍只做数据库配置检查，允许 Agent 离线时编辑。
-单台、批量、服务级以及安装后自动下发均走同一主机级下发入口：
+业务采集下发独立于主配置；安装完成后先初始化主配置，再下发业务采集片段：
 
-1. 渲染主机全部有效 input，拒绝配置硬错误。
-2. 调用 Agent `check_filebeat_paths`，仅传本次完整的 `files` 片段，不发送 ES 口令。
+1. 渲染本次范围内的有效 input（主机全量或单个服务），拒绝配置硬错误。
+2. 调用 Agent `check_filebeat_paths`，仅传本次范围的 `files` 片段，不发送 ES 口令。
    Agent 在本机解析片段路径并检查现有文件身份；后端等待及动作超时均为 30 秒。
 3. 后端校验结构化 `path_check` 回执：`version=1`、`checked=true`、
    `files_digest=SHA256(JSON(files))`，并核对完整启用 input 数量。
@@ -372,11 +372,8 @@ make test PKG=./internal/assets TESTFLAGS='-run TestLogConfigSerializablePrevent
    不回退到旧下发链路，不修改 ES 包装、主机配置或同步指纹。
 4. 检查通过才同步 ES 包装。数据库指纹仅记录上次成功应用的期望内容，
    不能证明主机配置文件仍存在，不作为跳过下发的依据。
-5. 每次下发都调用一次 `apply_filebeat_config`，同时传 `files`、`output` 和 `restart`。
-   Agent 在与日志撤销共用的配置锁内再次检查实际文件，完成撤销归属预检，
-   然后才写 `filebeat.yml`、更新/清理 `inputs.d`，有变化时 `filebeat test config` 后重启。
-   文件检查失败不写入任何主配置/片段，不清理旧 input，不重启。
-   后端只在成功收到同配置的完整检查回执后记录同步指纹。
+5. `apply_filebeat_inputs` 在配置锁内核对主配置和实际路径，完成归属、撤销和重叠检查（包括保留的同机片段），
+   然后仅更新或清理作用范围内的 `inputs.d` 文件，不写主配置、不重启。后端只在收到完整回执后记录同步指纹。
 
 检查按路径段支持 `*`、`?`、`[]`；路径必须绝对、规范化且没有未展开宏。
 `**` 递归通配明确拒绝，不用不完整的展开冒充 Filebeat 的递归语义。
@@ -1510,19 +1507,25 @@ Elasticsearch 连接信息由 `ElasticsearchCluster` 统一保存，不硬编码
 
 ```
 /opt/filebeat/filebeat          预编译单二进制（官方 tar.gz 解压，自带依赖）
-/etc/filebeat/filebeat.yml      主配置：output.elasticsearch + filebeat.config.inputs 托管 inputs.d
+/etc/filebeat/filebeat.yml      主配置：output.elasticsearch + filebeat.config.inputs 加载业务与规则审计输入
 /etc/filebeat/inputs.d/         后端按 服务×日志定义 生成，每实例一个 filestream input
+/etc/filebeat/audits.d/         Linux 规则审计 filestream 输入
+/etc/filebeat/audits.d/modules/ SSH 登录审计 system/auth 模块，由 filebeat.config.modules 单独加载
 /opt/filebeat/data/             registry（offset）与 data，必须持久化
 ```
 
-主配置（agent `apply_filebeat_config` 在文件检查通过后写入，0600）：
+主配置（Agent 仅通过 `apply_filebeat_main_config` 写入，0600）：
 
 ```yaml
 filebeat.inputs: []
 path.data: /opt/filebeat/data
 filebeat.config.inputs:
   enabled: true
-  path: /etc/filebeat/inputs.d/*.yml
+  path: /etc/filebeat/[ai][nu][dp][iu]ts.d/*.yml
+  reload.enabled: true
+  reload.period: 10s
+filebeat.config.modules:
+  path: /etc/filebeat/audits.d/modules/*.yml
   reload.enabled: true
   reload.period: 10s
 output.elasticsearch:
@@ -1531,6 +1534,8 @@ output.elasticsearch:
   password: '<pass>'
   ssl.verification_mode: none   # verify_tls=false 时；true 用 full
 ```
+
+Filebeat 8.13 的输入加载器只接受一个 glob。该规则扫描 `inputs.d` 和 `audits.d` 的根级 `.yml`，不会递归扫描 SSH 模块子目录；下发时拒绝其他匹配目录和 `audits.d` 根目录的非规则审计 YAML。业务片段仍只在 `inputs.d` 对账。
 
 ### 8.2 日志输入片段（filestream）
 
@@ -1603,7 +1608,7 @@ output.elasticsearch:
 
 推论：因为指纹含该主机上**所有服务**的片段，改服务 B（即使还没下发）就会让**这台主机的期望指纹**变，A 那页显示 `drift/待下发`，直到下发一次才回到 `synced`——这是设计如此（见 §8.7 的"文案要说实话"）。
 
-### 8.4 下发流程（Go 版，log_config_render.go + apply_filebeat_config）
+### 8.4 下发流程
 
 > **入口唯一**：单条 `POST /log-targets/:id/apply/`（`ApplyLogTargetConfig`）与
 > 「批量下发」「服务级下发」「安装成功后自动下发」走的是**同一条** `applyLogTargetConfigRow` 全流程。
@@ -1655,27 +1660,20 @@ output.elasticsearch:
         business_system/project/environment/host_ip；另加 input 级 copy_fields 处理器把
         log.file.path 拷到顶层 log_path（该事件实际来自的文件，不是路径模式）；
         index = LogDataStreamName；处理规则非空带 pipeline；开启多行带 multiline parser
-      指纹 = outputIdentity（集群地址/账号/verify_tls）+ 全部片段内容 的 sha256；
+      指纹 = 业务片段内容的 sha256；
       全实例被跳过时不产出片段；
       不生成数据目录占位片段；`/opt/filebeat/data` 由安装流程创建，主配置显式设置 `path.data`
-      配置差异弹窗逐项对比 `inputs.d`；整机/服务指纹还包含输出身份，因此片段无差异时仍可能有待同步状态。
+      配置差异弹窗逐项对比 `inputs.d`；主配置单独比较。
       warnings 随 preview/apply 响应返回，前端在「下发配置」成功/批量结果里提示（此前被丢弃）。
   → agent 动作 check_filebeat_paths（只读，检查实际文件身份及跨 input 重叠）
   → 验证检查回执，通过后才同步 ES 包装、比较整机和服务子指纹
   → 不按数据库指纹跳过；由 Agent 读取实际配置内容进行幂等对账
-  → agent 动作 apply_filebeat_config（配置锁内再次检查实际文件，写主配置及 inputs.d/*.yml，
-    删残留片段，test config 后 restart）
-      —— inputs 为空不报错：output 配置照常下发，主机先纳管可用
-  → 验证应用后的检查回执，回写 config_fingerprint / last_applied_time
+  → agent 动作 apply_filebeat_inputs（配置锁内复查，按主机或服务范围更新与清理片段）
+      —— inputs 为空表示清理范围内的业务片段，不改变主配置
+  → 验证回执，回写对应范围的指纹与下发状态
 ```
 
-- **`runtime_status` 的写入语义**：成功路径在实际文件检查与 `apply_filebeat_config` 均成功后才回写
-  同步指纹并清空 `last_error`；仅当 Agent 回执确认 `restarted=true` 才写
-  `runtime_status='running'`——这是"刚重启过、服务应在运行"的推断，
-  不是独立探活（真实状态仍由启停/查状态的结果维护）。配置未变时 Agent 不改写、不重启、
-  不修改已有运行态；缺失或无效的 `restarted` 回执明确拒绝记录同步。
-  但仍实际检查并应用配置后才记录同步状态；不根据数据库指纹直接刷新下发时间。
-  旧单条旁路的问题是没有任何下发动作却直接置 running。
+- 采集片段下发不修改运行态。主配置更新的重启回执不等于独立探活；实际运行状态以启停或查询结果为准。
 - **安装/卸载与下发的时间口径（Go 版，2026-09-16 随 SQL 迁移定型）**：作业/历史的时长由应用层算
   （历史的 `create_time` 就是派发时刻；原实现用 `TIMESTAMPDIFF(MICROSECOND,create_time,?)/1000000`），
   从目标或历史入口取消均按 `create_time` 算时长，同事务将历史置 `cancelled`、目标置 `unknown`；
@@ -1711,8 +1709,7 @@ output.elasticsearch:
   （启动时也会给历史 Filebeat 包回填一次），用户可在编辑弹窗里看到并修改；
   extra_vars 为 `service_name`/`package_local_directory`/`package_file_name`/`package_sha256`/
   `service_file_content`。下方这份是等价参考。
-  安装成功后后端会**自动下发一次采集配置**（等价于「下发配置」），写入 `/etc/filebeat/filebeat.yml`
-  与 `inputs.d` 并启动服务，所以「安装」即可用，无需再手动点一次。
+  安装成功后后端先初始化主配置并启动 Filebeat，再下发业务片段；两步共用各自的主配置和片段应用入口。
   Filebeat 安装与 exporter 安装同链路：一次派发同时写 `automation_execution_job`
   （`source='monitor_target'`）与 `monitor_target_install_history`（`automation_job_id_snapshot`
   指向该作业）。运行记录中心是单页无 tab（只有自动化任务运行记录，可按来源过滤）；
@@ -1755,18 +1752,21 @@ output.elasticsearch:
       - file: { path: /opt/filebeat, state: absent }
       - systemd: { daemon_reload: true }
   ```
-- **片段目录由 autoadmin 全量托管**：渲染结果即该主机期望的完整 inputs 片段集合，agent 落盘后会
-  删除 `inputs.d` 中不在本次清单内的 `*.yml` 遗留片段（改名/维度修正/服务下线后的残留），
-  删除与写入任一发生即 `filebeat test config` + `systemctl restart filebeat`。
+- **片段目录由 autoadmin 托管**：按主机下发对账整机业务片段；按服务下发只清理已确认归属该服务的遗留片段。
+  两者均不触碰审计文件。
 - 预览接口：`GET /monitor/log-targets/:id/config-preview/`（GetHostLogConfigPreview），只渲染不下发。
-- agent 侧动作：`check_filebeat_paths`（只读实际文件检查）、`apply_filebeat_config`
-  （复检 + 写主配置/inputs + 清理 + 校验 + 重启）；服务启停走通用 `systemctl` 命令通道（`filebeat.service`）。
+- 主配置差异：`GET /monitor/log-targets/:id/main-config-diff/`，由 Agent 对比实际主配置，仅返回变化字段与必要性，不返回原文或秘密。
+  主配置下发：`POST /monitor/log-targets/:id/apply-main-config/`，批量入口使用 `batch-jobs` 的 `apply_main` 动作。
+  「日志采集」列表会对当前页已纳管且已安装的主机自动进行只读检查，最多 5 台并发；检查只读取并比较，不会自动修改或重启 Filebeat。
+  Agent 离线或检查失败会明确显示状态。结果保留在当前页面会话，定时刷新不会重复检查已有结果；打开差异详情会重新读取，批量下发完成后刷新受影响主机的状态。
+  服务启停走通用 `systemctl` 命令通道（`filebeat.service`）。
+- 部署前等待旧批量下发作业结束；服务范围由数据库迁移 `000087` 持久化。新下发动作要求更新后的 Agent，
+  不回退到旧版的合并下发。存量主机先核对主配置，有差异再下发，不在 Agent 启动时自动迁移或重启。
 
 ### 8.5 重载
 
-Filebeat 的 `filebeat.config.inputs.reload.enabled: true` 支持 inputs.d 热加载；当前下发流程为保证
-主配置与片段一致，仍在有变化时 `filebeat test config` 后重启 `filebeat.service`（registry 记录 offset，
-重启后从断点继续，仅一到两秒间隙）。
+只有主配置发生变化才校验并重启 `filebeat.service`。业务、规则审计及 SSH 登录审计片段使用预置加载器热加载。
+片段已写入只表示配置落盘，不能证明 Filebeat 已加载或日志已入库。主配置不符合要求时，先在「日志采集」下发主配置。
 
 安全中心的 Linux 审计归档由 Agent 从 auditd 当前日志中筛选完整的规则事件，Filebeat 通过独立的托管片段热加载，
 不直接读取 auditd 原始文件或轮转文件。应用日志下发保留独立归档片段，并检查采集路径是否重叠；
@@ -1780,12 +1780,7 @@ Filebeat 的 `filebeat.config.inputs.reload.enabled: true` 支持 inputs.d 热�
 
 ### 8.7 服务维度的下发（2026-09-19）
 
-排障时想的是"把这个服务的采集配置下发一下"，而不是"把主机 A、B、C 勾上"。但**下发的最小完整单位
-只能是主机**，这一条由 agent 侧的实现决定：`apply_filebeat_config` 的语义是「本次交付的文件集
-就是该主机 `inputs.d` 的全量，**没交付的 `.yml` 一律删除**」（`dj_agent/internal/executor/builtin_actions.go`）。
-所以"只推某个服务的片段"会把同一主机上其他服务的配置删掉；`output.elasticsearch` 也只在主机级存在。
-
-因此服务维度做的是**扇出 + 聚合**，不是改变下发的粒度：
+服务入口将当前服务 ID 随作业持久化，在承载主机逐台对账同一服务的业务片段，不改同机其他服务，也不写主配置：
 
 | 接口                                                                              | 作用                                                                                                                                              |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1801,18 +1796,9 @@ Filebeat 的 `filebeat.config.inputs.reload.enabled: true` 支持 inputs.d 热�
   就永远清不干净。所有选中的主机都交给 Agent 按实际文件对账，不能只凭数据库指纹跳过。
 - **未纳管的主机必须显式回报**（`target_id` 为 NULL 即未纳管）：下发不了它们，接口把主机名列出来，
   否则用户以为整个服务都下发了，实际少了几台。
-- **状态只能是聚合，没有"服务级指纹"**：`config_fingerprint` 是主机级的，同一服务在不同主机上因
-  实例级 `runtime_variables` 不同、渲染结果本就不同。接口只回"N 台里 M 台待下发"这类计数。
+- **指纹只更新相应范围**：服务级下发只更新该服务的子指纹，不把主机或其他服务标记为已同步。
 
-**按实际文件幂等**：`applyLogTargetConfigRow` 始终发送完整配置，Agent 补齐缺失目录、
-主配置与片段，修复被修改的内容并清理多余托管片段；内容一致时不改写或重启。
-因此"把服务的主机都下发一遍"不必先筛待下发，也能修复数据库显示已同步但磁盘文件缺失的主机。
-
-**文案要说实话**：按钮语义是"对承载本服务的主机重新下发"，会连带重算同主机上其他服务的配置
-（渲染确定性所以内容等价；若它们本来就有未下发的改动，会被一起带上——通常是想要的）。
-
-**入口**：日志中心页「日志配置」tab 顶部（聚合状态 + 下发按钮 + 作业进度）。按主机的单条下发
-（「日志采集」页）与整批下发（`ids` 省略 = 全部待下发）都保留，三者互补。
+**入口**：日志中心页「日志配置」顶部保留按服务差异、确认和作业进度；上级范围明确提示按主机全量对账业务片段。
 
 ### 8.8 配置状态（期望 vs 已下发）与链路体检（2026-09-18）
 
@@ -1831,7 +1817,7 @@ Filebeat 的 `filebeat.config.inputs.reload.enabled: true` 支持 inputs.d 热�
 | `unknown` | 期望指纹算不出来                  | 缺省未注入评估器，或没有启用的默认集群；原因经`config_state_error` 回传 |
 
 - **计算口径与下发完全一致**：期望指纹由渲染纯函数 `renderHostLogConfig` 算出
-  （= 输出段 `outputIdentity` + 全部片段内容，见 §8.3），索引前缀/流名取默认集群的 `index_prefix`。
+  （见 §8.3），索引前缀/流名取默认集群的 `index_prefix`。
   实时算、不落库——存下来的状态会过期。
 - **算力约束（500–1000 台）**：一次批量评估只做 **1 次默认集群查询 + 2 次渲染输入查询**
   （`ListHostLogRenderInstances` / `ListHostLogRenderEntries` 按 `host_id IN (…)` 批量取），
@@ -1883,7 +1869,7 @@ agent 调用、超时 60s+120s），必然超时并留下部分下发的中间�
   （否则队列从此无人消费、批量作业永久排队），由 `Restart=on-failure` 拉起；
   停机期间（ctx 已取消）的返回不算失败，避免一次干净的 SIGTERM 被记成异常退出。
 - **有界并发**：`LOG_BATCH_INSTALL_CONCURRENCY`（默认 20）与 `LOG_BATCH_APPLY_CONCURRENCY`
-  （默认 5）分开配置——下发会重启 Filebeat，并发放大等于让全网同时抖动（计划 §9 第 9 条）。
+  （默认 5）分开配置，限制同时进行的主配置重启或片段检查操作。
   `LOG_BATCH_PREFETCH`（默认 2）是同时在跑的作业数。
 - **分片与可续跑**：一条消息只跑 `LOG_BATCH_BUDGET`（默认 15 分钟）就投一条续跑消息并返回
   （必须明显小于 RabbitMQ 的 `consumer_timeout` 30 分钟，否则会被服务端强断并重投）。
@@ -1910,9 +1896,7 @@ agent 调用、超时 60s+120s），必然超时并留下部分下发的中间�
 - **回归**：`log_batch_job_test.go` 覆盖终态判定与分片/续跑/对账分支；`smoke_log_batch_test.go`
   （`MONITOR_SMOKE_DSN` 触发）在真库上跑整套语句与对账链路——`ClaimLogBatchJob` 的"影响行数"语义
   就是真库冒烟逮出来的（见上文续跑那一支）。
-- **下发门槛放宽**：单台「下发配置」只要 `agent 在线 + Filebeat 已装`即可（原来还要求
-  `runtime_status=running`）。下发本身会写 `filebeat.yml` 与 `inputs.d` 并重启 Filebeat，
-  要求"先在跑"会让停机待修的主机永远无法通过下发恢复。
+- 主配置和业务片段分别下发，不要求进程已运行。只下发业务片段不会启动已停止的 Filebeat。
 - **改档位提示**：档位在服务/日志定义上改动时提示"写入新流，旧流停写并按原档位保留到期、不迁移"，
   并提示需重新下发采集配置（计划 Phase 2 的第四项）。
 
@@ -2213,12 +2197,11 @@ agent 调用、超时 60s+120s），必然超时并留下部分下发的中间�
   会把人引去重启一个本来在跑的服务。所以要分开计数（`filebeat_unknown`）。
 - **运行态快照的新鲜度由页面自动维持**（2026-09-19 改，现场反馈"日志配置里每次修改了东西都要手动
   刷新运行态，麻烦"）：`runtime_status` 是落库快照，只有"查状态"动作会写它，所以两处**自动查**——
-  ① 链路读回来后，若存在**状态未知**的已纳管在线主机（新纳管、或刚下发重启过还没确认）就自动查一次；
-  ② 下发作业结束时自动查一次（下发会重启 Filebeat，重启后的进程态谁都不知道，而这正是用户最想看的）。
+  链路读回来后，若存在**状态未知**的已纳管在线主机就自动查一次；业务片段下发不会触发重启探查。
   节流：同一个页面 60 秒内最多自动查一次（主机侧命令失败时快照会一直为空，没有节流就会反复打主机），
   且**状态已知时一次都不查**——自动刷新不能变成"每打开一次页面就把全网主机 `systemctl` 一遍"。
   「刷新运行态」按钮保留，用于强制再查一次。链路条上的时间标签是**本次检查**的时间，
-  不是 Filebeat 状态的时间（那份快照的时间不落库，靠上面两条自动流水保持新鲜）。
+  不是 Filebeat 状态的时间（那份快照的时间不落库）。
 - **未纳管主机在每一层都出现且是 `warn`**：它不是配置漂移（报 `drift` 会让人去点下发，
   而那台机器根本没有采集目标），但也不能因为未纳管就报 `ok`——"3 台里 1 台没采"就是要看见的问题。
 - **服务停用 / 服务级采集开关关闭单独提示**：它是"没日志"最常见的原因，却不在上面五层里。
@@ -2313,7 +2296,7 @@ agent 调用、超时 60s+120s），必然超时并留下部分下发的中间�
 | 轴             | 规则                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **入库** | **改一下即时入库**（这一页没有"保存"按钮）：服务采集总开关（`SetServiceLogCollection`）、逐条采集开关 / 保留档位 / 采集过滤（`SaveServiceLogOverride` 按行 upsert）。改完**立刻回读**页头的"待下发 N 台"**并重拉采集链路**——不回读的话用户改完看不到任何反馈，会以为没保存成功；不重拉链路的话「主机配置」层还停在"一致"的旧结论上，用户会去点「刷新运行态」来顺带刷新它（2026-09-19 现场）。重拉链路只是读库 + 读 ES，**不会**为此去打扰主机 |
-| **生效** | **入库 ≠ 生效**：还要点页头「下发本服务的采集配置」才写到主机上（agent 侧是全量替换，最小单位是主机，见 §8.7）；指纹变了所以待下发计数会立刻变化                                                                                                                                                                                                                                                                                                                    |
+| **生效** | **入库 ≠ 生效**：点「下发本服务的采集配置」只更新本服务片段，写入后等待 Filebeat 热加载（见 §8.7）。 |
 | **只读** | 日志名称 / 路径 / 处理规则跟着**部署模板**走（要改去模板的「路径与文件 → 日志」）；格式认证是**动作**不是配置，走每行的「发起认证」弹窗                                                                                                                                                                                                                                                                                                                        |
 
 **这一页每个可写控件都先确认、确认后才入库**（2026-09-19，统一成一套节奏）：

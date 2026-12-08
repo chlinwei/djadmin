@@ -153,21 +153,21 @@ func renderAuditArchiveInputs(spool string, state *archiveState) string {
 }
 
 type ruleAuditArchive struct {
-	root, inputs   string
-	logPath        func() (string, error)
-	validateMain   func(context.Context, string) error
-	openStore      func(string, bool) (*os.File, error)
-	openInputs     func(string) (*os.File, error)
-	openSource     func(string) (*os.File, error)
-	source         *os.File
-	sourceID       auditFileID
-	sourcePath     string
-	verifiedOutput string
-	nextRotation   time.Time
+	root, inputs, businessInputs string
+	logPath                      func() (string, error)
+	validateMain                 func(context.Context, string) error
+	openStore                    func(string, bool) (*os.File, error)
+	openInputs                   func(string) (*os.File, error)
+	openSource                   func(string) (*os.File, error)
+	source                       *os.File
+	sourceID                     auditFileID
+	sourcePath                   string
+	verifiedOutput               string
+	nextRotation                 time.Time
 }
 
 var linuxRuleArchive = ruleAuditArchive{
-	root: archiveRoot, inputs: filebeatInputsDir, logPath: readConfiguredAuditLog, validateMain: checkArchiveFilebeat,
+	root: archiveRoot, inputs: filebeatAuditDir, businessInputs: filebeatInputsDir, logPath: readConfiguredAuditLog, validateMain: checkArchiveFilebeat,
 	openStore: openArchiveStore, openInputs: openAuditDirectory, openSource: openArchiveSource,
 }
 
@@ -308,6 +308,9 @@ func checkArchiveFilebeat(ctx context.Context, output string) error {
 		return fmt.Errorf("read Filebeat main configuration: %w", err)
 	}
 	if err := checkArchiveFilebeatSettings(config, output); err != nil {
+		return err
+	}
+	if err := checkFilebeatInputLayout(filebeatInputsGlob); err != nil {
 		return err
 	}
 	if err := checkArchiveFilebeatService(ctx, runAuditCommand); err != nil {
@@ -453,31 +456,27 @@ func sameArchiveRoutes(a, b map[string]archiveRoute) bool {
 }
 
 func (a *ruleAuditArchive) checkInputs(ctx context.Context, content string) error {
-	dir, err := a.openInputs(a.inputs)
+	file := filebeatConfigFile{Path: filepath.Join(a.inputs, ruleAuditArchiveInput), Content: content}
+	dir, err := a.openInputs(a.businessInputs)
 	if errors.Is(err, os.ErrNotExist) {
-		// Bootstrap only the input directory under the verified Filebeat
-		// config directory; reopen it with the same no-follow checks.
-		parent, openErr := a.openInputs(filepath.Dir(a.inputs))
-		if openErr != nil {
-			return openErr
-		}
-		defer parent.Close()
-		if err := archiveMkdir(parent, filepath.Base(a.inputs), 0o755); err != nil {
-			return fmt.Errorf("create Filebeat input directory: %w", err)
-		}
-		dir, err = a.openInputs(a.inputs)
+		_, err := checkFilebeatPathsWithArchive(ctx, []filebeatConfigFile{file}, a.root)
+		return err
 	}
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	file := filebeatConfigFile{Path: filepath.Join(a.inputs, ruleAuditArchiveInput), Content: content}
 	// Skip only the audit fragments being replaced; the SSH archive, if
 	// present, is owned by a different action and must take part in the check.
-	return checkArchiveInputConflicts(ctx, dir, file, a.root, isAuditArchiveInput)
+	if _, err := readArchiveTrusted(dir, ruleAuditArchiveInput, maxFilebeatConfigBytes, false); err == nil {
+		return errors.New("remove the old Linux rule audit fragment from inputs.d before enabling its replacement")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect old Linux rule audit input: %w", err)
+	}
+	return checkArchiveInputConflicts(ctx, dir, []filebeatConfigFile{file}, a.root, isAuditArchiveInput)
 }
 
-func checkArchiveInputConflicts(ctx context.Context, dir *os.File, file filebeatConfigFile, spool string, skip func(string) bool) error {
+func checkArchiveInputConflicts(ctx context.Context, dir *os.File, files []filebeatConfigFile, spool string, skip func(string) bool) error {
 	entries, err := dir.ReadDir(maxFilebeatCheckInputs + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
@@ -485,8 +484,10 @@ func checkArchiveInputConflicts(ctx context.Context, dir *os.File, file filebeat
 	if len(entries) > maxFilebeatCheckInputs {
 		return errors.New("Filebeat input directory exceeds inspection limit")
 	}
-	files := []filebeatConfigFile{file}
-	remaining := maxFilebeatConfigBytes - len(file.Content)
+	remaining := maxFilebeatConfigBytes
+	for _, file := range files {
+		remaining -= len(file.Content)
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".yml") || skip(name) || entry.IsDir() {
@@ -497,14 +498,14 @@ func checkArchiveInputConflicts(ctx context.Context, dir *os.File, file filebeat
 			return fmt.Errorf("inspect existing Filebeat input %q: %w", name, err)
 		}
 		remaining -= len(raw)
-		files = append(files, filebeatConfigFile{Path: filepath.Join(filepath.Dir(file.Path), name), Content: string(raw)})
+		files = append(files, filebeatConfigFile{Path: filepath.Join(dir.Name(), name), Content: string(raw)})
 	}
 	_, err = checkFilebeatPathsWithArchive(ctx, files, spool)
 	return err
 }
 
 func (a *ruleAuditArchive) removeLegacyInput() error {
-	dir, err := a.openInputs(a.inputs)
+	dir, err := a.openInputs(a.businessInputs)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -530,17 +531,30 @@ func (a *ruleAuditArchive) applyInput(ctx context.Context, content string) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if content == "" {
+		if err := a.removeLegacyInput(); err != nil {
+			return err
+		}
+	}
 	dir, err := a.openInputs(a.inputs)
-	if errors.Is(err, os.ErrNotExist) && content == "" {
-		return nil
+	if errors.Is(err, os.ErrNotExist) {
+		if content == "" {
+			return nil
+		}
+		parent, openErr := a.openInputs(filepath.Dir(a.inputs))
+		if openErr != nil {
+			return openErr
+		}
+		defer parent.Close()
+		if err := archiveMkdir(parent, filepath.Base(a.inputs), 0o755); err != nil {
+			return fmt.Errorf("create Filebeat audit input directory: %w", err)
+		}
+		dir, err = a.openInputs(a.inputs)
 	}
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	if err := removeArchiveInput(dir, auditArchiveInput); err != nil {
-		return err
-	}
 	if content == "" {
 		return removeArchiveInput(dir, ruleAuditArchiveInput)
 	}

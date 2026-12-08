@@ -7,6 +7,7 @@ package logcollect
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"time"
 
 	"autoadmin/internal/platform/database"
@@ -19,8 +20,8 @@ func expectCreatedConflictService(mock sqlmock.Sqlmock, id int64) {
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
 }
 
-func expectCreatedBatchRow(mock sqlmock.Sqlmock, query string, id int64) {
-	mock.ExpectQuery(query).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
+func expectCreatedBatchRow(mock sqlmock.Sqlmock, query string, id int64, args ...driver.Value) {
+	mock.ExpectQuery(query).WithArgs(args...).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
 }
 
 // openSmokeDatabase 连真库（冒烟用例用；未设 DSN 时调用方自行 t.Skip）。

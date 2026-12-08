@@ -48,7 +48,7 @@
           </div>
           <a-modal v-model:open="scopeApplyOpen" title="确认下发差异采集配置" ok-text="确认下发" cancel-text="取消" :confirm-loading="applying" :ok-button-props="{ disabled: !scopeApplyTargets.length }" centered @ok="applyScope">
             <p>{{ scopeApplyTitle }}：{{ scopeApplyServices.length }} 个服务，{{ scopeApplyTargets.length }} 台待下发主机。</p>
-            <a-alert type="warning" show-icon message="按主机全量下发，共享主机上其他服务尚未下发的配置也会同时生效。" />
+            <a-alert type="warning" show-icon message="按主机全量对账业务片段，共享主机上的其他业务变更也会生效；不改主配置，不重启 Filebeat。" />
             <ul><li v-for="item in scopeApplyServices" :key="item.id">{{ item.name }}</li></ul>
             <ul><li v-for="host in scopeApplyTargets" :key="host.target_id">{{ hostLabel(host) }}</li></ul>
             <a-alert v-if="scopeApplyUnmanaged.length" type="warning" show-icon message="以下主机未纳管，本次不会下发。" />
@@ -117,9 +117,7 @@
                 :message="chainServiceStopReason"
               />
             </div>
-            <!-- 本服务下发区：聚合展示承载主机的配置态，一键对它们全量重下发。
-                 语义是"对承载本服务的主机重新下发"而不是"下发给服务"——agent 侧 apply 会
-                 以本次交付的文件集为全量、删掉未交付的 .yml，所以最小下发单位只能是主机。 -->
+            <!-- 服务入口只对账本服务拥有的片段，不触碰同机其他服务。 -->
             <div class="apply-bar">
               <div class="apply-left">
                 <!-- 服务级采集总开关：与逻辑服务编辑弹窗同一个字段、同一句提示。
@@ -183,7 +181,9 @@
               type="warning"
               show-icon
               class="apply-unmanaged"
-              message="服务采集总开关已关闭：该服务下所有日志都不会被采集，下面逐条的采集开关不生效。"
+              :message="applyState?.summary?.drift
+                ? '服务采集总开关已关闭，逐条的采集开关不生效。停采设置待下发；下发后 Filebeat 将热加载。'
+                : '服务采集总开关已关闭，逐条的采集开关不生效。'"
             />
             <a-alert v-if="applyUnmanagedText" type="warning" show-icon class="apply-unmanaged" :message="applyUnmanagedText" />
             <div v-if="applyJob" class="apply-progress">
@@ -196,8 +196,10 @@
                 下发作业 #{{ applyJob.id }}：共 {{ applyJob.total_count }} 台，成功 {{ applyJob.success_count }}，
                 失败 {{ applyJob.failed_count }}，待处理 {{ applyJob.pending_count }}。
                 <span v-if="!applyJob.is_running">{{ applyJob.message || '作业已结束' }}</span>
+                <span v-if="!applyJob.is_running && applyJob.success_count">成功主机的配置已落盘，由 Filebeat 热加载。</span>
               </div>
               <a-alert v-if="applyFailureText" type="error" show-icon message="下发失败详情" class="apply-failure-details" :description="applyFailureText" />
+              <FilebeatMainConfigLink v-if="applyFailureText" />
             </div>
             <!-- 批量操作栏：勾选日志后出现。日志定义多了以后"逐行点开关/档位/过滤"是主要的体力活，
                  这里让同一件事一次作用到勾选的多行上；每一行提交的仍是它自己的完整覆盖值
@@ -968,11 +970,13 @@
 
 <script setup>
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
+import FilebeatMainConfigLink from '@/components/FilebeatMainConfigLink.vue'
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { checkPermission } from '@/directives/permission/permission'
 // 服务配置仍由资产域管理；下发是日志采集执行，两者授权不能相互代替。
 const canEditConfig = computed(() => checkPermission('assets:applications:update'))
-const canApply = computed(() => checkPermission('monitor:view') && checkPermission('monitor:log_collect:view') && checkPermission('monitor:log_collect:execute'))
+const canViewFilebeat = computed(() => checkPermission('monitor:view') && checkPermission('monitor:log_collect:view'))
+const canApply = computed(() => canViewFilebeat.value && checkPermission('monitor:log_collect:execute'))
 import { message } from 'ant-design-vue'
 import { ReloadOutlined, SearchOutlined, CloseOutlined, CloudUploadOutlined } from '@ant-design/icons-vue'
 import { PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue'
@@ -1378,8 +1382,7 @@ const applySummaryText = computed(() => {
 })
 const applyButtonTooltip = computed(() => {
   if (!applyManagedCount.value) return '没有已纳管的承载主机可下发；先到「日志采集」页把主机纳管。'
-  return '对承载本服务的全部已纳管主机重下发采集配置。会连带重算这些主机上其他服务的配置（内容等价，'
-    + '除非它们本来就有未下发的改动）；配置未变化的主机会被自动跳过。'
+  return '仅更新承载主机上属于本服务的采集片段；不改主配置、不重启 Filebeat。'
 })
 const applyJobPercent = computed(() => {
   const job = applyJob.value
@@ -2114,10 +2117,21 @@ async function toggleServiceCollect(checked) {
 }
 
 async function applyService() {
-  if (!canApply.value) return
+  if (!canApply.value || applying.value || !serviceId.value) return
+  const id = serviceId.value
+  const hosts = applyState.value?.hosts || []
   applying.value = true
   try {
-    const response = await applyLogTargetsForService(serviceId.value)
+    const confirmed = await openDeleteConfirm({
+      title: '确认下发本服务的采集配置？',
+      okText: '确认下发',
+      summary: serviceCollectEnabled.value === false
+        ? `${hosts.length} 台纳管主机将清理本服务的采集片段，不会重启 Filebeat。`
+        : `${hosts.length} 台纳管主机将对账本服务的采集片段，不会重启 Filebeat。`,
+      items: hosts.map(hostLabel),
+    })
+    if (!confirmed || serviceId.value !== id || !canApply.value) return
+    const response = await applyLogTargetsForService(id)
     const data = response?.data?.data || {}
     const jobId = data.job?.id || data.job?.job_id
     message.success(`已创建下发作业，共 ${data.target_total ?? 0} 台主机`)
@@ -2202,9 +2216,6 @@ function startApplyPolling(jobId) {
         // 作业结束后配置态会变（原来待下发的变成已同步），刷一次聚合；链路里的"主机配置"
         // 与"数据写入"两层也都跟着变，一起刷掉，免得留在旧结论上。
         await Promise.all([loadApplyState(), loadChain()])
-        // 下发会重启 Filebeat：**重启后的进程态谁都不知道**，这里立刻查一次。
-        // 以前要人再点一次「刷新运行态」（2026-09-19 现场："每次修改了东西都要手动刷新"）。
-        await refreshChainRuntime()
         return
       }
     } catch {

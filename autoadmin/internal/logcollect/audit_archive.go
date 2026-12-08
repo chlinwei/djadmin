@@ -28,6 +28,8 @@ var auditArchiveKey = regexp.MustCompile(`^dj[0-9a-f]{24}$`)
 var auditArchiveStreamName = regexp.MustCompile(`^[a-z0-9]+(?:-{1,2}[a-z0-9]+)*$`)
 var auditArchiveEventID = regexp.MustCompile(`^[0-9]{1,14}\.[0-9]{3}:[0-9]{1,20}$`)
 
+const auditArchiveMaxRange = 366 * 24 * time.Hour // Include a full past year across leap day.
+
 func isAuditArchiveStream(prefix, name string) bool {
 	return strings.HasPrefix(name, prefix+"-host-audit-")
 }
@@ -354,10 +356,14 @@ func (handler *Handler) AuditArchiveEvents(c *gin.Context) {
 	from, first := time.Parse(time.RFC3339, c.Query("from"))
 	to, last := time.Parse(time.RFC3339, c.Query("to"))
 	combined := len(keys) != 0
-	if id < 1 || first != nil || last != nil || !to.After(from) || to.Sub(from) > 24*time.Hour ||
+	if id < 1 || first != nil || last != nil || !to.After(from) ||
 		(combined && (hasKey || event != "" || !validCombinedAuditKeys(keys))) ||
 		(!combined && !auditArchiveKey.MatchString(key)) {
 		response.Error(c, apperror.ErrInvalidRequest)
+		return
+	}
+	if to.Sub(from) > auditArchiveMaxRange {
+		response.Error(c, apperror.New(400, "归档审计日志查询范围不得超过 366 天"))
 		return
 	}
 	ctx := c.Request.Context()

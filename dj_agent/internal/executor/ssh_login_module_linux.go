@@ -3,7 +3,6 @@
 package executor
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -126,6 +125,12 @@ func configureSSHLoginModule(ctx context.Context, host, stream, output string) e
 	if err := checkArchiveFilebeatSettings(main, output); err != nil {
 		return err
 	}
+	if err := checkSSHLoginModuleLoader(main); err != nil {
+		return err
+	}
+	if err := checkFilebeatInputLayout(filebeatInputsGlob); err != nil {
+		return err
+	}
 	if err := checkArchiveFilebeatService(ctx, runAuditCommand); err != nil {
 		return err
 	}
@@ -150,6 +155,19 @@ func configureSSHLoginModule(ctx context.Context, host, stream, output string) e
 	if !found {
 		return errors.New("SSH login module requires /var/log/auth.log or /var/log/secure")
 	}
+	files := []filebeatConfigFile{sshLoginConflictInput(filebeatInputsDir)}
+	auditDir, err := openAuditDirectory(filebeatAuditDir)
+	if err == nil {
+		raw, readErr := readArchiveTrusted(auditDir, ruleAuditArchiveInput, maxFilebeatConfigBytes, false)
+		auditDir.Close()
+		if readErr == nil {
+			files = append(files, filebeatConfigFile{Path: filepath.Join(filebeatAuditDir, ruleAuditArchiveInput), Content: string(raw)})
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return readErr
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	inputs, err := openAuditDirectory(filebeatInputsDir)
 	if err == nil {
 		defer inputs.Close()
@@ -158,17 +176,23 @@ func configureSSHLoginModule(ctx context.Context, host, stream, output string) e
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := checkArchiveInputConflicts(ctx, inputs, sshLoginConflictInput(filebeatInputsDir), archiveRoot, func(string) bool { return false }); err != nil {
+		if err := checkArchiveInputConflicts(ctx, inputs, files, archiveRoot, func(string) bool { return false }); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	} else if _, err := checkFilebeatPathsWithArchive(ctx, files, archiveRoot); err != nil {
+		return err
 	}
-	nextMain, err := withSSHLoginModuleLoader(main)
+	if err := archiveMkdir(parent, filepath.Base(filebeatAuditDir), 0o755); err != nil {
+		return err
+	}
+	auditDir, err = openAuditDirectory(filebeatAuditDir)
 	if err != nil {
 		return err
 	}
-	if err := archiveMkdir(parent, filepath.Base(sshLoginModuleDir), 0o755); err != nil {
+	defer auditDir.Close()
+	if err := archiveMkdir(auditDir, filepath.Base(sshLoginModuleDir), 0o755); err != nil {
 		return err
 	}
 	module, err := openAuditDirectory(sshLoginModuleDir)
@@ -176,48 +200,14 @@ func configureSSHLoginModule(ctx context.Context, host, stream, output string) e
 		return err
 	}
 	defer module.Close()
-	oldModule, err := readArchiveTrusted(module, sshLoginArchiveInput, maxFilebeatConfigBytes, false)
+	_, err = readArchiveTrusted(module, sshLoginArchiveInput, maxFilebeatConfigBytes, false)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	content := []byte(renderSSHLoginModule(host, stream))
-	if err := archiveAtomicWrite(module, sshLoginArchiveInput, content, false); err != nil {
-		return err
-	}
-	if bytes.Equal(main, nextMain) {
-		return nil
-	}
-	restoreModule := func() error {
-		if oldModule == nil {
-			return removeArchiveInput(module, sshLoginArchiveInput)
-		}
-		return archiveAtomicWrite(module, sshLoginArchiveInput, oldModule, false)
-	}
-	if err := archiveAtomicWrite(parent, mainName, nextMain, false); err != nil {
-		return errors.Join(err, restoreModule())
-	}
-	rollback := func() error {
-		return errors.Join(restoreModule(), archiveAtomicWrite(parent, mainName, main, false))
-	}
-	// Validate the configuration that will actually be restarted, not the old
-	// configuration as well: Filebeat startup probes can consume most of the job budget.
-	if err := validateFilebeatConfig(ctx, filebeatMainConfigPath); err != nil {
-		return errors.Join(fmt.Errorf("Filebeat module configuration failed validation: %w", err), rollback())
-	}
-	if err := exec.CommandContext(ctx, "systemctl", "restart", "filebeat.service").Run(); err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		restoreErr := rollback()
-		recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		recoverErr := exec.CommandContext(recoverCtx, "systemctl", "restart", "filebeat.service").Run()
-		return errors.Join(fmt.Errorf("restart Filebeat for module loader: %w", err), restoreErr, recoverErr)
-	}
-	return nil
+	return archiveAtomicWrite(module, sshLoginArchiveInput, []byte(renderSSHLoginModule(host, stream)), false)
 }
 
 func checkArchiveFilebeatSettings(config []byte, output string) error {
@@ -234,32 +224,32 @@ func checkArchiveFilebeatSettings(config []byte, output string) error {
 	if err := yaml.Unmarshal(config, &main); err != nil {
 		return errors.New("Filebeat main configuration is not valid YAML or has invalid settings types")
 	}
-	if !main.Inputs.Enabled || !main.Inputs.Reload ||
-		main.Inputs.Path != filebeatInputsDir+"/*.yml" || len(main.Output.Hosts) != 1 || main.Output.Hosts[0] != output {
+	if !main.Inputs.Enabled || !main.Inputs.Reload || len(main.Output.Hosts) != 1 || main.Output.Hosts[0] != output {
 		return errors.New("Filebeat input reload is disabled or its Elasticsearch output differs")
+	}
+	if main.Inputs.Path != filebeatInputsGlob {
+		return errors.New("请先在「日志管理 → 日志采集」重新下发 Filebeat 配置，启用 audits.d 输入热加载")
 	}
 	return nil
 }
 
-func withSSHLoginModuleLoader(main []byte) ([]byte, error) {
+func checkSSHLoginModuleLoader(main []byte) error {
 	var config map[string]any
 	if err := yaml.Unmarshal(main, &config); err != nil {
-		return nil, err
+		return errors.New("Filebeat main configuration is not valid YAML")
 	}
 	for key := range config {
 		if key == "filebeat" || key == "filebeat.config" || strings.HasPrefix(key, "filebeat.modules") ||
 			strings.HasPrefix(key, "filebeat.config.modules.") {
-			return nil, errors.New("existing Filebeat module configuration is unmanaged")
+			return errors.New("existing Filebeat module configuration is unmanaged")
 		}
 	}
-	if config["filebeat.config.modules"] != nil {
-		settings, ok := config["filebeat.config.modules"].(map[string]any)
-		if ok && settings["path"] == sshLoginModuleDir+"/*.yml" && settings["reload.enabled"] == true {
-			return main, nil
-		}
-		return nil, errors.New("existing Filebeat module loader is unmanaged")
+	settings, ok := config["filebeat.config.modules"].(map[string]any)
+	if ok && len(settings) == 3 && settings["path"] == sshLoginModuleDir+"/*.yml" &&
+		settings["reload.enabled"] == true && settings["reload.period"] == "10s" {
+		return nil
 	}
-	return []byte(strings.TrimRight(string(main), "\r\n") + "\n" + renderSSHLoginModuleLoader()), nil
+	return errors.New("请先在「日志管理 → 日志采集」下发 Filebeat 主配置，启用 SSH 登录模块热加载")
 }
 
 func removeLegacySSHLoginInput() error {

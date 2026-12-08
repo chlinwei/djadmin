@@ -961,6 +961,7 @@ type MonitorLogBatchJob struct {
 	UpdateTime        time.Time      `json:"update_time"`
 	Remark            sql.NullString `json:"remark"`
 	Action            string         `json:"action"`
+	ServiceID         sql.NullInt64  `json:"service_id"`
 	Status            string         `json:"status"`
 	TotalCount        int32          `json:"total_count"`
 	SuccessCount      int32          `json:"success_count"`

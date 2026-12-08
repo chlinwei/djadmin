@@ -485,7 +485,7 @@ type Querier interface {
 	GetActiveAgentPackage(ctx context.Context) (GetActiveAgentPackageRow, error)
 	GetActiveAgentPackageFile(ctx context.Context) (string, error)
 	// 页面上挂着的"进行中的批量作业"（刷新页面后仍能接着看进度）。
-	GetActiveLogBatchJobByAction(ctx context.Context, action string) (GetActiveLogBatchJobByActionRow, error)
+	GetActiveLogBatchJobByAction(ctx context.Context, arg GetActiveLogBatchJobByActionParams) (GetActiveLogBatchJobByActionRow, error)
 	GetActiveManagedAlertRelease(ctx context.Context) (GetActiveManagedAlertReleaseRow, error)
 	GetAgentInstallPlaybook(ctx context.Context, category string) (string, error)
 	GetAgentPackage(ctx context.Context, id uint64) (GetAgentPackageRow, error)
@@ -612,6 +612,7 @@ type Querier interface {
 	// 库里只落指纹、不落内容，真正的差异内容必须读主机上的 inputs.d（见 log_config_diff.go），
 	// 而"这台机器当前处于哪个版本"由这两列回答。
 	GetLogTargetFingerprints(ctx context.Context, id int64) (GetLogTargetFingerprintsRow, error)
+	GetLogTargetFingerprintsForUpdate(ctx context.Context, id int64) (GetLogTargetFingerprintsForUpdateRow, error)
 	// ---- P2-3：日志采集目标（monitor_log_collection_target）的运维写路径 ----
 	// 原实现有两处运行时拼 SQL：① Filebeat 软件包按"安装/卸载"拼 playbook 列名；
 	// ② 时间差用 TIMESTAMPDIFF(MICROSECOND,…)/1000000。前者按角色分派成两条显式语句，
@@ -1112,9 +1113,10 @@ type Querier interface {
 	MarkLogBatchJobItemRunning(ctx context.Context, arg MarkLogBatchJobItemRunningParams) error
 	// 指纹未变时的"只刷新下发时间"路径。
 	MarkLogTargetConfigApplied(ctx context.Context, arg MarkLogTargetConfigAppliedParams) error
-	// 指纹变化并下发成功后：记下发时间与指纹。
+	// 整机业务片段下发成功后：记下发时间与指纹，不改变 Filebeat 运行状态。
 	MarkLogTargetConfigSynced(ctx context.Context, arg MarkLogTargetConfigSyncedParams) error
 	MarkLogTargetInstallPending(ctx context.Context, arg MarkLogTargetInstallPendingParams) error
+	MarkLogTargetMainConfigRestarted(ctx context.Context, arg MarkLogTargetMainConfigRestartedParams) error
 	MarkMaintenanceDecision(ctx context.Context, arg MarkMaintenanceDecisionParams) error
 	MarkTargetInstallPending(ctx context.Context, arg MarkTargetInstallPendingParams) error
 	MaxBaselineCategorySort(ctx context.Context, baselineID int64) (int64, error)
@@ -1222,6 +1224,7 @@ type Querier interface {
 	UpdateLogProcessingRule(ctx context.Context, arg UpdateLogProcessingRuleParams) (int64, error)
 	UpdateLogRetentionTier(ctx context.Context, arg UpdateLogRetentionTierParams) (int64, error)
 	UpdateLogRetentionTierEnabled(ctx context.Context, arg UpdateLogRetentionTierEnabledParams) error
+	UpdateLogTargetScopedFingerprints(ctx context.Context, arg UpdateLogTargetScopedFingerprintsParams) error
 	UpdateManagedAlertDraft(ctx context.Context, rules json.RawMessage) error
 	UpdateMenu(ctx context.Context, arg UpdateMenuParams) error
 	UpdateMonitorTargetPatch(ctx context.Context, arg UpdateMonitorTargetPatchParams) error

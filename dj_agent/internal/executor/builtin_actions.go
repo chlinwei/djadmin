@@ -29,7 +29,9 @@ const (
 	actionCheckExporterStatus      = "check_exporter_status"
 	actionCheckApplicationBaseline = "check_application_baseline"
 	actionControlApplication       = "control_application"
-	actionApplyFilebeatConfig      = "apply_filebeat_config"
+	actionInspectFilebeatMain      = "inspect_filebeat_main_config"
+	actionApplyFilebeatMain        = "apply_filebeat_main_config"
+	actionApplyFilebeatInputs      = "apply_filebeat_inputs"
 	actionConfigureAuditArchive    = "configure_rule_audit_archive"
 	actionConfigureSSHLoginArchive = "configure_ssh_login_archive"
 	actionCheckFilebeatPaths       = "check_filebeat_paths"
@@ -41,14 +43,18 @@ const (
 const (
 	filebeatMainConfigPath = "/etc/filebeat/filebeat.yml"
 	filebeatInputsDir      = "/etc/filebeat/inputs.d"
-	filebeatDataDir        = "/opt/filebeat/data"
-	auditArchiveInput      = "djadmin-linux-audit.yml"
-	ruleAuditArchiveInput  = "djadmin-linux-rule-audit.yml"
-	sshLoginArchiveInput   = "djadmin-ssh-login.yml"
-	sshLoginModuleDir      = "/etc/filebeat/djadmin-modules.d"
-	sshLoginArchiveID      = "djadmin-ssh-login"
-	sshLoginArchiveRoot    = "/var/lib/dj-agent/ssh-login-archive"
-	archiveRoot            = "/var/lib/dj-agent/audit-archive"
+	filebeatAuditDir       = "/etc/filebeat/audits.d"
+	// Filebeat 8.13 accepts one filepath.Glob for inputs, without brace alternation.
+	// Scan the roots of inputs.d and audits.d; SSH modules live below the latter.
+	filebeatInputsGlob    = "/etc/filebeat/[ai][nu][dp][iu]ts.d/*.yml"
+	filebeatDataDir       = "/opt/filebeat/data"
+	auditArchiveInput     = "djadmin-linux-audit.yml"
+	ruleAuditArchiveInput = "djadmin-linux-rule-audit.yml"
+	sshLoginArchiveInput  = "djadmin-ssh-login.yml"
+	sshLoginModuleDir     = filebeatAuditDir + "/modules"
+	sshLoginArchiveID     = "djadmin-ssh-login"
+	sshLoginArchiveRoot   = "/var/lib/dj-agent/ssh-login-archive"
+	archiveRoot           = "/var/lib/dj-agent/audit-archive"
 	// 官方便携 tar.gz 解压后的二进制路径；PATH 里没有时兜底用它做 test config。
 	filebeatBinaryPath = "/opt/filebeat/filebeat"
 )
@@ -72,6 +78,18 @@ const (
 // runBuiltinAction 分发并执行内置操作
 func (e *Executor) runBuiltinAction(ctx context.Context, job protocol.Job) (protocol.JobResult, bool) {
 	switch strings.TrimSpace(job.Action) {
+	case actionInspectFilebeatMain, actionApplyFilebeatMain, actionApplyFilebeatInputs:
+		if job.Type != protocol.TaskTypeCustom || job.Command != "" || len(job.Args) != 0 || job.WorkDir != "" || len(job.Env) != 0 {
+			return failedJobResult(job, time.Now(), errors.New("Filebeat configuration actions require a custom request without a command")), true
+		}
+		switch strings.TrimSpace(job.Action) {
+		case actionInspectFilebeatMain:
+			return inspectFilebeatMainAt(job, filebeatMainConfigPath), true
+		case actionApplyFilebeatMain:
+			return applyFilebeatMainAt(ctx, job, filebeatMainConfigPath, filebeatInputsDir), true
+		default:
+			return applyFilebeatInputsAt(ctx, job, filebeatMainConfigPath, filebeatInputsDir), true
+		}
 	case actionGetAgentVersion:
 		return e.getAgentVersion(ctx, job), true
 	case actionGetHostInfo:
@@ -90,8 +108,6 @@ func (e *Executor) runBuiltinAction(ctx context.Context, job protocol.Job) (prot
 		return e.checkApplicationBaseline(ctx, job), true
 	case actionControlApplication:
 		return e.controlApplication(ctx, job), true
-	case actionApplyFilebeatConfig:
-		return e.applyFilebeatConfig(ctx, job), true
 	case actionConfigureAuditArchive:
 		return configureAuditArchive(ctx, job), true
 	case actionConfigureSSHLoginArchive:
@@ -181,7 +197,7 @@ func renderFilebeatMainConfig(url, username, password, verification string) stri
 		"filebeat.inputs: []",
 		"filebeat.config.inputs:",
 		"  enabled: true",
-		"  path: " + filebeatInputsDir + "/*.yml",
+		"  path: " + filebeatInputsGlob,
 		"  reload.enabled: true",
 		"  reload.period: 10s",
 		"output.elasticsearch:",
@@ -190,170 +206,36 @@ func renderFilebeatMainConfig(url, username, password, verification string) stri
 		"  password: " + yamlQuote(password),
 		"  ssl.verification_mode: " + verification,
 		"",
-	}, "\n")
+	}, "\n") + renderSSHLoginModuleLoader()
 }
 
 func renderSSHLoginModuleLoader() string {
 	return "filebeat.config.modules:\n  path: " + sshLoginModuleDir + "/*.yml\n  reload.enabled: true\n  reload.period: 10s\n"
 }
 
-// applyFilebeatConfig 写入 backend 渲染好的 inputs.d/*.yml；目录由 backend 全量托管，
-// 不在本次清单内的 *.yml 视为遗留片段删除。有变化则校验并重启 Filebeat。
-// 主配置与片段在同一动作内更新；实际文件检查必须先于任何写入/清理/重启。
-func (e *Executor) applyFilebeatConfig(ctx context.Context, job protocol.Job) protocol.JobResult {
-	return e.applyFilebeatConfigAt(ctx, job, filebeatMainConfigPath, filebeatInputsDir)
-}
-
-func (e *Executor) applyFilebeatConfigAt(ctx context.Context, job protocol.Job, mainPath, inputsDir string) protocol.JobResult {
-	filebeatConfigMu.Lock()
-	defer filebeatConfigMu.Unlock()
-	started := time.Now()
-	revocations, err := loadLogRevocations(inputsDir)
+func checkFilebeatInputLayout(glob string) error {
+	dirs, err := filepath.Glob(filepath.Dir(glob))
 	if err != nil {
-		return failedJobResult(job, started, err)
+		return err
 	}
-	files, err := decodeFilebeatFiles(job.Params, inputsDir)
-	if err != nil {
-		return failedJobResult(job, started, err)
-	}
-	receipt, err := checkFilebeatPaths(ctx, files)
-	if err != nil {
-		return failedJobResult(job, started, err)
-	}
-	output, ok := job.Params["output"].(map[string]any)
-	if !ok {
-		return failedJobResult(job, started, fmt.Errorf("output is required"))
-	}
-	url, urlOK := output["url"].(string)
-	username, usernameOK := output["username"].(string)
-	password, passwordOK := output["password"].(string)
-	verifyTLS, tlsOK := output["verify_tls"].(bool)
-	if !urlOK || strings.TrimSpace(url) == "" || !usernameOK || !passwordOK || !tlsOK {
-		return failedJobResult(job, started, fmt.Errorf("invalid Filebeat output"))
-	}
-	changed := []string{}
-	removed := []string{}
-	delivered := map[string]bool{}
-	// 先完整检查撤销归属，不能写了一部分片段后才发现另一片段身份错误。
-	applicable := make([]filebeatConfigFile, 0, len(files))
-	for _, file := range files {
-		revoked, err := revokedManagedLogFile(file.Path, []byte(file.Content), revocations)
-		if err != nil {
-			return failedJobResult(job, started, err)
-		}
-		if !revoked {
-			applicable = append(applicable, file)
-		}
-	}
-	verification := "none"
-	if verifyTLS {
-		verification = "full"
-	}
-	mainConfig := []byte(renderFilebeatMainConfig(url, username, password, verification))
-	// Audit routes are tied to the current output. An ordinary reconciliation
-	// must not redirect them to a different cluster or overwrite their input.
-	protected := append([]filebeatConfigFile(nil), applicable...)
-	sshLoginActive := false
-	for _, name := range []string{auditArchiveInput, ruleAuditArchiveInput, sshLoginArchiveInput} {
-		archivePath := filepath.Join(inputsDir, name)
-		if _, err := os.Lstat(archivePath); errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return failedJobResult(job, started, err)
-		}
-		archive, err := os.ReadFile(archivePath)
-		if err != nil {
-			return failedJobResult(job, started, err)
-		}
-		protected = append(protected, filebeatConfigFile{Path: archivePath, Content: string(archive)})
-		sshLoginActive = sshLoginActive || name == sshLoginArchiveInput
-	}
-	archiveActive := len(protected) != len(applicable)
-	if inputsDir == filebeatInputsDir {
-		configured, err := hasConfiguredRuleAuditArchive()
-		if err != nil && !archiveActive {
-			return failedJobResult(job, started, fmt.Errorf("check audit archive output ownership: %w", err))
-		}
-		archiveActive = archiveActive || configured
-		configured, err = hasConfiguredSSHLoginArchive()
-		if err != nil {
-			return failedJobResult(job, started, fmt.Errorf("check SSH login archive output ownership: %w", err))
-		}
-		sshLoginActive = sshLoginActive || configured
-		archiveActive = archiveActive || sshLoginActive
-		if configured {
-			protected = append(protected, sshLoginConflictInput(inputsDir))
-		}
-	}
-	current, currentErr := os.ReadFile(mainPath)
-	if currentErr == nil && bytes.HasSuffix(current, []byte(renderSSHLoginModuleLoader())) {
-		mainConfig = append(mainConfig, renderSSHLoginModuleLoader()...)
-	}
-	if archiveActive {
-		if _, err := checkFilebeatPaths(ctx, protected); err != nil {
-			return failedJobResult(job, started, err)
-		}
-		if currentErr != nil || !bytes.Equal(current, mainConfig) {
-			if sshLoginActive {
-				return failedJobResult(job, started, errors.New("请先停止 SSH 登录归档，再修改 Filebeat 主配置"))
+	for _, dir := range dirs {
+		switch filepath.Base(dir) {
+		case filepath.Base(filebeatInputsDir):
+		case filepath.Base(filebeatAuditDir):
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				return fmt.Errorf("inspect Filebeat audit input directory: %w", err)
 			}
-			return failedJobResult(job, started, fmt.Errorf("请先停止 Linux 审计归档，再修改 Filebeat 主配置"))
+			for _, entry := range entries {
+				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".yml") && entry.Name() != ruleAuditArchiveInput {
+					return fmt.Errorf("unexpected Filebeat input %q in %s; only the Linux rule audit input belongs here", entry.Name(), dir)
+				}
+			}
+		default:
+			return fmt.Errorf("unexpected directory %q matches the Filebeat input glob", dir)
 		}
 	}
-	mainChanged, err := writeFileIfChanged(mainPath, mainConfig, 0o600)
-	if err != nil {
-		return failedJobResult(job, started, err)
-	}
-	if mainChanged {
-		changed = append(changed, mainPath)
-	}
-	// 空清单或全部被撤销时也要清理旧 input；输出配置仍保留。
-	if err := os.MkdirAll(inputsDir, 0o755); err != nil {
-		return failedJobResult(job, started, fmt.Errorf("create managed inputs directory %s: %w", inputsDir, err))
-	}
-	for _, file := range applicable {
-		path, content := file.Path, file.Content
-		changedFlag, err := writeFileIfChanged(path, []byte(content), 0o644)
-		if err != nil {
-			return failedJobResult(job, started, fmt.Errorf("write %s: %w", path, err))
-		}
-		delivered[filepath.Base(path)] = true
-		if changedFlag {
-			changed = append(changed, path)
-		}
-	}
-	entries, err := os.ReadDir(inputsDir)
-	if err != nil {
-		return failedJobResult(job, started, fmt.Errorf("read managed inputs directory %s: %w", inputsDir, err))
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".yml") || delivered[name] || isProtectedFilebeatInput(name) {
-			continue
-		}
-		if err := os.Remove(filepath.Join(inputsDir, name)); err != nil {
-			return failedJobResult(job, started, fmt.Errorf("remove stale input %s: %w", name, err))
-		}
-		removed = append(removed, filepath.Join(inputsDir, name))
-	}
-	restart := strings.EqualFold(fmt.Sprint(job.Params["restart"]), "true")
-	restarted := false
-	if restart && (len(changed) > 0 || len(removed) > 0) {
-		if err := validateFilebeatConfig(ctx, mainPath); err != nil {
-			return failedJobResult(job, started, err)
-		}
-		if output, err := exec.CommandContext(ctx, "systemctl", "restart", "filebeat.service").CombinedOutput(); err != nil {
-			return failedJobResult(job, started, fmt.Errorf("Filebeat restart failed: %s", strings.TrimSpace(string(output))))
-		}
-		restarted = true
-	}
-	finished := time.Now()
-	return protocol.JobResult{
-		JobID: job.JobID, Type: job.Type, Action: job.Action, Status: protocol.StatusSuccess,
-		ExitCode: 0, StartedAt: started, FinishedAt: finished,
-		CostMS: finished.Sub(started).Milliseconds(),
-		Data:   map[string]any{"changed_files": changed, "removed_files": removed, "restarted": restarted, "path_check": receipt},
-	}
+	return nil
 }
 
 func sshLoginConflictInput(inputsDir string) filebeatConfigFile {

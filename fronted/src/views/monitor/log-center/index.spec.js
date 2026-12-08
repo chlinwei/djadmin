@@ -1077,7 +1077,7 @@ describe('日志中心（服务树 + 三个 tab）', () => {
 
   // 下发会**重启 Filebeat**，重启后的进程态谁都不知道 → 作业一结束就自动查一次。
   // 这正是"改完还要手动刷新"的那一步：以前作业结束只重拉配置态，运行态还是重启前的旧快照。
-  it('refreshes filebeat status right after the delivery job finishes', async () => {
+  it('does not probe a Filebeat restart after a fragment-only delivery', async () => {
     const { checkLogCollectionStatus } = await import('@/api/monitor')
     const wrapper = await mountPage()
     wrapper.findComponent({ name: 'ServiceTree' }).vm.$emit('select', serviceScope)
@@ -1087,10 +1087,7 @@ describe('日志中心（服务树 + 三个 tab）', () => {
     await wrapper.vm.applyService()
     await flushPromises()
 
-    // 默认夹具里两台"已纳管 + agent 在线"的主机各查一次（未纳管的 target_id 为空，查不了）。
-    expect(checkLogCollectionStatus).toHaveBeenCalledTimes(2)
-    expect(checkLogCollectionStatus).toHaveBeenCalledWith(101)
-    expect(checkLogCollectionStatus).toHaveBeenCalledWith(102)
+    expect(checkLogCollectionStatus).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -1309,13 +1306,18 @@ describe('日志中心（服务树 + 三个 tab）', () => {
 
   it('applies for the whole service and polls the created batch job', async () => {
     const { applyLogTargetsForService, getLogBatchJob } = await import('@/api/monitor')
+    const { openDeleteConfirm } = await import('@/util/deleteConfirm')
     const wrapper = await mountPage()
     wrapper.findComponent({ name: 'ServiceTree' }).vm.$emit('select', serviceScope)
     await flushPromises()
 
+    openDeleteConfirm.mockResolvedValueOnce(false)
+    await wrapper.vm.applyService()
+    expect(applyLogTargetsForService).not.toHaveBeenCalled()
     await wrapper.vm.applyService()
     await flushPromises()
 
+    expect(openDeleteConfirm.mock.calls.at(-1)[0].summary).toContain('不会重启 Filebeat')
     expect(applyLogTargetsForService).toHaveBeenCalledWith(15)
     expect(getLogBatchJob).toHaveBeenCalledWith(77)
     expect(wrapper.vm.applyJob.total_count).toBe(2)

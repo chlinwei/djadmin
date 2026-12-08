@@ -328,6 +328,7 @@ CREATE TABLE `monitor_log_batch_job` (
   `update_time` datetime(6) NOT NULL,
   `remark` longtext,
   `action` varchar(16) NOT NULL,
+  `service_id` bigint DEFAULT NULL,
   `status` varchar(16) NOT NULL,
   `total_count` int NOT NULL,
   `success_count` int NOT NULL,

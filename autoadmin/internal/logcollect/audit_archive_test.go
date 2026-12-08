@@ -198,7 +198,8 @@ func TestCombinedAuditArchivePagePreservesRuleTies(t *testing.T) {
 	const copyStream = "custom-host-audit-other--command-r10"
 	const tie = "1796267494.080:001"
 	stamp := time.UnixMilli(1796267494080).UTC()
-	from, to := stamp.Add(-time.Hour), stamp.Add(time.Hour)
+	to := stamp.Truncate(time.Second).Add(time.Hour)
+	from := to.Add(-366 * 24 * time.Hour)
 	pool, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
@@ -300,9 +301,9 @@ func TestCombinedAuditArchivePagePreservesRuleTies(t *testing.T) {
 		mock.ExpectQuery("ListLinuxAuditArchiveRoutes").WithArgs(8, testAuditArchiveKey).
 			WillReturnRows(sqlmock.NewRows([]string{"cluster_id", "stream", "rule_id"}).AddRow(3, rawStream, 9))
 	}
-	request := func(keys, cursor string, want int) ([]combinedArchiveEvent, string) {
+	request := func(keys, cursor string, want int, start time.Time) ([]combinedArchiveEvent, string) {
 		t.Helper()
-		u := "/hosts/8/archive/events/?from=" + from.Format(time.RFC3339) + "&to=" + to.Format(time.RFC3339) + keys + "&cursor=" + cursor
+		u := "/hosts/8/archive/events/?from=" + start.Format(time.RFC3339Nano) + "&to=" + to.Format(time.RFC3339Nano) + keys + "&cursor=" + cursor
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u, nil))
 		var result struct {
@@ -318,9 +319,10 @@ func TestCombinedAuditArchivePagePreservesRuleTies(t *testing.T) {
 		return result.Data.Events, result.Data.Next
 	}
 	all := "&keys=" + testAuditArchiveKey + "&keys=" + commandKey
+	request(all, "", 400, from.Add(-time.Nanosecond))
 	expectScopes()
 	mock.ExpectQuery("GetLinuxAuditEventRuleType").WithArgs(commandKey, 8, "node").WillReturnError(sql.ErrNoRows)
-	request(all, "", 404)
+	request(all, "", 404, from)
 	var cursor string
 	for i := range 2 {
 		expectScopes()
@@ -334,13 +336,13 @@ func TestCombinedAuditArchivePagePreservesRuleTies(t *testing.T) {
 		if i == 1 {
 			keys = "&keys=" + commandKey + "&keys=" + testAuditArchiveKey
 		}
-		events, next := request(keys, cursor, 200)
+		events, next := request(keys, cursor, 200, from)
 		if i == 0 {
 			if len(events) != 50 || events[49].Key != commandKey || events[49].Command == nil ||
 				events[49].Command.ID != tie || events[49].Summary != nil || next == "" {
 				t.Fatalf("missing structured event at page boundary: %+v", events)
 			}
-			request("&keys="+commandKey, next, 400)
+			request("&keys="+commandKey, next, 400, from)
 		} else if len(events) != 1 || events[0].Key != testAuditArchiveKey || events[0].Summary == nil ||
 			events[0].Summary.ID != tie || events[0].Command != nil || next != "" {
 			t.Fatalf("cross-rule tie was lost or duplicated: %+v", events)

@@ -146,7 +146,7 @@ import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { agentClockLabel, isAgentClockAbnormal } from '@/util/agentClock'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime } from '@/util/timezoneRange'
-import { auditError, auditEventParams, auditMaxRangeMs, auditRangeFormat, auditRuleLabel, isAuditKey,
+import { auditArchiveMaxRangeMs, auditError, auditEventParams, auditMaxRangeMs, auditRangeFormat, auditRuleLabel, isAuditKey,
   ownershipChanges, permissionPresets, ruleTypes, useAuditRead } from './auditState'
 import { canViewHostAuditEvents } from './eventRoute'
 import { queryRuleEvents } from './ruleEvents'
@@ -198,8 +198,9 @@ const rangePresets = shallowRef([])
 const presetEndpoints = new WeakSet()
 function refreshRangePresets(open) {
   if (!open) return
+  const maxRange = eventSource.value === 'archive' ? auditArchiveMaxRangeMs : auditMaxRangeMs
   rangePresets.value = buildUserTimezoneRangePresets(userTimezone.value)
-    .filter(({ value: [start, end] }) => end.diff(start) <= auditMaxRangeMs)
+    .filter(({ value: [start, end] }) => end.diff(start) <= maxRange)
     .map(({ label, value }) => ({ label, value: value.map((endpoint) => endpoint.tz(userTimezone.value)) }))
   for (const { value } of rangePresets.value) {
     for (const endpoint of value) presetEndpoints.add(endpoint)
@@ -320,7 +321,7 @@ function submitRead(page) {
   return read.run(async () => {
     if (props.mode === 'events') {
       const params = page?.params ?? auditEventParams(queryScope(), eventSource.value === 'local' ? 15 : 60, {
-        range: eventRange.value, timezone: userTimezone.value, presetEndpoints,
+        range: eventRange.value, timezone: userTimezone.value, presetEndpoints, archive: eventSource.value === 'archive',
       })
       if (props.allHosts) return queryRuleEvents(props.rule.id, params, eventSource.value === 'archive', page?.previous, signal, props.selectedRuleHost)
       if (eventSource.value !== 'local') {

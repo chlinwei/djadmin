@@ -8,6 +8,7 @@
         <ul class="batch-host-results">
           <li v-for="host in hosts" :key="host.value">{{ host.label }}</li>
         </ul>
+        <FilebeatMainConfigLink v-if="results.some(({ status }) => status === '未确认' || status === '失败')" />
       </a-form-item>
       <a-form-item v-if="!disable" label="保留档位" required>
         <a-select v-model:value="tier" :options="tiers" :loading="loading" :disabled="loading || !tiers.length"
@@ -38,6 +39,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import FilebeatMainConfigLink from '@/components/FilebeatMainConfigLink.vue'
 import { enableLinuxLoginIfNotEnabled, getLinuxLoginSettings, updateLinuxLoginSettings } from '@/api/linuxLogin'
 import { canConfigureLinuxLogin } from '@/util/linuxLoginPermissions'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'

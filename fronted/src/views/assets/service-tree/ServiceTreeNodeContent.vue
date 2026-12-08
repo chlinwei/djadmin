@@ -1,5 +1,6 @@
 <template>
   <section class="node-content">
+    <template v-if="!abnormalOnly">
     <a-breadcrumb class="node-breadcrumb">
       <a-breadcrumb-item v-for="(item, index) in breadcrumbs" :key="index">
         <a v-if="item.scope" href="#" @click.prevent="emit('navigate', item.scope)">{{ item.title }}</a>
@@ -59,7 +60,7 @@
         <div v-for="metric in metrics" :key="metric.label" class="metric-item">
           <span class="metric-label">{{ metric.label }}</span>
           <strong :class="{ 'metric-danger': metric.danger }">
-            <a v-if="metric.label === '异常实例' && metric.value > 0" class="abnormal-count-link" href="#" aria-label="查看异常实例明细" @click.prevent="abnormalDetailsOpen = true">{{ metric.value }}</a>
+            <RouterLink v-if="metric.label === '异常实例' && metric.value > 0 && canViewAbnormalInstances()" class="abnormal-count-link" :to="buildAbnormalInstancesLocation(scope)" aria-label="查看异常实例明细">{{ metric.value }}</RouterLink>
             <template v-else>{{ metric.value }}</template>
           </strong>
         </div>
@@ -255,10 +256,18 @@
 
       <a-empty v-if="!loading && scope.nodeType === 'deployment' && !detail" :image="simpleImage" description="实例不存在或已删除" />
     </a-spin>
-
-    <a-modal v-model:open="abnormalDetailsOpen" :title="`异常实例明细（${abnormalCount}）`" :width="1180" :footer="null" centered destroy-on-close>
+    </template>
+    <a-spin v-else :spinning="loading">
+      <header class="node-content-header">
+        <div>
+          <div class="node-content-kicker">范围：{{ scope.nodeTitle || '全部业务' }}</div>
+          <h2>异常实例明细（{{ abnormalCount }}）</h2>
+        </div>
+      </header>
       <a-alert class="abnormal-details-tip" type="info" show-icon message="异常统计包含“已停止”和“检查失败”，不等同于业务故障。以下为最近一次保存的检查结果，打开明细不会执行状态检查。" />
-      <a-table class="abnormal-details-table" row-key="id" :columns="abnormalColumns" :data-source="abnormalRows" :pagination="{ pageSize: 10, showSizeChanger: false }" :scroll="{ x: 1600 }" size="small" :locale="{ ...tableLocale, emptyText: '当前范围暂无异常实例' }">
+      <a-alert v-if="nodeLoadError" type="error" show-icon message="异常实例加载失败" :description="nodeLoadError" />
+      <a-alert v-else-if="runtimeRefreshError" class="abnormal-details-tip" type="warning" show-icon message="状态读取失败" :description="runtimeRefreshError" />
+      <a-table v-if="!loading && !nodeLoadError" class="abnormal-details-table" row-key="id" :columns="abnormalColumns" :data-source="abnormalRows" :pagination="{ pageSize: 10, showSizeChanger: false }" :scroll="{ x: 1600 }" size="small" :locale="{ ...tableLocale, emptyText: '当前范围暂无异常实例' }">
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'instance_name'">
             <a class="abnormal-instance-link" href="#" @click.prevent="navigateToAbnormalDeployment(record, record.relatedServices[0])">{{ record.instance_name }}</a>
@@ -286,7 +295,7 @@
           </template>
         </template>
       </a-table>
-    </a-modal>
+    </a-spin>
   </section>
 </template>
 
@@ -294,7 +303,7 @@
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import EnabledSwitch from '@/components/EnabledSwitch.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import { Empty, message } from 'ant-design-vue'
 import { RightOutlined } from '@ant-design/icons-vue'
 import { tableLocale } from '@/util/tableStyle'
@@ -313,13 +322,14 @@ import {
   getDeploymentRuntimeSnapshots,
 } from '@/api/assets/application'
 import { getHostById } from '@/api/assets/host'
-import { buildDeploymentWebSSHRoute, buildServiceTreeBreadcrumbs } from './navigation'
+import { buildAbnormalInstancesLocation, buildDeploymentWebSSHRoute, buildServiceTreeBreadcrumbs } from './navigation'
 import { checkPermission } from '@/directives/permission/permission'
-import { canManageTree, canManageService, canViewService, canViewBusiness } from './configPermissions'
+import { canManageTree, canManageService, canViewService, canViewBusiness, canViewAbnormalInstances } from './configPermissions'
 
 const props = defineProps({
   scope: { type: Object, required: true },
   hostSnapshots: { type: Array, default: () => [] },
+  abnormalOnly: Boolean,
 })
 const emit = defineEmits(['navigate', 'edit-business-system', 'delete-business-system', 'edit-service', 'copy-service', 'delete-service'])
 const simpleImage = Empty.PRESENTED_IMAGE_SIMPLE
@@ -347,7 +357,7 @@ const hostDiskColumns = [
   { title: '使用率', key: 'usage', width: 90, align: 'right' },
 ]
 const detail = ref(null)
-const abnormalDetailsOpen = ref(false)
+const nodeLoadError = ref('')
 const descendants = ref([])
 const services = ref([])
 const businessSystems = ref([])
@@ -600,7 +610,6 @@ function navigateToChild(record) {
 }
 
 function navigateToAbnormalDeployment(deployment, service) {
-  abnormalDetailsOpen.value = false
   emit('navigate', {
     nodeType: 'deployment', deploymentId: deployment.id, nodeTitle: deployment.instance_name,
     projectId: service ? service.project : props.scope.projectId,
@@ -706,7 +715,6 @@ function startRuntimeRefresh() {
 
 function stopRuntimeRefresh() {
   viewActive = false
-  abnormalDetailsOpen.value = false
   ++loadSequence
   loading.value = false
   if (runtimeRefreshTimer) clearInterval(runtimeRefreshTimer)
@@ -771,7 +779,7 @@ function openWebSSH(deployment) {
 
 async function loadNode() {
   const sequence = ++loadSequence
-  abnormalDetailsOpen.value = false
+  nodeLoadError.value = ''
   loading.value = true
   rows.value = []
   entity.value = null
@@ -892,7 +900,7 @@ async function loadNode() {
       const [entityResponse, deploymentsResult, logConfigResponse] = await Promise.all([
         getApplicationService(props.scope.applicationServiceId),
         fetchAll(getApplicationDeploymentList, { application_service: props.scope.applicationServiceId }),
-        getApplicationServiceLogConfig(props.scope.applicationServiceId).catch(() => null),
+        props.abnormalOnly ? null : getApplicationServiceLogConfig(props.scope.applicationServiceId).catch(() => null),
       ])
       nextEntity = entityResponse?.data?.data || null
       if (nextEntity?.business_system) {
@@ -925,7 +933,11 @@ async function loadNode() {
     businessSystems.value = nextBusinessSystems
     return true
   } catch (error) {
-    if (sequence === loadSequence) message.error(error?.message || '节点信息加载失败')
+    if (sequence === loadSequence) {
+      const reason = error?.response?.data?.msg || error?.message || '节点信息加载失败'
+      if (props.abnormalOnly) nodeLoadError.value = reason
+      else message.error(reason)
+    }
   } finally {
     if (sequence === loadSequence) loading.value = false
   }

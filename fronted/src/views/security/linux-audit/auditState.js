@@ -56,6 +56,8 @@ export function auditRuleLabel(rule) {
 }
 
 export const auditMaxRangeMs = 24 * 3_600_000
+// A past-year preset can span 366 days when it includes February 29.
+export const auditArchiveMaxRangeMs = 366 * auditMaxRangeMs
 export const auditRangeFormat = 'YYYY-MM-DD HH:mm:ss'
 
 export function auditRulePayload(form) {
@@ -121,7 +123,7 @@ function syscallRuleConfig({ architecture, syscalls, syscallAuid, syscallExe, sy
   return config
 }
 
-export function auditEventParams(scope, defaultMinutes, { range, timezone, presetEndpoints }) {
+export function auditEventParams(scope, defaultMinutes, { range, timezone, presetEndpoints, archive }) {
   if (!scope.key && !scope.keys?.length) throw new Error('请选择审计键')
   if (!range) {
     const now = Date.now()
@@ -146,8 +148,8 @@ export function auditEventParams(scope, defaultMinutes, { range, timezone, prese
     return utc
   })
   const duration = Date.parse(to) - Date.parse(from)
-  if (duration <= 0 || duration > auditMaxRangeMs) {
-    throw new Error('开始时间须早于结束时间，且查询范围不得超过 24 小时')
+  if (duration <= 0 || duration > (archive ? auditArchiveMaxRangeMs : auditMaxRangeMs)) {
+    throw new Error(`开始时间须早于结束时间，且查询范围不得超过 ${archive ? '366 天' : '24 小时'}`)
   }
   return { ...scope, from, to }
 }

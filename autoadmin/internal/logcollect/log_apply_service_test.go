@@ -3,11 +3,49 @@ package logcollect
 import (
 	"database/sql"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	db "autoadmin/internal/platform/database/generated"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/gin-gonic/gin"
 )
+
+func TestServiceApplyPersistsScopeInBatchJob(t *testing.T) {
+	pool, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	publisher := &fakeLogBatchPublisher{}
+	handler := &Handler{db: pool}
+	handler.SetLogBatchRunner(NewLogBatchRunner(handler, publisher, DefaultLogBatchOptions()))
+	columns := []string{"host_id", "host_ip", "host_instance_name", "target_id",
+		"config_fingerprint", "runtime_status", "service_fingerprints", "service_id", "service_code"}
+	mock.ExpectQuery("ListServiceLogApplyTargets").WithArgs(int64(20)).WillReturnRows(sqlmock.NewRows(columns).
+		AddRow(42, "192.0.2.42", "host-01", 1, "", "", []byte(`{}`), 20, "service"))
+	mock.ExpectQuery("ListServiceSharedLogApplyTargets").WithArgs(int64(20)).WillReturnRows(sqlmock.NewRows(columns))
+	mock.ExpectQuery("ListLogBatchTargets").WillReturnRows(sqlmock.NewRows([]string{"id", "host_id", "host_name", "host_ip"}).
+		AddRow(1, 42, "host-01", "192.0.2.42"))
+	expectCreatedBatchRow(mock, "CreateLogBatchJob :", 100,
+		sqlmock.AnyArg(), sqlmock.AnyArg(), "apply", int64(1), int64(DefaultLogBatchOptions().ApplyConcurrency), nil, "", int64(20))
+	mock.ExpectExec("CreateLogBatchJobItem").WillReturnResult(sqlmock.NewResult(0, 1))
+
+	router := gin.New()
+	router.POST("/service-apply/", handler.ApplyLogTargetsForService)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/service-apply/", strings.NewReader(`{"application_service_id":20}`)))
+	if len(publisher.messages) != 1 || publisher.messages[0].ResourceID != 100 ||
+		!strings.Contains(recorder.Body.String(), `"application_service_id":20`) {
+		t.Fatalf("expected durable scoped job, got %s (published=%v)", recorder.Body.String(), publisher.messages)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // 服务级下发的解析与分组（架构文档 §8「服务级下发」）。
 //

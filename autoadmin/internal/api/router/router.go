@@ -589,6 +589,8 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	logTargets.POST("/:id/start-service/", middleware.RequirePermission("monitor:log_collect:execute"), logcollectHandler.StartLogTargetService)
 	logTargets.POST("/:id/stop-service/", middleware.RequirePermission("monitor:log_collect:execute"), logcollectHandler.StopLogTargetService)
 	logTargets.POST("/:id/apply/", middleware.RequirePermission("monitor:log_collect:execute"), logcollectHandler.ApplyLogTargetConfig)
+	logTargets.GET("/:id/main-config-diff/", logcollectHandler.GetLogTargetMainConfigDiff)
+	logTargets.POST("/:id/apply-main-config/", middleware.RequirePermission("monitor:log_collect:execute"), logcollectHandler.ApplyLogTargetMainConfig)
 	monitorRoutes.POST("/log-datastreams/cleanup/", middleware.RequirePermission("monitor:logs:delete"), logcollectHandler.CleanupLogDataStream)
 	// 按数据流名清理：只收**未识别流**（有服务归属的必须走服务维度那条路，见 handler 注释）。
 	monitorRoutes.POST("/log-datastreams/cleanup-stream/", middleware.RequirePermission("monitor:logs:delete"), logcollectHandler.CleanupLogDataStreamByStream)

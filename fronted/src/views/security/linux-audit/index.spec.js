@@ -608,6 +608,44 @@ describe('主机审计', () => {
     wrapper.unmount()
   })
 
+  it('归档可查过去一年及 366 天边界，切换到本机仍限制为 24 小时', async () => {
+    store.state.user = { timezone: 'Asia/Shanghai' }
+    api.queryAuditArchiveEvents.mockResolvedValue({ events: [], next_cursor: '' })
+    const wrapper = mountView(HostAuditDialog, { mode: 'events', rule: { ...active, archive_tier: '7d' }, targetHost: { id: 8 } })
+    await flushPromises()
+    const picker = wrapper.findComponent(rangePicker)
+    picker.vm.$emit('openChange', true)
+    await wrapper.vm.$nextTick()
+    const year = picker.props('presets').find(({ label }) => label === '过去 1 年')
+    expect(year).toBeDefined()
+    picker.vm.$emit('update:value', year.value)
+    await wrapper.find('form').trigger('submit')
+    expect(api.queryAuditArchiveEvents).toHaveBeenLastCalledWith(8, {
+      key: active.key, from: year.value[0].toISOString(), to: year.value[1].toISOString(),
+    })
+
+    const start = dayjs.utc('2024-01-01T00:00:00')
+    const end = dayjs.utc('2025-01-01T00:00:00')
+    picker.vm.$emit('update:value', [start, end])
+    await wrapper.find('form').trigger('submit')
+    expect(api.queryAuditArchiveEvents).toHaveBeenLastCalledWith(8, {
+      key: active.key, from: '2023-12-31T16:00:00.000Z', to: '2024-12-31T16:00:00.000Z',
+    })
+    picker.vm.$emit('update:value', [start, end.add(1, 'second')])
+    await wrapper.find('form').trigger('submit')
+    expect(api.queryAuditArchiveEvents).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('a-alert-stub').attributes('description')).toContain('不得超过 366 天')
+
+    await wrapper.find('[aria-label="来源"]').setValue('local')
+    picker.vm.$emit('openChange', true)
+    await wrapper.vm.$nextTick()
+    expect(picker.props('presets').map(({ label }) => label)).not.toContain('过去 1 年')
+    await wrapper.find('form').trigger('submit')
+    expect(api.queryAuditEvents).not.toHaveBeenCalled()
+    expect(wrapper.find('a-alert-stub').attributes('description')).toContain('不得超过 24 小时')
+    wrapper.unmount()
+  })
+
   it('归档翻页固定时间窗，原文只在点击时单独加载', async () => {
     api.queryAuditArchiveEvents
       .mockResolvedValueOnce({ events: [archivedEvent], next_cursor: 'cursor-2' })

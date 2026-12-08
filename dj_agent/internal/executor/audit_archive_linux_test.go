@@ -325,8 +325,8 @@ func TestRuleAuditArchiveInterleavedAndBoundedCompletion(t *testing.T) {
 func TestRuleAuditArchiveCutoverResumeAndFullDesiredState(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
-	spool, inputs := filepath.Join(base, "private"), filepath.Join(base, "inputs")
-	for _, path := range []string{spool, inputs} {
+	spool, inputs, business := filepath.Join(base, "private"), filepath.Join(base, "audits.d"), filepath.Join(base, "inputs.d")
+	for _, path := range []string{spool, business} {
 		if err := os.Mkdir(path, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -335,13 +335,13 @@ func TestRuleAuditArchiveCutoverResumeAndFullDesiredState(t *testing.T) {
 	if err := os.WriteFile(logFile, []byte("prior unfinished line"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	legacy := filepath.Join(inputs, auditArchiveInput)
+	legacy := filepath.Join(business, auditArchiveInput)
 	if err := os.WriteFile(legacy, []byte("old unsafe input"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	store := func(path string, _ bool) (*os.File, error) { return os.Open(path) }
 	archive := ruleAuditArchive{
-		root: spool, inputs: inputs, openStore: store, openInputs: os.Open, openSource: os.Open,
+		root: spool, inputs: inputs, businessInputs: business, openStore: store, openInputs: os.Open, openSource: os.Open,
 		logPath: func() (string, error) { return logFile, nil },
 		validateMain: func(_ context.Context, output string) error {
 			if output != archiveTestOutput {
@@ -450,6 +450,19 @@ func TestRuleAuditArchiveCutoverResumeAndFullDesiredState(t *testing.T) {
 		t.Fatalf("disabled archive must not create the input directory: %v", err)
 	}
 	r.output, r.routes = archiveTestOutput, map[string]archiveRoute{auditTestKey: {Stream: archiveTestStream}}
+	oldRuleInput := filepath.Join(business, ruleAuditArchiveInput)
+	if err := os.WriteFile(oldRuleInput, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.configure(ctx, r); err == nil || !strings.Contains(err.Error(), "remove the old Linux rule audit fragment") {
+		t.Fatalf("must not start duplicate collection while the old fragment exists: %v", err)
+	}
+	if _, err := os.Lstat(fragment); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("duplicate input was created: %v", err)
+	}
+	if err := os.Remove(oldRuleInput); err != nil {
+		t.Fatal(err)
+	}
 	if err := archive.configure(ctx, r); err != nil {
 		t.Fatalf("enable archive with no input directory: %v", err)
 	}
@@ -463,7 +476,7 @@ func TestRuleAuditArchiveRevokeCleansOnlyRuleKeys(t *testing.T) {
 	const otherKey = "dj222222222222222222222222"
 	ctx := context.Background()
 	spool, inputs := t.TempDir(), t.TempDir()
-	a := ruleAuditArchive{root: spool, inputs: inputs, openInputs: os.Open,
+	a := ruleAuditArchive{root: spool, inputs: inputs, businessInputs: t.TempDir(), openInputs: os.Open,
 		openStore: func(path string, _ bool) (*os.File, error) { return os.Open(path) }}
 	dir, err := os.Open(spool)
 	if err != nil {

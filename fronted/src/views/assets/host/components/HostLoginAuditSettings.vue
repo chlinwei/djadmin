@@ -15,6 +15,7 @@
                         placeholder="选择保留档位" class="login-audit-tier" />
                 </a-space>
                 <a-alert v-if="saveError" type="error" show-icon message="登录审计设置未确认保存" :description="saveError" />
+                <FilebeatMainConfigLink v-if="saveError" />
             </a-space>
         </a-spin>
     </a-form-item>
@@ -22,6 +23,7 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
+import FilebeatMainConfigLink from '@/components/FilebeatMainConfigLink.vue'
 import { getLinuxLoginSettings, updateLinuxLoginSettings } from '@/api/linuxLogin'
 import { canConfigureLinuxLogin } from '@/util/linuxLoginPermissions'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'

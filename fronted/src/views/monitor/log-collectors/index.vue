@@ -6,7 +6,7 @@
         <p class="page-head__hint">
           纳管主机上的 Filebeat：安装/卸载、启停，并展示「配置状态」（主机上的配置是否为当前期望的那份）。
           采集配置的内容来自逻辑服务的日志设置与日志定义，Filebeat 安装包在「智能监控 → 软件仓库」维护。
-          下发采集配置已集中到「日志中心」，本页不再提供下发入口。
+          本页下发 Filebeat 主配置；服务采集片段在「日志中心」下发。
         </p>
       </div>
     </div>
@@ -53,6 +53,12 @@
       </template>
 
       <template #batch-actions>
+        <a-tooltip title="下发选中主机的 Filebeat 主配置" placement="top">
+          <a-button v-if="canExecute" size="small" :disabled="!selectedManagedIds.length"
+            :loading="batchLoading === 'batch-apply_main'" @click="openBatchMainConfirm">
+            批量下发主配置
+          </a-button>
+        </a-tooltip>
         <a-tooltip title="为选中的未纳管主机批量安装 Filebeat" placement="top">
           <a-button
             type="primary"
@@ -143,6 +149,18 @@
           <a-tag v-else :color="configStateColor(record.filebeat)">
             {{ configStateText(record.filebeat) }}
           </a-tag>
+          <a-button v-if="canView && record.filebeat.managed && record.filebeat.id"
+            type="link" size="small" @click="openBusinessDiff(record)">查看业务差异</a-button>
+        </template>
+        <template v-else-if="column.key === 'filebeat_main_config'">
+          <template v-if="record.filebeat.managed && record.filebeat.agent_installed">
+            <a-tag :color="mainStateColors[mainStateById[record.filebeat.id]]">
+              {{ mainStateLabels[mainStateById[record.filebeat.id]] || '未检查' }}
+            </a-tag>
+            <a-button type="link" size="small" :disabled="mainStateById[record.filebeat.id] === 'checking'"
+              @click="openMainDiff(record)">查看主配置差异</a-button>
+          </template>
+          <span v-else>-</span>
         </template>
         <template v-else-if="column.key === 'last_applied_time'">
           {{ record.filebeat.managed ? formatTimelineTime(record.filebeat.last_applied_time) : '-' }}
@@ -290,6 +308,45 @@
       </template>
     </HostTargetPanel>
 
+    <LogConfigDiffDialog
+      v-model:open="businessDiffOpen"
+      :host-label="businessTarget?.label"
+      :host-check-state="businessDiffState"
+      :loading="businessDiffLoading"
+      :error="businessDiffError"
+      :diff="businessDiff"
+      @reload="loadBusinessDiff"
+    />
+
+    <a-modal v-model:open="mainDiffOpen" :title="`Filebeat 主配置：${mainTarget?.label || ''}`"
+      centered :footer="null" :closable="!mainApplying" :mask-closable="!mainApplying" :keyboard="!mainApplying">
+      <a-spin :spinning="mainDiffLoading">
+        <a-alert v-if="mainDiffError" type="error" show-icon message="主配置读取失败" :description="mainDiffError" />
+        <template v-else-if="mainDiff">
+          <a-alert :type="mainDiff.restart_required ? 'warning' : 'success'" show-icon
+            :message="mainStateLabels[mainDiff.state]"
+            :description="mainDiff.restart_required ? mainRestartWarning : '主配置一致，不需要重启 Filebeat。'" />
+          <a-descriptions v-if="mainDiff.changes.length" :column="1" size="small">
+            <a-descriptions-item v-for="change in mainDiff.changes" :key="change.field" :label="mainFieldLabels[change.field]">
+              {{ change.field === 'output.elasticsearch.credentials' ? '凭据已变更（不显示内容）' : `${mainDiffValues[change.current]} → ${mainDiffValues[change.expected]}` }}
+            </a-descriptions-item>
+          </a-descriptions>
+        </template>
+        <a-space>
+          <a-button size="small" :disabled="mainDiffLoading || mainApplying" @click="loadMainDiff">重新检查</a-button>
+          <a-button v-if="canExecute && mainDiff?.restart_required" type="primary" size="small"
+            :disabled="mainDiffLoading" :loading="mainApplying" @click="applyMainConfig">确认下发主配置</a-button>
+        </a-space>
+      </a-spin>
+    </a-modal>
+
+    <a-modal v-model:open="batchMainConfirmOpen" title="确认批量下发 Filebeat 主配置" centered
+      ok-text="确认下发" :confirm-loading="batchLoading === 'batch-apply_main'" @ok="applyBatchMainConfig">
+      <a-alert type="warning" show-icon :message="mainRestartWarning" />
+      <p>本次将检查并按需更新以下 {{ batchMainTargets.length }} 台主机：</p>
+      <ul><li v-for="target in batchMainTargets" :key="target.id">{{ target.label }}</li></ul>
+    </a-modal>
+
     <a-modal
       v-model:open="batchJobVisible"
       :title="batchJobTitle"
@@ -348,10 +405,13 @@ import {
   batchStartLogCollectionTargets,
   batchStopLogCollectionTargets,
   cancelLogCollectionTarget,
+  applyFilebeatMainConfig,
   checkLogCollectionStatus,
   createLogBatchJob,
   getActiveLogBatchJob,
   getLogBatchJob,
+  getFilebeatMainConfigDiff,
+  getLogTargetConfigDiff,
   getMonitorInstallHistoryList,
   retryLogCollectionTarget,
   startLogCollectionService,
@@ -364,6 +424,7 @@ import { formatTimeWithTimezone } from '@/util/timezone'
 import { useHostTargetTable } from '@/util/hostTargetTable'
 import store from '@/store'
 import HostTargetPanel from '../components/HostTargetPanel.vue'
+import LogConfigDiffDialog from '../log-center/LogConfigDiffDialog.vue'
 import { reportTargetBatch } from '../targetBatch'
 
 // 「日志管理 → 日志采集」：Filebeat 纳管目标的独立页面。
@@ -372,7 +433,7 @@ import { reportTargetBatch } from '../targetBatch'
 // 而 Filebeat 的纳管/安装/启停与配置状态本就属于日志管理，与日志存储/处理规则/
 // 保留档位同属一条链路；拆开后监控页只留 exporter。两者消费的是同一份主机视角数据
 // （GET /monitor/targets/host-overview/），主机树/分页/行选择/状态刷新走 @/util/hostTargetTable 共享。
-// 下发采集配置已集中到「日志中心」（按服务下发），本页只保留安装/卸载、启停与配置状态展示。
+// 主配置在本页管理；业务采集片段由日志中心下发。
 
 const router = useRouter()
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
@@ -381,7 +442,8 @@ const COLUMNS = [
   { title: '主机名', dataIndex: 'host_name', key: 'host_name', width: 180, fixed: 'left' },
   { title: 'IP', dataIndex: 'host_ip', key: 'host_ip', width: 140 },
   { title: 'Filebeat 状态', key: 'filebeat_status', width: 150 },
-  { title: '配置状态', key: 'filebeat_config_state', width: 130 },
+  { title: '业务采集配置', key: 'filebeat_config_state', width: 240 },
+  { title: 'Filebeat 主配置', key: 'filebeat_main_config', width: 240 },
   { title: 'Filebeat 下发', key: 'last_applied_time', width: 170 },
   { title: 'Filebeat 错误', key: 'last_error', width: 200 },
   { title: '操作', key: 'action', width: 250, fixed: 'right' },
@@ -393,7 +455,7 @@ const configStateFilter = ref('')
 const configStateError = ref('')
 const configStateFilterOptions = [
   { value: 'synced', label: '已同步' },
-  { value: 'drift', label: '待下发（已变更）' },
+  { value: 'drift', label: '下发记录不一致' },
   { value: 'never', label: '从未下发' },
   { value: 'unknown', label: '未知' },
 ]
@@ -407,6 +469,9 @@ const cancelLoading = reactive({})
 const deleteLoading = reactive({})
 const statusLoading = reactive({})
 const realStatusMap = reactive({})
+const mainStateById = reactive({})
+const MAIN_CONFIG_CHECK_CONCURRENCY = 5
+const batchMainConfigIdsByJob = new Map()
 
 const table = useHostTargetTable({
   canSelect: () => canExecute.value,
@@ -421,6 +486,8 @@ const table = useHostTargetTable({
       .filter((item) => item.host_agent_online && item.filebeat && item.filebeat.managed)
       .map((item) => item.filebeat.id)
       .filter(Boolean)
+    scheduleMainConfigChecks(hosts)
+    scheduleBusinessChecks()
     await Promise.all(ids.map(async (id) => {
       try {
         const job = parseApiData(await checkLogCollectionStatus(id))
@@ -451,10 +518,158 @@ const selectedUnmanaged = computed(() =>
   selectedRows.value.filter((item) => item.filebeat && !item.filebeat.managed),
 )
 
+const mainStateLabels = {
+  checking: '检查中',
+  offline: 'Agent 离线',
+  uninitialized: '未初始化',
+  drift: '待更新',
+  synced: '已同步',
+  failed: '读取失败',
+}
+const mainStateColors = {
+  checking: 'processing',
+  offline: 'default',
+  uninitialized: 'default',
+  drift: 'orange',
+  synced: 'green',
+  failed: 'red',
+}
+const mainFieldLabels = {
+  configuration: '主配置',
+  'path.data': '数据目录',
+  'filebeat.inputs': '内联输入',
+  'filebeat.config.inputs': '输入加载路径与热加载',
+  'filebeat.config.modules': '模块加载路径与热加载',
+  'output.elasticsearch.hosts': 'Elasticsearch 目标',
+  'output.elasticsearch.credentials': 'Elasticsearch 凭据',
+  'output.elasticsearch.ssl.verification_mode': 'TLS 校验',
+}
+const mainDiffValues = {
+  missing: '缺失', different: '与期望不同', unreadable: '不可读', invalid: '无效',
+  canonical: '标准配置', managed: '平台配置', malformed: '格式错误', noncanonical: '非标准配置',
+}
+const mainRestartWarning = '只有主配置有变化的主机会重启 Filebeat；该主机的业务和审计采集会短暂中断。'
+const mainTarget = ref(null)
+const mainDiffOpen = ref(false)
+const mainDiff = ref(null)
+const mainDiffLoading = ref(false)
+const mainDiffError = ref('')
+const mainApplying = ref(false)
+const batchMainConfirmOpen = ref(false)
+const batchMainTargets = ref([])
+
+function mainConfigTarget(row) {
+  return { id: row.filebeat.id, label: row.host_name || row.host_ip || `主机 ${row.host_id}` }
+}
+
+function openMainDiff(row) {
+  if (mainApplying.value) return
+  if (mainStateById[row.filebeat.id] === 'checking') return
+  mainTarget.value = mainConfigTarget(row)
+  mainDiffOpen.value = true
+  loadMainDiff()
+}
+
+function validateMainConfigDiff(data) {
+  if (!['uninitialized', 'drift', 'synced'].includes(data.state)
+    || typeof data.restart_required !== 'boolean'
+    || !Array.isArray(data.changes)) {
+    throw new Error('主配置差异回执无效')
+  }
+  return data
+}
+
+async function inspectMainConfig(id) {
+  mainStateById[id] = 'checking'
+  try {
+    const data = validateMainConfigDiff(parseApiData(await getFilebeatMainConfigDiff(id)))
+    mainStateById[id] = data.state
+    return data
+  } catch (error) {
+    mainStateById[id] = 'failed'
+    throw error
+  }
+}
+
+function scheduleMainConfigChecks(hosts) {
+  const ids = []
+  for (const host of hosts) {
+    const filebeat = host.filebeat
+    if (!filebeat?.managed || !filebeat.agent_installed || !filebeat.id) continue
+    if (!host.host_agent_online) {
+      mainStateById[filebeat.id] = 'offline'
+      continue
+    }
+    if (mainStateById[filebeat.id] && mainStateById[filebeat.id] !== 'offline') continue
+    mainStateById[filebeat.id] = 'checking'
+    ids.push(filebeat.id)
+  }
+
+  if (!ids.length) return
+  // 只检查当前页尚无结果的主机，限制并发，避免定时列表刷新重复探测或集中压到 Agent。
+  void (async () => {
+    for (let index = 0; index < ids.length; index += MAIN_CONFIG_CHECK_CONCURRENCY) {
+      const batch = ids.slice(index, index + MAIN_CONFIG_CHECK_CONCURRENCY)
+      await Promise.all(batch.map(async (id) => {
+        try {
+          await inspectMainConfig(id)
+        } catch (error) {
+          console.warn('[filebeat_main_config] 查询主配置状态失败', id, error?.response?.data?.msg || error?.message)
+        }
+      }))
+    }
+  })()
+}
+
+async function loadMainDiff() {
+  const target = mainTarget.value
+  if (!target) return
+  mainDiff.value = null
+  mainDiffError.value = ''
+  mainDiffLoading.value = true
+  try {
+    const data = await inspectMainConfig(target.id)
+    if (mainTarget.value === target) mainDiff.value = data
+  } catch (error) {
+    if (mainTarget.value === target) mainDiffError.value = error?.response?.data?.msg || error?.message || '读取主配置失败'
+  } finally {
+    if (mainTarget.value === target) mainDiffLoading.value = false
+  }
+}
+
+async function applyMainConfig() {
+  if (!canExecute.value || !mainTarget.value || !mainDiff.value?.restart_required || mainApplying.value) return
+  mainApplying.value = true
+  try {
+    const result = parseApiData(await applyFilebeatMainConfig(mainTarget.value.id))
+    if (typeof result.restarted !== 'boolean') throw new Error('主配置下发回执无效')
+    message.success(result.restarted ? '主配置已下发，Filebeat 已重启' : '主配置无变化，未重启 Filebeat')
+    await Promise.all([loadMainDiff(), table.load()])
+  } catch (error) {
+    message.error(error?.response?.data?.msg || error?.message || '主配置下发失败')
+  } finally {
+    mainApplying.value = false
+  }
+}
+
+function openBatchMainConfirm() {
+  if (!canExecute.value || !selectedManagedIds.value.length) return
+  batchMainTargets.value = selectedRows.value.filter((row) => row.filebeat?.managed && row.filebeat.id).map(mainConfigTarget)
+  batchMainConfirmOpen.value = true
+}
+
+async function applyBatchMainConfig() {
+  if (!canExecute.value || !batchMainTargets.value.length) return
+  const ids = batchMainTargets.value.map((target) => target.id)
+  if (await handleStartLogBatch('apply_main', ids)) {
+    batchMainConfirmOpen.value = false
+  }
+}
+
 // ---- 批量作业进度 ----
 // 作业在后台按有界并发推进（安装 20 / 下发 5 台并发，见 §9 第 9 条），这里只轮询作业详情：
 // 进度、成功/失败台数、失败主机与原因。关掉弹窗不停作业——作业是服务端的事实，与页面无关。
-const LOG_BATCH_LABELS = { apply: '下发采集配置', install: '重新安装 Filebeat' }
+const LOG_BATCH_LABELS = { apply_main: '下发主配置', install: '重新安装 Filebeat' }
 const LOG_BATCH_POLL_INTERVAL = 2000
 const batchJobVisible = ref(false)
 const batchJob = ref(null)
@@ -486,10 +701,18 @@ function startBatchJobPolling(jobId) {
       batchJob.value = job
       if (!job.is_running) {
         stopBatchJobPolling()
+        if (batchJobAction.value === 'apply_main') {
+          const ids = batchMainConfigIdsByJob.get(jobId)
+            || table.hosts.value.filter((host) => host.filebeat?.managed && host.filebeat?.agent_installed)
+              .map((host) => host.filebeat.id)
+          ids.forEach((id) => delete mainStateById[id])
+          batchMainConfigIdsByJob.delete(jobId)
+        }
         await table.load()
         return
       }
     } catch (error) {
+      batchMainConfigIdsByJob.delete(jobId)
       stopBatchJobPolling()
       return
     }
@@ -507,7 +730,7 @@ function stopBatchJobPolling() {
 
 // 刷新页面后接着看还在跑的作业：作业在服务端，页面只是它的视图。
 async function resumeActiveBatchJob() {
-  for (const action of ['apply', 'install']) {
+  for (const action of ['apply_main', 'install']) {
     try {
       const job = parseApiData(await getActiveLogBatchJob(action))
       if (job?.id) {
@@ -576,14 +799,131 @@ function filebeatStatusTooltip(record) {
   return ''
 }
 
+const businessDiffOpen = ref(false)
+const businessTarget = ref(null)
+const businessDiff = ref(null)
+const businessDiffError = ref('')
+const businessDiffLoading = ref(false)
+const businessDiffState = ref('')
+const businessChecks = reactive({})
+const businessRequests = reactive(new Map())
+const BUSINESS_CHECK_CONCURRENCY = 3
+let businessChecksActive = true
+let businessRequest = 0
+
+function matchingBusinessCheck(record) {
+  const check = businessChecks[record.id]
+  return check?.expected === record.expected_fingerprint && check?.applied === record.config_fingerprint ? check : undefined
+}
+
+function scheduleBusinessChecks() {
+  if (!businessChecksActive || !canView.value) return
+  // Each completion fills a slot from the current page, never from an old pagination queue.
+  for (const { filebeat } of table.hosts.value) {
+    if (!filebeat?.id || !filebeat.managed || !filebeat.agent_installed) continue
+    if (!filebeat.host_agent_online) {
+      delete businessChecks[filebeat.id]
+      continue
+    }
+    if (businessRequests.size >= BUSINESS_CHECK_CONCURRENCY) continue
+    if (!filebeat.expected_fingerprint || businessRequests.has(filebeat.id) || matchingBusinessCheck(filebeat)) continue
+    void inspectBusinessConfig(filebeat)
+  }
+}
+
+function inspectBusinessConfig(record) {
+  const id = record.id
+  const pending = businessRequests.get(id)
+  if (pending) return pending
+  const request = readBusinessConfig(record).then((result) => {
+    const current = table.hosts.value.find((row) => row.filebeat?.id === id)?.filebeat
+    if (current?.host_agent_online !== false) {
+      const { expected, applied, state, error } = result
+      businessChecks[id] = { expected, applied, state, error }
+    }
+    return result
+  }).finally(() => {
+    businessRequests.delete(id)
+    scheduleBusinessChecks()
+  })
+  businessRequests.set(id, request)
+  return request
+}
+
+async function readBusinessConfig(record) {
+  const expected = record.expected_fingerprint
+  const applied = record.config_fingerprint
+  try {
+    const diff = parseApiData(await getLogTargetConfigDiff(record.id, undefined, { suppressBusinessErrorMessage: true }))
+    const summary = diff.summary
+    const counts = ['added', 'removed', 'changed', 'unchanged', 'unread'].map((key) => summary?.[key])
+    if (!Array.isArray(diff.files) || !counts.every((count) => Number.isInteger(count) && count >= 0)
+      || counts.reduce((total, count) => total + count, 0) !== diff.files.length) {
+      throw new Error('业务采集差异回执无效')
+    }
+    let state = 'unverified'
+    // The list fingerprint comes from a validated render; do not certify a different snapshot.
+    if (expected && expected === diff.expected_fingerprint && applied === diff.applied_fingerprint_from_db
+      && !diff.read_error && !summary.unread) {
+      if (!diff.files.length) state = 'empty'
+      else if (summary.removed === diff.files.length) state = 'cleanup'
+      else if (summary.added || summary.removed || summary.changed) state = 'changed'
+      else state = ''
+    }
+    return { expected, applied, state, diff, error: diff.read_error || '' }
+  } catch (error) {
+    return { expected, applied, state: 'unverified', diff: null,
+      error: error?.response?.data?.msg || error?.message || '读取业务采集差异失败' }
+  }
+}
+
+function openBusinessDiff(row) {
+  if (!canView.value || !row.filebeat?.managed || !row.filebeat.id) return
+  businessTarget.value = { ...mainConfigTarget(row), record: row.filebeat }
+  businessDiffOpen.value = true
+  loadBusinessDiff()
+}
+
+async function loadBusinessDiff() {
+  const target = businessTarget.value
+  if (!canView.value || !target) return
+  const request = ++businessRequest
+  businessDiff.value = null
+  businessDiffState.value = ''
+  businessDiffError.value = ''
+  businessDiffLoading.value = true
+  const current = table.hosts.value.find((row) => row.filebeat?.id === target.id)?.filebeat
+  const { diff, state, error, expected, applied } = await inspectBusinessConfig(current || target.record)
+  if (request !== businessRequest) return
+  const latest = table.hosts.value.find((row) => row.filebeat?.id === target.id)?.filebeat
+  businessDiff.value = diff
+  businessDiffState.value = latest && (latest.expected_fingerprint !== expected || latest.config_fingerprint !== applied)
+    ? 'unverified' : state
+  businessDiffError.value = diff ? '' : error
+  businessDiffLoading.value = false
+}
+
+function businessCheckState(record) {
+  if (record.host_agent_online === false) return 'unverified'
+  if (businessRequests.has(record.id)) return 'checking'
+  return matchingBusinessCheck(record)?.state || ''
+}
+
 // 配置状态与运行态正交：配置一致不代表进程在跑，进程在跑也不代表配置是最新的。
 function configStateText(record) {
   if (!record || !record.managed) return '未纳管'
+  switch (businessCheckState(record)) {
+    case 'checking': return '检查中'
+    case 'empty': return '无业务采集'
+    case 'cleanup': return '待清理'
+    case 'changed': return '片段有差异'
+    case 'unverified': return '无法确认'
+  }
   switch (record.config_state) {
     case 'synced':
       return '已同步'
     case 'drift':
-      return '待下发'
+      return '下发记录不一致'
     case 'never':
       return '从未下发'
     default:
@@ -593,6 +933,13 @@ function configStateText(record) {
 
 function configStateColor(record) {
   if (!record || !record.managed) return 'default'
+  switch (businessCheckState(record)) {
+    case 'checking': return 'processing'
+    case 'empty':
+    case 'unverified': return 'default'
+    case 'cleanup':
+    case 'changed': return 'warning'
+  }
   switch (record.config_state) {
     case 'synced':
       return 'success'
@@ -606,14 +953,23 @@ function configStateColor(record) {
 
 function configStateTooltip(record) {
   if (!record || !record.managed) return ''
+  switch (businessCheckState(record)) {
+    case 'checking': return '正在只读比对主机上的业务采集片段'
+    case 'empty': return '期望配置与主机上都没有业务采集片段，无需下发'
+    case 'cleanup': return '当前无需业务采集，但主机上仍有旧片段，请先核对清单'
+    case 'changed': return '主机上的片段与期望配置不同，可查看业务差异'
+    case 'unverified': return record.host_agent_online === false
+      ? 'Agent 离线，无法确认主机上的业务片段'
+      : matchingBusinessCheck(record)?.error || '业务片段尚未完整核对，可重新查看业务差异'
+  }
   if (record.config_state === 'unknown') {
     return configStateError.value || '配置状态暂时无法计算'
   }
   const lines = []
   if (record.config_state === 'synced') {
-    lines.push(`主机上的采集配置与当前期望一致（覆盖 ${record.config_service_num || 0} 个服务）`)
+    lines.push(`已下发记录与当前期望一致（覆盖 ${record.config_service_num || 0} 个服务）`)
   } else if (record.config_state === 'drift') {
-    lines.push('配置自上次下发后已变更（路径/宏/档位/日志开关，或默认集群的输出段），需重新下发')
+    lines.push('当前期望与上次下发记录的指纹不同，请查看业务差异确认实际片段')
   } else if (record.config_state === 'never') {
     lines.push('该主机从未下发过采集配置')
   }
@@ -667,20 +1023,21 @@ function followCreatedInstallBatch(data) {
   }
 }
 
-// 异步批量作业：安装/安装重试（install）要跑分钟级操作，1000 台时不可能在一个请求里跑完。
-// 后端只建作业 + 入队，前端按作业号轮询进度（见 log_batch_job.go）。下发配置已移到日志中心，
-// 这里保留 apply 分支只为兼容/展示仍可能存在的在途 apply 作业，不再有本页入口发起它。
+// 后端建作业并入队；安装及主配置下发共用现有作业进度。
 async function handleStartLogBatch(action, ids) {
   if (!canExecute.value) return
   batchLoading.value = `batch-${action}`
   try {
     const job = parseApiData(await createLogBatchJob(action, ids))
     message.success(`${LOG_BATCH_LABELS[action] || '批量作业'}已入队，共 ${job.total_count} 台`)
+    if (action === 'apply_main') batchMainConfigIdsByJob.set(job.id, ids)
     openBatchJobProgress(job.id, action)
     table.clearSelection()
     await table.load()
+    return true
   } catch (error) {
     message.error(error?.response?.data?.msg || error?.message || '批量作业创建失败')
+    return false
   } finally {
     batchLoading.value = ''
   }
@@ -893,6 +1250,8 @@ async function loadAll() {
 
 function startRefresh() {
   stopRefresh()
+  businessChecksActive = true
+  scheduleBusinessChecks()
   refreshTimer = window.setInterval(() => {
     if (table.loading.value) return
     loadAll()
@@ -900,6 +1259,7 @@ function startRefresh() {
 }
 
 function stopRefresh() {
+  businessChecksActive = false
   if (refreshTimer) {
     window.clearInterval(refreshTimer)
     refreshTimer = null

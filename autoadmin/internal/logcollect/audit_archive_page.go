@@ -148,11 +148,10 @@ func (handler *Handler) auditArchiveResult(ctx context.Context, id int64, key st
 	if cursor != "" || !valid || !auditArchiveEventID.MatchString(event) || stamp.Before(from) || stamp.After(to) {
 		return nil, apperror.ErrInvalidRequest
 	}
-	host, err := db.New(handler.db).GetHost(ctx, id)
-	if err != nil {
+	if _, err := db.New(handler.db).GetHost(ctx, id); err != nil {
 		return nil, err
 	}
-	routes, _, err := handler.auditArchiveRoutes(ctx, id, host.InstanceName.String, key, true)
+	routes, _, err := handler.auditArchiveRoutes(ctx, id, key, true)
 	if err != nil {
 		return nil, err
 	}
@@ -216,14 +215,13 @@ func (handler *Handler) auditArchiveList(ctx context.Context, id int64, requeste
 		}
 		after = &parsed.After
 	}
-	host, err := db.New(handler.db).GetHost(ctx, id)
-	if err != nil {
+	if _, err := db.New(handler.db).GetHost(ctx, id); err != nil {
 		return nil, err
 	}
 	// Validate every requested rule before making any Elasticsearch queries.
 	var routes []archiveQueryRoute
 	for _, key := range requested {
-		rows, profile, err := handler.auditArchiveRoutes(ctx, id, host.InstanceName.String, key, false)
+		rows, profile, err := handler.auditArchiveRoutes(ctx, id, key, false)
 		if err != nil {
 			return nil, err
 		}

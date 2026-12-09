@@ -1,4 +1,9 @@
 <template>
+  <p v-if="scope" class="login-stat-note">
+    账号 <strong>{{ scope.account }}</strong> 在主机 <strong>{{ scope.host }}</strong> 的 SSH 登录统计
+    <span v-if="scope.source_ip">（来源 IP：{{ scope.source_ip }}）</span><br />
+    {{ binLabel(scope) }}
+  </p>
   <div class="login-stat-summary">
     <div v-for="{ title, count, result } in summary" :key="title">
       <a-statistic :title="title" :value="count">
@@ -52,7 +57,7 @@
 import { computed } from 'vue'
 import { formatTimeWithTimezone } from '@/util/timezone'
 
-const props = defineProps({ data: { type: Object, required: true }, timezone: { type: String, required: true } })
+const props = defineProps({ data: { type: Object, required: true }, scope: Object, timezone: { type: String, required: true } })
 const emit = defineEmits(['details'])
 const summary = computed(() => [
   { title: '认证事件总数', count: props.data.success + props.data.failure },

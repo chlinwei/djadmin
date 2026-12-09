@@ -27,12 +27,12 @@ func expectArchiveHost(mock sqlmock.Sqlmock, now time.Time) {
 		"cloud_account_id", "group_id", "instance_name", "collect_status", "collect_message", "collect_time",
 		"agent_online", "agent_online_time", "webssh_default_username", "webssh_login_users", "environment_id",
 		"group_name", "environment_name",
-	}).AddRow(8, now, now, nil, "", nil, nil, false, nil, nil, "node", "", "", nil, false, nil, "", "", nil, "", ""))
+	}).AddRow(8, now, now, nil, "", nil, nil, false, nil, nil, "renamed-node", "", "", nil, false, nil, "", "", nil, "", ""))
 }
 
 func expectArchiveRule(mock sqlmock.Sqlmock, key, ruleType, config string) {
-	mock.ExpectQuery("GetLinuxAuditEventRuleType").WithArgs(key, 8, "node").
-		WillReturnRows(sqlmock.NewRows([]string{"rule_type", "rule_config", "permissions"}).AddRow(ruleType, config, ""))
+	mock.ExpectQuery(`GetLinuxAuditArchiveRuleType[\s\S]*t\.host_id = (\?|\$2) AND t\.action = 'apply'`).WithArgs(key, 8).
+		WillReturnRows(sqlmock.NewRows([]string{"rule_type", "rule_config"}).AddRow(ruleType, config))
 }
 
 func TestAuditArchiveRejectsRawCommandEventsBeforeLookingUpRoutes(t *testing.T) {
@@ -321,7 +321,7 @@ func TestCombinedAuditArchivePagePreservesRuleTies(t *testing.T) {
 	all := "&keys=" + testAuditArchiveKey + "&keys=" + commandKey
 	request(all, "", 400, from.Add(-time.Nanosecond))
 	expectScopes()
-	mock.ExpectQuery("GetLinuxAuditEventRuleType").WithArgs(commandKey, 8, "node").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("GetLinuxAuditArchiveRuleType").WithArgs(commandKey, 8).WillReturnError(sql.ErrNoRows)
 	request(all, "", 404, from)
 	var cursor string
 	for i := range 2 {

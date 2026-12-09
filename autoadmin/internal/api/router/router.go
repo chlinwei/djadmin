@@ -484,6 +484,7 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 		middleware.RequirePermission("security:linux-login:view"), middleware.RequirePermission("assets:hosts:view"))
 	linuxLogin.GET("/events/", logcollectHandler.SSHLoginEvents)
 	linuxLogin.GET("/statistics/", logcollectHandler.SSHLoginStatistics)
+	linuxLogin.GET("/current-sessions/", logcollectHandler.SSHLoginCurrentSessions)
 	linuxLogin.GET("/hosts/", logcollectHandler.SSHLoginHistoryHosts)
 	linuxLogin.GET("/hosts/:hostId/settings/", logcollectHandler.SSHLoginSettings)
 	linuxLogin.PUT("/hosts/:hostId/settings/", middleware.RequirePermission("security:linux-login:configure"), logcollectHandler.SetSSHLoginSettings)

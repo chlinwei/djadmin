@@ -395,10 +395,11 @@ type auditArchiveProfile struct {
 	preset   string
 }
 
-func (handler *Handler) auditArchiveRoutes(ctx context.Context, id int64, instance, key string, raw bool) ([]db.ListLinuxAuditArchiveRoutesRow, auditArchiveProfile, error) {
+func (handler *Handler) auditArchiveRoutes(ctx context.Context, id int64, key string, raw bool) ([]db.ListLinuxAuditArchiveRoutesRow, auditArchiveProfile, error) {
 	var profile auditArchiveProfile
 	q := db.New(handler.db)
-	rule, err := q.GetLinuxAuditEventRuleType(ctx, db.GetLinuxAuditEventRuleTypeParams{AuditKey: key, HostID: id, HostName: instance})
+	// Archived events and routes use the asset ID; task names are historical Agent identities.
+	rule, err := q.GetLinuxAuditArchiveRuleType(ctx, db.GetLinuxAuditArchiveRuleTypeParams{AuditKey: key, HostID: id})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, profile, apperror.New(404, "该主机没有对应的规则下发历史")
 	}

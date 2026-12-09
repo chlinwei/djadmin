@@ -5,20 +5,24 @@ import { defineComponent, h, KeepAlive } from 'vue'
 import Antd from 'ant-design-vue'
 import dayjs from 'dayjs'
 import LinuxLogin from './index.vue'
+import CurrentLoginSessions from './CurrentLoginSessions.vue'
 import BatchLoginSettings from '@/views/assets/host/components/BatchLoginSettings.vue'
 import store from '@/store'
 import * as api from '@/api/linuxLogin'
+import { getHostList, getHostStatistics } from '@/api/assets/host/index.js'
 import { linuxLoginPath } from '@/util/linuxLoginPermissions'
 
 vi.mock('@/api/linuxLogin', async (importOriginal) => ({
   ...await importOriginal(),
   listLinuxLoginEvents: vi.fn(),
   getLinuxLoginStatistics: vi.fn(),
+  getCurrentLinuxLoginSessions: vi.fn(),
   listLinuxLoginHistoryHosts: vi.fn(),
   getLinuxLoginSettings: vi.fn(),
   enableLinuxLoginIfNotEnabled: vi.fn(),
   updateLinuxLoginSettings: vi.fn(),
 }))
+vi.mock('@/api/assets/host/index.js', () => ({ getHostList: vi.fn(), getHostStatistics: vi.fn() }))
 
 const view = ['security:linux-login:view', 'assets:hosts:view']
 const configure = 'security:linux-login:configure'
@@ -35,11 +39,13 @@ const stubs = {
   'a-tabs': {
     emits: ['change'],
     template: `<div><button @click="$emit('change', 'events')">登录明细</button>
-      <button @click="$emit('change', 'statistics')">登录统计</button><slot /></div>`,
+      <button @click="$emit('change', 'statistics')">登录统计</button>
+      <button @click="$emit('change', 'sessions')">当前会话</button><slot /></div>`,
   },
   'a-tab-pane': slot,
   'a-statistic': { template: '<div><slot name="formatter" /></div>' },
   'a-progress': true,
+  'a-checkbox': true,
   'a-descriptions': slot, 'a-descriptions-item': slot, 'a-form-item': slot,
   'a-alert': { props: ['message'], template: '<div>{{ message }}<slot name="action" /></div>' },
   'a-empty': { props: ['description'], template: '<p>{{ description }}</p>' },
@@ -51,6 +57,7 @@ const stubs = {
     template: '<input :value="value" @input="$emit(\'update:value\', $event.target.value)" @keydown.enter="$emit(\'search\')" />',
   },
   'a-table': {
+    name: 'AuditTableStub',
     props: ['dataSource', 'columns', 'locale', 'rowKey', 'pagination'], emits: ['change'],
     template: `<div><p v-if="!dataSource.length">{{ locale.emptyText }}</p>
       <div v-for="record in dataSource" :key="record[rowKey]">
@@ -91,6 +98,169 @@ afterEach(() => {
 })
 
 describe('SSH 登录审计', () => {
+  it('就地排序本页会话数和主机明细，不把未知值当成 0 或发起新请求', async () => {
+    const results = [7, 8, 9].map((id) => ({ id, instance_name: `node-${id}` }))
+    getHostList.mockResolvedValue({ data: { code: 200, data: { count: 29, results } } })
+    getHostStatistics.mockResolvedValue({ data: { code: 200, data: { environments: [], groups: [] } } })
+    const collected_at = '2026-12-08T09:07:00Z'
+    api.getCurrentLinuxLoginSessions.mockResolvedValue([
+      { host_id: 7, status: 'offline', sessions: null },
+      { host_id: 8, status: 'collected', collected_at, sessions: [
+        { user: 'z', tty: 'pts/1', login_at: '2026-12-08T06:00:00Z' },
+        { user: 'm', tty: 'pts/2' },
+        { user: 'a', tty: 'pts/3', login_at: '2026-12-08T05:00:00Z' },
+      ] },
+      { host_id: 9, status: 'collected', collected_at, sessions: [] },
+    ])
+    const computedStyle = window.getComputedStyle.bind(window)
+    const styleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((element) => computedStyle(element))
+    try {
+      wrapper = mount(CurrentLoginSessions, { props: { timezone: 'America/New_York' }, global: { plugins: [Antd] } })
+      await flushPromises()
+      const rowKeys = (scope) => scope.findAll('tbody tr[data-row-key]').map((row) => row.attributes('data-row-key'))
+      const sort = (scope, title) => scope.findAll('thead th').find((header) => header.text() === title).trigger('click')
+      expect(rowKeys(wrapper)).toEqual(['8', '9', '7'])
+      await sort(wrapper, '会话数（本页）')
+      expect(rowKeys(wrapper)).toEqual(['7', '8', '9'])
+      await sort(wrapper, '会话数（本页）')
+      expect(rowKeys(wrapper)).toEqual(['9', '8', '7'])
+      await sort(wrapper, '会话数（本页）')
+      expect(rowKeys(wrapper)).toEqual(['8', '9', '7'])
+
+      await wrapper.get('tr[data-row-key="8"] .ant-table-row-expand-icon').trigger('click')
+      const detail = wrapper.get('.ant-table-expanded-row')
+      await sort(detail, '登录时间')
+      expect(rowKeys(detail)).toEqual(['a:pts/3', 'z:pts/1', 'm:pts/2'])
+      await sort(detail, '登录时间')
+      expect(rowKeys(detail)).toEqual(['z:pts/1', 'a:pts/3', 'm:pts/2'])
+      await sort(detail, '账号')
+      expect(rowKeys(detail)).toEqual(['a:pts/3', 'm:pts/2', 'z:pts/1'])
+      expect(getHostList).toHaveBeenCalledOnce()
+      expect(api.getCurrentLinuxLoginSessions).toHaveBeenCalledOnce()
+    } finally {
+      styleSpy.mockRestore()
+    }
+  })
+
+  it('直接打开空主机页时不查询历史或发空采集请求', async () => {
+    getHostList.mockResolvedValue({ data: { code: 200, data: { count: 0, results: [] } } })
+    getHostStatistics.mockResolvedValue({ data: { code: 200, data: { environments: [], groups: [] } } })
+    await open({ tab: 'sessions', host_id: 7 })
+    expect(wrapper.findComponent({ name: 'CurrentLoginSessions' }).exists()).toBe(true)
+    expect(getHostList).toHaveBeenCalledOnce()
+    expect(api.listLinuxLoginEvents).not.toHaveBeenCalled()
+    expect(api.listLinuxLoginHistoryHosts).not.toHaveBeenCalled()
+    expect(api.getCurrentLinuxLoginSessions).not.toHaveBeenCalled()
+  })
+
+  it('页签切换写入 URL 并保留主机参数，后退和前进按 URL 恢复页签', async () => {
+    api.getLinuxLoginStatistics.mockResolvedValue({
+      configured: true, success: 0, failure: 0, trend: [], source_ips: [], hosts: [],
+    })
+    const router = await open({ tab: 'statistics', host_id: 7 })
+    expect(api.getLinuxLoginStatistics).toHaveBeenCalledWith(expect.objectContaining({ host_id: 7 }))
+    expect(api.listLinuxLoginEvents).not.toHaveBeenCalled()
+
+    await click(wrapper, '登录明细')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ tab: 'events', host_id: '7' })
+    expect(api.listLinuxLoginEvents).toHaveBeenCalledWith(expect.objectContaining({ host_id: 7 }))
+    router.back()
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('statistics')
+    expect(api.getLinuxLoginStatistics).toHaveBeenCalledTimes(2)
+    router.forward()
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('events')
+    expect(api.listLinuxLoginEvents).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([false, true])('进入页签自动采集，仍可手动重采并按授权显示 WHAT：%s', async (allowed) => {
+    if (allowed) store.state.perms = [...view, 'security:linux-login:session-command']
+    const success = (data) => ({ data: { code: 200, data } })
+    getHostList.mockResolvedValue(success({ count: 3, results: [
+      { id: 7, instance_name: 'fidsdb', agent_online: true },
+      { id: 8, instance_name: 'empty-node', agent_online: true },
+      { id: 9, instance_name: 'offline-node', agent_online: false },
+    ] }))
+    getHostStatistics.mockResolvedValue(success({ environments: [], groups: [] }))
+    const stamp = '2026-12-08T09:07:00Z'
+    api.getCurrentLinuxLoginSessions.mockResolvedValue([
+      { host_id: 7, status: 'collected', collected_at: stamp, sessions: [{ user: 'root', tty: 'pts/1', what: 'bash -l' }] },
+      { host_id: 8, status: 'collected', collected_at: stamp, sessions: [] },
+      { host_id: 9, status: 'offline', sessions: null },
+    ])
+    const router = await open()
+    await click(wrapper, '当前会话')
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('sessions')
+    expect(getHostList).toHaveBeenCalledWith({ page: 1, size: 10, search: '' })
+    expect(api.getCurrentLinuxLoginSessions.mock.calls).toEqual([[[7, 8, 9]]])
+    expect(wrapper.find('input[aria-label="账号"]').exists()).toBe(false)
+    await click(wrapper, '采集当前页')
+    await flushPromises()
+    expect(api.getCurrentLinuxLoginSessions.mock.calls).toEqual([[[7, 8, 9]], [[7, 8, 9]]])
+    expect(wrapper.text()).toContain('root')
+    expect(wrapper.text()).toMatch(/empty-node\s*—\s*—\s*0/)
+    expect(wrapper.text()).toMatch(/offline-node\s*—\s*—\s*—\s*—\s*Agent 离线/)
+    const current = wrapper.findComponent({ name: 'CurrentLoginSessions' })
+    expect(current.vm.$.setupState.sessionColumns.some(({ key }) => key === 'what')).toBe(allowed)
+  })
+
+  it('翻页和调整条数自动分批采集，忽略翻页后的旧批次', async () => {
+    const hosts = Array.from({ length: 41 }, (_, index) => ({
+      id: index + 1, instance_name: `node-${index + 1}`, agent_online: true,
+    }))
+    getHostList.mockImplementation(async ({ page, size, search }) => {
+      const matches = search ? hosts.filter(({ instance_name }) => instance_name === search) : hosts
+      return { data: { code: 200, data: { count: matches.length, results: matches.slice((page - 1) * size, page * size) } } }
+    })
+    getHostStatistics.mockResolvedValue({ data: { code: 200, data: { environments: [], groups: [] } } })
+    const receipts = (ids) => ids.map((host_id) => ({
+      host_id, status: 'collected', collected_at: '2026-12-08T09:07:00Z', sessions: [],
+    }))
+    api.getCurrentLinuxLoginSessions.mockImplementation(async (ids) => receipts(ids))
+    await open()
+    await click(wrapper, '当前会话')
+    await flushPromises()
+    const table = wrapper.getComponent({ name: 'CurrentLoginSessions' }).getComponent({ name: 'AuditTableStub' })
+    table.vm.$emit('change', { current: 3, pageSize: 10 })
+    await flushPromises()
+    expect(getHostList).toHaveBeenLastCalledWith({ page: 3, size: 10, search: '' })
+    expect(api.getCurrentLinuxLoginSessions).toHaveBeenLastCalledWith(hosts.slice(20, 30).map(({ id }) => id))
+    api.getCurrentLinuxLoginSessions.mockClear()
+    let finishOldBatch
+    api.getCurrentLinuxLoginSessions
+      .mockImplementationOnce(async (ids) => receipts(ids))
+      .mockImplementationOnce((ids) => new Promise((resolve) => { finishOldBatch = () => resolve(receipts(ids)) }))
+    table.vm.$emit('change', { current: 2, pageSize: 30 })
+    await flushPromises()
+    expect(getHostList).toHaveBeenLastCalledWith({ page: 1, size: 30, search: '' })
+    expect(api.getCurrentLinuxLoginSessions.mock.calls).toEqual(
+      [0, 10].map((offset) => [hosts.slice(offset, offset + 10).map(({ id }) => id)]),
+    )
+    expect(table.text()).toContain('已采集')
+    expect(table.text()).toContain('采集中')
+
+    table.vm.$emit('change', { current: 2, pageSize: 30 })
+    await flushPromises()
+    expect(getHostList).toHaveBeenLastCalledWith({ page: 2, size: 30, search: '' })
+    expect(api.getCurrentLinuxLoginSessions.mock.calls.slice(2)).toEqual(
+      [30, 40].map((offset) => [hosts.slice(offset, offset + 10).map(({ id }) => id)]),
+    )
+    finishOldBatch()
+    await flushPromises()
+    expect(api.getCurrentLinuxLoginSessions).toHaveBeenCalledTimes(4)
+    expect(table.text()).toMatch(/node-31\s*—\s*—\s*0/)
+
+    const search = wrapper.get('input[aria-label="主机名或 IP"]')
+    await search.setValue('node-41')
+    await search.trigger('keydown.enter')
+    await flushPromises()
+    expect(getHostList).toHaveBeenLastCalledWith({ page: 1, size: 30, search: 'node-41' })
+    expect(api.getCurrentLinuxLoginSessions).toHaveBeenLastCalledWith([41])
+  })
+
   it('真实表格在缓存路由中可从有记录切到加载、空结果再返回', async () => {
     const hostName = 'production-application-node-07'
     api.listLinuxLoginHistoryHosts.mockResolvedValue([{ host_id: 7, host_name: hostName, host_ip: '192.0.2.7' }])
@@ -159,6 +329,33 @@ describe('SSH 登录审计', () => {
     expect(wrapper.text()).toContain('没有 SSH 登录审计查看权限')
   })
 
+  it.each([['成功', 'success', '23'], ['失败', 'failure', '2']])('展示单主机账号统计并按已生效的范围查看认证%s明细', async (label, outcome, count) => {
+    api.getLinuxLoginStatistics.mockResolvedValue({
+      configured: true, success: 23, failure: 2, trend: [], source_ips: [], hosts: [],
+    })
+    const router = await open({ tab: 'statistics', host_id: 7 })
+    const accountField = wrapper.get('input[aria-label="账号"]')
+    await accountField.setValue('root')
+    await accountField.trigger('keydown.enter')
+    const sourceField = wrapper.get('input[aria-label="来源 IP"]')
+    await sourceField.setValue('192.0.2.1')
+    await sourceField.trigger('keydown.enter')
+    await flushPromises()
+    const applied = api.getLinuxLoginStatistics.mock.calls.at(-1)[0]
+    expect(applied).toMatchObject({ host_id: 7, account: 'root', source_ip: '192.0.2.1' })
+    expect(wrapper.text()).toContain('账号 root 在主机 node (192.0.2.7) 的 SSH 登录统计')
+    expect(wrapper.text()).toContain('来源 IP：192.0.2.1')
+    expect(wrapper.text()).toContain(dayjs(applied.from).tz('America/New_York').format('YYYY-MM-DD HH:mm:ss'))
+
+    await accountField.setValue('other')
+    const link = wrapper.get(`[aria-label="查看认证${label}明细"]`)
+    expect(link.text()).toBe(count)
+    await link.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('events')
+    expect(api.listLinuxLoginEvents).toHaveBeenLastCalledWith({ ...applied, outcome, pageNumber: 1, pageSize: 50 })
+  })
+
   it('登录统计按范围聚合，点击时间段或失败来源回到带筛选的明细', async () => {
     const from = '2026-03-08T12:00:00.000Z'
     const to = '2026-03-08T12:04:59.999Z'
@@ -167,17 +364,19 @@ describe('SSH 登录审计', () => {
       trend: [{ from, to, success: 10001, failure: 3 }],
       source_ips: [{ key: '192.0.2.1', label: '192.0.2.1', count: 3 }], hosts: [],
     })
-    await open({ host_id: 7 })
+    const router = await open({ host_id: 7 })
     expect(api.getLinuxLoginStatistics).not.toHaveBeenCalled()
     await wrapper.get('select[aria-label="认证结果"]').setValue('success')
     await click(wrapper, '登录统计')
     await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('statistics')
     expect(api.getLinuxLoginStatistics.mock.calls[0][0]).toMatchObject({ host_id: 7 })
     expect(api.getLinuxLoginStatistics.mock.calls[0][0]).not.toHaveProperty('outcome')
     expect(wrapper.get('[aria-label="查看认证事件总数明细"]').text()).toBe('10004')
     const timeLink = wrapper.findAll('a').find((link) => link.text().includes('2026-03-08 08:00:00'))
     await timeLink.trigger('click')
     await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('events')
     expect(api.listLinuxLoginEvents.mock.calls.at(-1)[0]).toMatchObject({ from, to, host_id: 7, pageNumber: 1 })
     expect(api.listLinuxLoginEvents.mock.calls.at(-1)[0]).not.toHaveProperty('outcome')
 

@@ -258,6 +258,32 @@ func (q *Queries) GetLatestLinuxAuditTask(ctx context.Context, arg GetLatestLinu
 	return i, err
 }
 
+const getLinuxAuditArchiveRuleType = `-- name: GetLinuxAuditArchiveRuleType :one
+SELECT v.rule_type, v.rule_config FROM linux_audit_version v
+WHERE v.audit_key = ? AND EXISTS (
+  SELECT 1 FROM linux_audit_task t
+  WHERE t.rule_id = v.rule_id AND t.version = v.version AND t.host_id = ?
+    AND t.action = 'apply'
+)
+`
+
+type GetLinuxAuditArchiveRuleTypeParams struct {
+	AuditKey string `json:"audit_key"`
+	HostID   int64  `json:"host_id"`
+}
+
+type GetLinuxAuditArchiveRuleTypeRow struct {
+	RuleType   string `json:"rule_type"`
+	RuleConfig string `json:"rule_config"`
+}
+
+func (q *Queries) GetLinuxAuditArchiveRuleType(ctx context.Context, arg GetLinuxAuditArchiveRuleTypeParams) (GetLinuxAuditArchiveRuleTypeRow, error) {
+	row := q.db.QueryRowContext(ctx, getLinuxAuditArchiveRuleType, arg.AuditKey, arg.HostID)
+	var i GetLinuxAuditArchiveRuleTypeRow
+	err := row.Scan(&i.RuleType, &i.RuleConfig)
+	return i, err
+}
+
 const getLinuxAuditAssignment = `-- name: GetLinuxAuditAssignment :one
 SELECT rule_id, host_id, instance_name, archive_sync_status FROM linux_audit_assignment
 WHERE rule_id = ? AND host_id = ?

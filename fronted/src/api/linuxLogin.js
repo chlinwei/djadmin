@@ -16,6 +16,9 @@ export const listLinuxLoginEvents = (params) =>
 export const getLinuxLoginStatistics = (params) =>
   responseData(request.get(`${root}statistics/`, params, null, quiet))
 
+export const getCurrentLinuxLoginSessions = (ids) =>
+  responseData(request.get(`${root}current-sessions/`, { ids: ids.join(',') }, 22_000, quiet))
+
 export const listLinuxLoginHistoryHosts = () =>
   responseData(request.get(`${root}hosts/`, {}, null, quiet))
 

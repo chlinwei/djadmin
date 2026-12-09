@@ -2,7 +2,7 @@
 <section>
   <a-alert v-if="!canView" type="warning" show-icon message="没有 SSH 登录审计查看权限" />
   <a-card v-else title="SSH 登录审计" size="small">
-    <div class="login-audit-filters">
+    <div v-if="activeTab !== 'sessions'" class="login-audit-filters">
       <a-select v-model:value="hostId" aria-label="主机" placeholder="全部主机" allow-clear show-search
         option-filter-prop="label" :options="hosts" :loading="hostLoading" :getPopupContainer="getPopupContainer"
         placement="bottomLeft" :list-height="128" :dropdown-match-select-width="320"
@@ -21,7 +21,7 @@
         <span>&nbsp;刷新</span>
       </a-button>
     </div>
-    <a-alert v-if="hostError" class="login-audit-toolbar" type="warning" show-icon
+    <a-alert v-if="activeTab !== 'sessions' && hostError" class="login-audit-toolbar" type="warning" show-icon
       message="主机选项加载失败" :description="hostError">
       <template #action><a-button size="small" @click="loadHosts">重试</a-button></template>
     </a-alert>
@@ -57,9 +57,12 @@
           <a-alert v-else-if="rangeError" type="warning" show-icon :message="rangeError" />
           <a-empty v-else-if="!query" description="请选择查询日期范围" />
           <a-empty v-else-if="statistics && !statistics.configured" description="当前范围内的主机未配置 SSH 登录审计" />
-          <LoginStatistics v-else-if="statistics" :data="statistics" :timezone="timezone" @details="openDetails" />
+          <LoginStatistics v-else-if="statistics" :data="statistics" :scope="statisticsScope" :timezone="timezone" @details="openDetails" />
           <a-empty v-else description="正在查询统计…" />
         </a-spin>
+      </a-tab-pane>
+      <a-tab-pane key="sessions" tab="当前会话">
+        <CurrentLoginSessions v-if="activeTab === 'sessions'" :timezone="timezone" />
       </a-tab-pane>
     </a-tabs>
   </a-card>
@@ -78,7 +81,8 @@
 
 <script setup>
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { message } from 'ant-design-vue'
 import dayjs from 'dayjs'
 import utc from 'dayjs/plugin/utc'
 import tz from 'dayjs/plugin/timezone'
@@ -91,11 +95,19 @@ import { createPagination, tableLocale } from '@/util/tableStyle'
 import { formatTimeWithTimezone } from '@/util/timezone'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime } from '@/util/timezoneRange'
 import LoginStatistics from './LoginStatistics.vue'
+import CurrentLoginSessions from './CurrentLoginSessions.vue'
 
 dayjs.extend(utc)
 dayjs.extend(tz)
 
 const route = useRoute()
+const router = useRouter()
+const tabs = new Set(['events', 'statistics', 'sessions'])
+const offPage = Symbol('off SSH audit route')
+// The URL owns the active tab so reloads and browser history work with cached views.
+const routeTab = computed(() => route.path !== linuxLoginPath ? offPage
+  : tabs.has(route.query.tab) ? route.query.tab : 'events')
+const activeTab = computed(() => routeTab.value === offPage ? 'events' : routeTab.value)
 const canView = computed(canViewLinuxLogin)
 const timezone = computed(() => store.state.user?.timezone || 'Asia/Shanghai')
 const rangeShowTime = computed(() => buildUserTimezoneShowTime(timezone.value))
@@ -126,13 +138,18 @@ const hosts = shallowRef([])
 const hostError = ref('')
 const hostLoading = ref(false)
 const activeEvent = shallowRef(null)
-const activeTab = ref('events')
 const statistics = shallowRef(null)
 const result = shallowRef(null)
 const error = ref('')
 const rangeError = ref('')
 const loading = ref(false)
 const query = shallowRef(null)
+const statisticsScope = computed(() => {
+  const filters = query.value
+  if (!filters?.host_id || !filters.account) return null
+  const host = hosts.value.find(({ value }) => value === filters.host_id)
+  return { ...filters, host: host?.label || `#${filters.host_id}` }
+})
 const pagination = reactive(createPagination(0, 50))
 let requestedPage = 1
 let requestVersion = 0
@@ -265,25 +282,26 @@ function resetAndQuery() {
   rangeError.value = ''
   activeEvent.value = null
   loading.value = false
-  query.value = canView.value ? filterQuery() : null
+  query.value = canView.value && activeTab.value !== 'sessions' ? filterQuery() : null
   return activeTab.value === 'statistics' ? loadStatistics() : loadPage(1)
 }
 const { schedule, submitNow } = useListFilter(resetAndQuery)
 
 function changeTab(tab) {
-  activeTab.value = tab
-  submitNow()
+  return router.push({ query: { ...route.query, tab }, hash: route.hash })
+    .catch(() => message.error('切换 SSH 登录审计页签失败'))
 }
 
 function openDetails({ result: selectedOutcome, host, ip, from, to }) {
+  const filters = query.value
+  if (!filters) return
   outcome.value = selectedOutcome
-  if (host) hostId.value = Number(host)
-  if (ip) sourceIP.value = ip
-  if (from && to) {
-    const range = [dayjs(from).tz(timezone.value), dayjs(to).tz(timezone.value)]
-    for (const endpoint of range) presetEndpoints.add(endpoint)
-    dates.value = range
-  }
+  hostId.value = host ? Number(host) : filters.host_id
+  account.value = filters.account || ''
+  sourceIP.value = ip || filters.source_ip || ''
+  const range = [dayjs(from ?? filters.from).tz(timezone.value), dayjs(to ?? filters.to).tz(timezone.value)]
+  for (const endpoint of range) presetEndpoints.add(endpoint)
+  dates.value = range
   changeTab('events')
 }
 
@@ -302,17 +320,18 @@ function updateSourceIP(value) {
   schedule(value)
 }
 
-const offPage = Symbol('off SSH audit route')
 const routeHost = computed(() => route.path === linuxLoginPath ? route.query.host_id : offPage)
-watch([routeHost, canView], ([value, allowed]) => {
-  if (value === offPage) {
+watch([routeTab, routeHost, canView], ([tab, value, allowed], [previousTab, previousHost, wasAllowed]) => {
+  if (tab === offPage) {
     activeEvent.value = null
     return
   }
-  const id = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : undefined
-  hostId.value = Number.isSafeInteger(id) ? id : undefined
-  if (hostId.value) activeTab.value = 'events'
-  if (allowed) loadHosts()
+  if (value !== previousHost || !previousTab) {
+    const id = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : undefined
+    hostId.value = Number.isSafeInteger(id) ? id : undefined
+  }
+  if (allowed && tab !== 'sessions' &&
+    (!wasAllowed || value !== previousHost || previousTab === 'sessions' || previousTab === offPage)) loadHosts()
   if (!allowed) hosts.value = []
   submitNow()
 }, { immediate: true })

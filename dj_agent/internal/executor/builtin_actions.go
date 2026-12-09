@@ -112,6 +112,8 @@ func (e *Executor) runBuiltinAction(ctx context.Context, job protocol.Job) (prot
 		return configureAuditArchive(ctx, job), true
 	case actionConfigureSSHLoginArchive:
 		return configureSSHLoginArchive(ctx, job), true
+	case "observe_login_sessions":
+		return observeLoginSessions(ctx, job), true
 	case "configure_audit_archive":
 		return failedJobResult(job, time.Now(), errors.New("whole-file Linux audit archive actions are no longer supported")), true
 	case actionCheckFilebeatPaths:

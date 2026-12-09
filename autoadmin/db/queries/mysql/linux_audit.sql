@@ -124,6 +124,15 @@ WHERE v.audit_key = sqlc.arg(audit_key) AND EXISTS (
   WHERE t.rule_id = v.rule_id AND t.version = v.version AND t.host_id = sqlc.arg(host_id)
     AND t.host_name = sqlc.arg(host_name) AND t.action = 'apply'
 );
+
+-- name: GetLinuxAuditArchiveRuleType :one
+SELECT v.rule_type, v.rule_config FROM linux_audit_version v
+WHERE v.audit_key = sqlc.arg(audit_key) AND EXISTS (
+  SELECT 1 FROM linux_audit_task t
+  WHERE t.rule_id = v.rule_id AND t.version = v.version AND t.host_id = sqlc.arg(host_id)
+    AND t.action = 'apply'
+);
+
 -- name: RecordLinuxAuditArchiveRoute :exec
 -- conflict: host_id, cluster_id, stream
 INSERT INTO linux_audit_archive_route (host_id, cluster_id, stream, rule_id)

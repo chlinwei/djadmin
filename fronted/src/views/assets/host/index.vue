@@ -130,6 +130,24 @@
                         <a-radio-button value="clock_abnormal">时钟异常</a-radio-button>
                     </a-radio-group>
                 </a-col>
+                <a-col class="tool-item">
+                    <a-select
+                        :value="scopeEnvironmentId || undefined"
+                        :options="hostEnvironmentFilterOptions"
+                        :loading="hostEnvironmentLoading"
+                        :getPopupContainer="getPopupContainer"
+                        :virtual="false"
+                        aria-label="按环境筛选"
+                        placeholder="全部环境"
+                        class="host-environment-filter"
+                        size="large"
+                        allow-clear
+                        show-search
+                        option-filter-prop="label"
+                        @dropdown-visible-change="loadHostEnvironmentOptions"
+                        @change="changeHostEnvironment"
+                    />
+                </a-col>
                 <a-col class="AddBtn tool-item" v-permission="'assets:hosts:create'">
                     <a-button size="large" @click="handleAdd">
                         <FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />
@@ -196,7 +214,7 @@
                     <span>主机列表</span>
                     <a-tag v-if="selectedGroupId" color="cyan" style="margin-left: 8px;">{{ selectedGroupName || '当前分组' }}</a-tag>
                     <a-tag v-else color="default" style="margin-left: 8px;">全部分组</a-tag>
-                    <a-tag v-if="scopeEnvironmentId" color="cyan">{{ datasources[0]?.environment_name || `环境 #${scopeEnvironmentId}` }}</a-tag>
+                    <a-tag v-if="scopeEnvironmentId" color="cyan">{{ hostEnvironmentLabel }}</a-tag>
                 </template>
 
                 <a-table
@@ -588,6 +606,7 @@ import {
     batchRefreshHostInfo,
     getHostById,
     getHostList,
+    getHostStatistics,
     getCredentialOptionList,
     installAgents,
     saveOrCreateHost,
@@ -629,6 +648,9 @@ const hostIdSearchText = ref('')
 const activeHostIdFilter = ref(null)
 const agentStatusFilter = ref('all')
 const scopeEnvironmentId = ref(0)
+const hostEnvironmentOptions = ref([])
+const hostEnvironmentLoading = ref(false)
+const hostEnvironmentLoaded = ref(false)
 const selectedGroupId = ref(0)
 const selectedGroupName = ref('全部分组')
 const groupDialogVisible = ref(false)
@@ -1553,6 +1575,38 @@ const handleCancel = () => {
 
 // 关键词与精确 ID 互斥，两个输入共用计时器，最后编辑的字段生效。
 let pendingHostFilter = null
+const hostEnvironmentLabel = computed(() => hostEnvironmentOptions.value.find(({ value }) => value === scopeEnvironmentId.value)?.label
+    || datasources.value.find(({ environment }) => environment === scopeEnvironmentId.value)?.environment_name
+    || `环境 #${scopeEnvironmentId.value}`)
+const hostEnvironmentFilterOptions = computed(() => scopeEnvironmentId.value
+    && !hostEnvironmentOptions.value.some(({ value }) => value === scopeEnvironmentId.value)
+    ? [...hostEnvironmentOptions.value, { value: scopeEnvironmentId.value, label: hostEnvironmentLabel.value }]
+    : hostEnvironmentOptions.value)
+
+async function loadHostEnvironmentOptions(open) {
+    if (!open || hostEnvironmentLoaded.value || hostEnvironmentLoading.value) return
+    hostEnvironmentLoading.value = true
+    try {
+        // Use assigned environments so host viewers do not need environment-management permissions.
+        const { data } = await getHostStatistics()
+        if (data?.code !== 200 || !Array.isArray(data.data?.environments)) {
+            throw new Error(data?.code !== 200 ? data?.msg : '环境选项数据格式无效')
+        }
+        hostEnvironmentOptions.value = data.data.environments.map(({ id, name }) => ({ value: id, label: name }))
+        hostEnvironmentLoaded.value = true
+    } catch (error) {
+        message.error(error?.message || '获取主机环境筛选选项失败')
+    } finally {
+        hostEnvironmentLoading.value = false
+    }
+}
+
+function changeHostEnvironment(id) {
+    scopeEnvironmentId.value = id || 0
+    state.selectedRowKeys = []
+    return submitNow()
+}
+
 const validHostIdText = (text) => !text || (/^\d+$/.test(text) && Number.isSafeInteger(Number(text)) && Number(text) > 0)
 const { schedule, submitNow, cancel: cancelScheduledFilter } = useListFilter(async () => {
     const field = pendingHostFilter
@@ -1599,6 +1653,7 @@ const resetAllFilters = async () => {
     hostIdSearchText.value = ''
     activeHostIdFilter.value = null
     agentStatusFilter.value = 'all'
+    scopeEnvironmentId.value = 0
     selectedGroupId.value = 0
     selectedGroupName.value = '全部分组'
     pagination.current = 1
@@ -1845,6 +1900,10 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.host-environment-filter {
+    width: 160px;
+}
+
 :deep(.row-collect-failed) > td {
     background-color: #fff1f0;
 }

@@ -22,6 +22,9 @@ vi.mock('@/api/assets/host/index.js', () => ({
     })
   ),
   getHostList: vi.fn(() => Promise.resolve({ data: { code: 200, data: { results: [], count: 0 } } })),
+  getHostStatistics: vi.fn(() => Promise.resolve({ data: { code: 200, data: {
+    environments: [{ id: 9, name: '生产' }, { id: 12, name: '测试' }],
+  } } })),
   batchRefreshHostInfo: vi.fn(() => Promise.resolve({ data: { code: 200, data: { hosts: [] } } })),
   saveOrCreateHost: vi.fn(() => Promise.resolve({ data: { code: 200, msg: 'success' } })),
   installAgents: vi.fn(() => Promise.resolve({ data: { code: 200, data: { automation_job_id: 1, jobs: [1] } } })),
@@ -442,7 +445,7 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
     const route = useRoute()
     route.query = { environment: '9', group_id: '3', agent_status: agentStatus }
     hostApi.getHostList.mockResolvedValueOnce({ data: { code: 200, data: {
-      results: [{ id: 7, agent_online: agentStatus === 'online', environment_name: '生产' }], count: 21,
+      results: [{ id: 7, agent_online: agentStatus === 'online', environment: 9, environment_name: '生产' }], count: 21,
     } } })
     const wrapper = mount(HostPage, {
       global: {
@@ -470,6 +473,52 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
     } finally {
       wrapper.unmount()
       route.query = {}
+    }
+  })
+
+  it('只读用户可从列表叠加环境、分组和状态筛选，清空环境保留其他条件', async () => {
+    const originalPermissions = store.state.perms
+    store.state.perms = ['assets:hosts:view']
+    const SelectStub = {
+      props: ['value', 'options'],
+      emits: ['dropdownVisibleChange', 'change'],
+      template: `<select :value="value ?? ''" @focus="$emit('dropdownVisibleChange', true)"
+        @change="$emit('change', $event.target.value ? Number($event.target.value) : undefined)">
+        <option value="">全部环境</option><option v-for="item in options" :key="item.value" :value="item.value">{{ item.label }}</option>
+      </select>`,
+    }
+    const wrapper = shallowMount(HostPage, {
+      global: { stubs: { ASelect: SelectStub, Dialog: true }, directives: { permission } },
+    })
+    try {
+      await flushPromises()
+      const state = wrapper.vm.$.setupState
+      await state.onGroupSelect({ key: 3, name: 'wuhan' })
+      state.agentStatusFilter = 'offline'
+      state.pagination.current = 2
+      const select = wrapper.get('select[aria-label="按环境筛选"]')
+      expect(hostApi.getHostStatistics).not.toHaveBeenCalled()
+      await select.trigger('focus')
+      await flushPromises()
+      expect(hostApi.getHostStatistics).toHaveBeenCalledOnce()
+      expect(select.text()).toContain('生产')
+      await select.setValue('9')
+      await flushPromises()
+      expect(hostApi.getHostList).toHaveBeenLastCalledWith(expect.objectContaining({
+        environment: 9, group_id: 3, agent_status: 'offline', page: 1,
+      }))
+      await select.setValue('')
+      await flushPromises()
+      expect(hostApi.getHostList.mock.lastCall[0]).toMatchObject({ group_id: 3, agent_status: 'offline', page: 1 })
+      expect(hostApi.getHostList.mock.lastCall[0]).not.toHaveProperty('environment')
+      await select.setValue('12')
+      await flushPromises()
+      await state.resetAllFilters()
+      expect(hostApi.getHostList.mock.lastCall[0]).not.toHaveProperty('environment')
+      expect(hostApi.getHostList.mock.lastCall[0]).not.toHaveProperty('group_id')
+    } finally {
+      wrapper.unmount()
+      store.state.perms = originalPermissions
     }
   })
 

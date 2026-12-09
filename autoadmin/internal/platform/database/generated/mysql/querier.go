@@ -598,6 +598,7 @@ type Querier interface {
 	// 没有问题记录的通过结果也必须参与时序判断，防止较早失败迟到时把已通过的主机标为未解决。
 	GetLatestSecurityRuleObservation(ctx context.Context, arg GetLatestSecurityRuleObservationParams) (GetLatestSecurityRuleObservationRow, error)
 	GetLatestTargetInstallHistory(ctx context.Context, targetID sql.NullInt64) (GetLatestTargetInstallHistoryRow, error)
+	GetLinuxAuditArchiveRuleType(ctx context.Context, arg GetLinuxAuditArchiveRuleTypeParams) (GetLinuxAuditArchiveRuleTypeRow, error)
 	GetLinuxAuditAssignment(ctx context.Context, arg GetLinuxAuditAssignmentParams) (LinuxAuditAssignment, error)
 	GetLinuxAuditEventRuleType(ctx context.Context, arg GetLinuxAuditEventRuleTypeParams) (GetLinuxAuditEventRuleTypeRow, error)
 	GetLinuxAuditRule(ctx context.Context, id int64) (GetLinuxAuditRuleRow, error)

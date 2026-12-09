@@ -57,6 +57,7 @@ func TestSSHLoginPermissionsAndMethods(t *testing.T) {
 	}{
 		{http.MethodGet, "/events/", read},
 		{http.MethodGet, "/statistics/", read},
+		{http.MethodGet, "/current-sessions/", read},
 		{http.MethodGet, "/hosts/bad/settings/", read},
 		{http.MethodPut, "/hosts/bad/settings/", write},
 		{http.MethodPost, "/hosts/bad/enable/", write},

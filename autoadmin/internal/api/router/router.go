@@ -435,7 +435,12 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	deployments.PATCH("/:id/", middleware.RequirePermission("assets:applications:update"), assetsHandler.UpdateApplicationDeployment)
 	deployments.POST("/batch-delete/", middleware.RequirePermission("assets:applications:delete"), assetsHandler.BatchDeleteApplicationDeployments)
 
-	inspectionHandler := inspection.NewHandler(database, gateway, agentScope)
+	// 巡检、监控和日志采集共用凭据加解密器，避免各自初始化不同的密钥。
+	secretEncryptor, err := assets.NewSecretEncryptor(credentialEncryptionKey, djangoSecret)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	inspectionHandler := inspection.NewHandler(database, gateway, agentScope, secretEncryptor)
 	// Cron-configured inspection tasks are dispatched from the API process because
 	// executions go through the in-process Agent gateway.
 	inspectionGroups := engine.Group("/sys/inspection/groups", middleware.Authenticate(tokens))
@@ -451,19 +456,16 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	inspectionTasks.PATCH("/:id/", middleware.RequirePermission("inspection:tasks:update"), inspectionHandler.SaveTask)
 	inspectionTasks.POST("/batch-delete/", middleware.RequirePermission("inspection:tasks:delete"), inspectionHandler.BatchDeleteTasks)
 	inspectionTasks.POST("/:id/run/", middleware.RequirePermission("inspection:tasks:run"), inspectionHandler.RunTask)
+	inspectionTasks.GET("/:id/bindings/:bindingId/credentials/", middleware.RequirePermission("inspection:view"),
+		middleware.RequirePermission("inspection:tasks:update"), middleware.RequirePermission(inspection.CredentialAuthorizePermission), inspectionHandler.GetBindingCredentials)
+	inspectionTasks.POST("/:id/bindings/:bindingId/credentials/", middleware.RequirePermission("inspection:view"),
+		middleware.RequirePermission("inspection:tasks:update"), middleware.RequirePermission(inspection.CredentialAuthorizePermission), inspectionHandler.AuthorizeBindingCredentials)
 	inspectionExecutions := engine.Group("/sys/inspection/executions", middleware.Authenticate(tokens))
 	inspectionExecutions.GET("/", middleware.RequirePermission("inspection:view"), inspectionHandler.ListExecutions)
 	inspectionExecutions.GET("/:id/", middleware.RequirePermission("inspection:view"), inspectionHandler.GetExecution)
 	inspectionExecutions.POST("/:id/cancel/", middleware.RequirePermission("inspection:executions:cancel"), inspectionHandler.CancelExecution)
 
-	// 监控域与日志采集域共用的两件依赖，集中构造后分别注入，避免各自再建一份：
-	// 凭据加解密器（读写 Elasticsearch 集群口令等敏感配置）、软件包根目录
-	//（autoadmin 自身的 media 目录：monitor_packages/ 与 agent_packages/）。
-	// Django 后端已废弃（源码已移出版本库），包存储随之从 MEDIA_ROOT 迁出。
-	secretEncryptor, err := assets.NewSecretEncryptor(credentialEncryptionKey, djangoSecret)
-	if err != nil {
-		return nil, nil, nil, err
-	}
+	// 监控与日志采集共用 autoadmin 的软件包根目录（media）。
 	packageRoot, err := filepath.Abs("media")
 	if err != nil {
 		return nil, nil, nil, err

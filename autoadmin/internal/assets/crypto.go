@@ -42,6 +42,10 @@ func (encryptor *secretEncryptor) Encrypt(value string) (string, error) {
 	if value == "" || len(value) >= len(encryptedPrefix) && value[:len(encryptedPrefix)] == encryptedPrefix {
 		return value, nil
 	}
+	return encryptor.encryptPlaintext(value)
+}
+
+func (encryptor *secretEncryptor) encryptPlaintext(value string) (string, error) {
 	block, err := aes.NewCipher(encryptor.key[16:])
 	if err != nil {
 		return "", err
@@ -64,6 +68,13 @@ func (encryptor *secretEncryptor) Encrypt(value string) (string, error) {
 	_, _ = signature.Write(token)
 	token = append(token, signature.Sum(nil)...)
 	return encryptedPrefix + base64.URLEncoding.EncodeToString(token), nil
+}
+
+func (encryptor *SecretEncryptor) DecryptApplicationPassword(authType int32, value string) (string, error) {
+	if authType != credentialAuthApplicationPassword || !strings.HasPrefix(value, encryptedPrefix) {
+		return "", fmt.Errorf("invalid application password credential")
+	}
+	return encryptor.Decrypt(value)
 }
 
 func (encryptor *SecretEncryptor) Decrypt(value string) (string, error) {

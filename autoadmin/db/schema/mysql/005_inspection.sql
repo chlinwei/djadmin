@@ -13,6 +13,7 @@ CREATE TABLE `inspection_group` (
   `category` varchar(16) NOT NULL DEFAULT 'general',
   `application_id` bigint DEFAULT NULL,
   `params` json NOT NULL,
+  `shared_env` json NOT NULL DEFAULT (JSON_ARRAY()),
   PRIMARY KEY (`id`),
   UNIQUE KEY `name` (`name`)
 );
@@ -47,6 +48,8 @@ CREATE TABLE `inspection_task` (
   `last_run_time` datetime(6) DEFAULT NULL,
   `next_run_time` datetime(6) DEFAULT NULL,
   `inspection_name` varchar(128) NOT NULL,
+  `project_id` bigint NOT NULL,
+  `environment_id` bigint NOT NULL,
   PRIMARY KEY (`id`),
   CONSTRAINT `inspection_task_group_fk` FOREIGN KEY (`group_id`) REFERENCES `inspection_group` (`id`)
 );
@@ -62,8 +65,11 @@ CREATE TABLE `inspection_task_group` (
   `instance_mode` varchar(8) DEFAULT NULL,
   `service_id` bigint DEFAULT NULL,
   `param_values` json NOT NULL,
+  `credential_grant` json DEFAULT NULL,
+  `binding_order` int NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `unique_inspection_task_group` (`task_id`,`group_id`)
+  KEY `idx_inspection_task_binding_task` (`task_id`),
+  KEY `idx_inspection_task_binding_group` (`group_id`)
 );
 
 CREATE TABLE `inspection_execution` (
@@ -104,6 +110,7 @@ CREATE TABLE `inspection_result` (
   `severity` varchar(16) NOT NULL,
   `group_id` bigint DEFAULT NULL,
   `group_name` varchar(128) NOT NULL DEFAULT '',
+  `binding_id` bigint DEFAULT NULL,
   PRIMARY KEY (`id`),
   CONSTRAINT `inspection_result_target_fk` FOREIGN KEY (`target_id`) REFERENCES `inspection_target_execution` (`id`)
 );

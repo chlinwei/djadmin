@@ -55,6 +55,20 @@ func (gateway *Gateway) IsOnline(instanceName string) bool {
 	return gateway.sessions[instanceName] != nil
 }
 
+// ReadySessionGeneration pins delivery to the active instance session without depending on its network path.
+func (gateway *Gateway) ReadySessionGeneration(instanceName string) uint64 {
+	if gateway == nil {
+		return 0
+	}
+	gateway.mu.RLock()
+	defer gateway.mu.RUnlock()
+	sess := gateway.sessions[instanceName]
+	if sess == nil || !sess.ready {
+		return 0
+	}
+	return sess.generation
+}
+
 // ReadySessionGenerations lets reconcilers invalidate receipts after a reconnect,
 // even if no offline poll occurred between the two sessions.
 func (gateway *Gateway) ReadySessionGenerations() map[string]uint64 {

@@ -744,6 +744,7 @@ type InspectionGroup struct {
 	Category      string          `json:"category"`
 	ApplicationID sql.NullInt64   `json:"application_id"`
 	Params        json.RawMessage `json:"params"`
+	SharedEnv     json.RawMessage `json:"shared_env"`
 }
 
 type InspectionResult struct {
@@ -762,6 +763,7 @@ type InspectionResult struct {
 	Severity      string          `json:"severity"`
 	GroupID       sql.NullInt64   `json:"group_id"`
 	GroupName     string          `json:"group_name"`
+	BindingID     sql.NullInt64   `json:"binding_id"`
 }
 
 type InspectionTargetExecution struct {
@@ -798,6 +800,8 @@ type InspectionTask struct {
 	LastRunTime    sql.NullTime   `json:"last_run_time"`
 	NextRunTime    sql.NullTime   `json:"next_run_time"`
 	InspectionName string         `json:"inspection_name"`
+	ProjectID      int64          `json:"project_id"`
+	EnvironmentID  int64          `json:"environment_id"`
 }
 
 type InspectionTaskGroup struct {
@@ -811,6 +815,8 @@ type InspectionTaskGroup struct {
 	InstanceMode     sql.NullString  `json:"instance_mode"`
 	ServiceID        sql.NullInt64   `json:"service_id"`
 	ParamValues      json.RawMessage `json:"param_values"`
+	CredentialGrant  json.RawMessage `json:"credential_grant"`
+	BindingOrder     int32           `json:"binding_order"`
 }
 
 type LinuxAuditArchiveRoute struct {

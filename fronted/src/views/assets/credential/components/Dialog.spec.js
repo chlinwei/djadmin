@@ -7,7 +7,7 @@ import { getCredentailById, SaveOrCreateCredential } from '@/api/assets/credenti
 vi.mock('@/api/assets/credential/index', () => ({ getCredentailById: vi.fn(), SaveOrCreateCredential: vi.fn() }))
 
 describe('凭证配置', () => {
-  it.each([[1, 'password'], [2, 'private_key']])('只读认证类型 %i 仅回显掩码，不能提交', async (auth_type, key) => {
+  it.each([[1, 'password'], [2, 'private_key'], [3, 'password']])('只读认证类型 %i 仅回显掩码，不能提交', async (auth_type, key) => {
     getCredentailById.mockResolvedValue({ data: { code: 200, data: { id: 8, name: 'SSH', auth_type, [key]: 'synthetic-test-value' } } })
     const wrapper = mount(Dialog, {
       props: { open: true, readOnly: true, item_id: 8, title: '查看凭证' },
@@ -25,6 +25,10 @@ describe('凭证配置', () => {
       SaveOrCreateCredential.mockResolvedValue({ data: { code: 200 } })
       await state.save()
       expect(SaveOrCreateCredential).toHaveBeenCalledWith(expect.objectContaining({ id: 8, [key]: '******' }))
+      if (auth_type === 3) {
+        expect(wrapper.text()).not.toMatch(/用户名|端口/)
+        expect(SaveOrCreateCredential).toHaveBeenCalledWith(expect.objectContaining({ username: '', port: 0, private_key: null }))
+      }
     } finally { wrapper.unmount(); vi.clearAllMocks() }
   })
 })

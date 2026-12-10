@@ -102,6 +102,8 @@ flowchart LR
 
 ## 只读与动作权限矩阵
 
+巡检任务绑定任一声明应用密码的组时，创建、编辑（含启停、调度及移除绑定）、手动单次或批量运行均要求对应动作权限 **且** 具备 `inspection:credentials:authorize`；该权限本身不授予编辑或运行能力。仅查看不要求凭据授权。
+
 可查看的页面必须具备完整的目录 → 页面 → 查询授权链，不能仅注册路由或仅给 admin 分配新菜单。授权按角色编码，不按用户名：`000072` 匹配角色编码 `view`，不代表给登录名 `view` 授权。`000073` 为角色编码 `readonly` 补授「维护窗口」页面，不授予动作权限。该角色还需已有「监控中心 → 通知管理」目录和 `monitor:view`。若角色在迁移后创建，需在角色管理中勾选相同的目录与查看权限。重新登录后按新菜单验证列表和详情。
 
 只读角色仅选择目录、页面及 `:view` / `:list` 权限点，不选择新增、编辑、删除、管理、
@@ -119,6 +121,7 @@ flowchart LR
 | 监控目标 | `monitor:view` | 编辑用 `monitor:update` | 新建同时需 `monitor:create` + `monitor:execute`；删除同时需 `monitor:delete` + `monitor:execute` |
 | 日志采集 | `monitor:view` + `monitor:log_collect:view` | 纳管还需 `monitor:log_collect:create` + `monitor:log_collect:execute` | 安装、重试、取消、启停、配置下发用 `monitor:log_collect:execute`；删除另需 `monitor:log_collect:delete` |
 | 日志数据清理 | `monitor:view` 只能检索/查看 | 不沿用普通配置删除权限 | 两个清理入口均另需 `monitor:logs:delete` |
+| 巡检应用密码 | `inspection:view` 可查看巡检配置，不可列出应用密码候选 | 授权、撤销需 `inspection:view`、`inspection:tasks:update` 和 `inspection:credentials:authorize` | `000092` 注册独立权限，不自动向角色授予 |
 
 监控及日志采集的动作权限保留上述查看权限作为共同前提，多码必须全部具备。
 配置预览、状态观测、日志查询和实时文件查看不提供启动终端或下发配置能力。

@@ -187,6 +187,7 @@ type inspectionResultResponse struct {
 	Status        string          `json:"status"`
 	Severity      string          `json:"severity"`
 	GroupID       *int64          `json:"group_id"`
+	BindingID     *int64          `json:"binding_id"`
 	GroupName     string          `json:"group_name"`
 	ExpectedValue json.RawMessage `json:"expected_value"`
 	ActualValue   json.RawMessage `json:"actual_value"`
@@ -255,6 +256,7 @@ func (handler *Handler) listExecutionResults(ctx context.Context, executionID in
 			groupID := row.GroupID.Int64
 			item.GroupID = &groupID
 		}
+		item.BindingID = nullableInt64Ptr(row.BindingID)
 		results[row.TargetID] = append(results[row.TargetID], item)
 	}
 	return results, nil

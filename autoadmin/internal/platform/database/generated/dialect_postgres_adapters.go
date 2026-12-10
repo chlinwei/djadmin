@@ -49,14 +49,6 @@ func (q *Queries) CountBusinessEnvironments(ctx context.Context, arg CountBusine
 	return q.Queries.CountBusinessEnvironments(ctx, arg.Pattern)
 }
 
-type CountCredentialsParams struct {
-	Pattern sql.NullString `json:"pattern"`
-}
-
-func (q *Queries) CountCredentials(ctx context.Context, arg CountCredentialsParams) (int64, error) {
-	return q.Queries.CountCredentials(ctx, arg.Pattern)
-}
-
 type CountHostGroupsParams struct {
 	Pattern sql.NullString `json:"pattern"`
 }
@@ -127,7 +119,7 @@ type CountAlertHistoriesParams struct {
 func (q *Queries) CountAlertHistories(ctx context.Context, arg CountAlertHistoriesParams) (int64, error) {
 	return q.Queries.CountAlertHistories(ctx, postgres.CountAlertHistoriesParams{
 		RuleGroup: arg.RuleGroup,
-		ID: arg.ID, State: arg.State, Severity: arg.Severity, Keyword: arg.Keyword,
+		ID:        arg.ID, State: arg.State, Severity: arg.Severity, Keyword: arg.Keyword,
 		StartTime: arg.StartTime, EndTime: arg.EndTime,
 		LabelKey: labelKeyArg(arg.LabelKey), LabelValue: nullStringArg(arg.LabelValue),
 		NotificationStatus:     arg.NotificationStatus,
@@ -154,7 +146,7 @@ type ListAlertHistoriesParams struct {
 func (q *Queries) ListAlertHistories(ctx context.Context, arg ListAlertHistoriesParams) ([]ListAlertHistoriesRow, error) {
 	return q.Queries.ListAlertHistories(ctx, postgres.ListAlertHistoriesParams{
 		RuleGroup: arg.RuleGroup,
-		ID: arg.ID, State: arg.State, Severity: arg.Severity, Keyword: arg.Keyword,
+		ID:        arg.ID, State: arg.State, Severity: arg.Severity, Keyword: arg.Keyword,
 		StartTime: arg.StartTime, EndTime: arg.EndTime,
 		LabelKey: labelKeyArg(arg.LabelKey), LabelValue: nullStringArg(arg.LabelValue),
 		NotificationStatus:     arg.NotificationStatus,

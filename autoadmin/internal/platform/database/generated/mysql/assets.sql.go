@@ -269,15 +269,22 @@ func (q *Queries) CountClusterProfiles(ctx context.Context, arg CountClusterProf
 
 const countCredentials = `-- name: CountCredentials :one
 SELECT COUNT(*) FROM assets_credential
-WHERE COALESCE(name, '') LIKE ? OR COALESCE(username, '') LIKE ? OR COALESCE(remark, '') LIKE ?
+WHERE (auth_type IN (1, 2) OR auth_type = ?)
+  AND (COALESCE(name, '') LIKE ? OR COALESCE(username, '') LIKE ? OR COALESCE(remark, '') LIKE ?)
 `
 
 type CountCredentialsParams struct {
-	Pattern sql.NullString `json:"pattern"`
+	ApplicationAuthType int32          `json:"application_auth_type"`
+	Pattern             sql.NullString `json:"pattern"`
 }
 
 func (q *Queries) CountCredentials(ctx context.Context, arg CountCredentialsParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countCredentials, arg.Pattern, arg.Pattern, arg.Pattern)
+	row := q.db.QueryRowContext(ctx, countCredentials,
+		arg.ApplicationAuthType,
+		arg.Pattern,
+		arg.Pattern,
+		arg.Pattern,
+	)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -3738,18 +3745,21 @@ func (q *Queries) ListClusterProfiles(ctx context.Context, arg ListClusterProfil
 
 const listCredentials = `-- name: ListCredentials :many
 SELECT id, create_time, update_time, remark, name, password, private_key, auth_type, username, port FROM assets_credential
-WHERE COALESCE(name, '') LIKE ? OR COALESCE(username, '') LIKE ? OR COALESCE(remark, '') LIKE ?
+WHERE (auth_type IN (1, 2) OR auth_type = ?)
+  AND (COALESCE(name, '') LIKE ? OR COALESCE(username, '') LIKE ? OR COALESCE(remark, '') LIKE ?)
 ORDER BY name, id LIMIT ? OFFSET ?
 `
 
 type ListCredentialsParams struct {
-	Pattern sql.NullString `json:"pattern"`
-	Limit   int32          `json:"limit"`
-	Offset  int32          `json:"offset"`
+	ApplicationAuthType int32          `json:"application_auth_type"`
+	Pattern             sql.NullString `json:"pattern"`
+	Limit               int32          `json:"limit"`
+	Offset              int32          `json:"offset"`
 }
 
 func (q *Queries) ListCredentials(ctx context.Context, arg ListCredentialsParams) ([]AssetsCredential, error) {
 	rows, err := q.db.QueryContext(ctx, listCredentials,
+		arg.ApplicationAuthType,
 		arg.Pattern,
 		arg.Pattern,
 		arg.Pattern,

@@ -59,7 +59,7 @@ func (handler *Handler) dispatchDueTasks(ctx context.Context) {
 			NextRunTime: sql.NullTime{Time: next, Valid: true}, UpdateTime: now,
 			ID: row.ID, Now: row.NextRunTime,
 		}
-		executionID, message, runErr := handler.startRunWithClaim(ctx, row.ID, "scheduled", 0, "scheduler", &claim)
+		executionID, message, runErr := handler.startRunWithClaim(ctx, row.ID, "scheduled", 0, "scheduler", &claim, nil)
 		switch {
 		case runErr != nil:
 			slog.Error("dispatch scheduled inspection", "task_id", row.ID, "error", runErr)

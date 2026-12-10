@@ -120,7 +120,8 @@ const state = reactive({
 import { getCredentailList } from '@/api/assets/credential';
 const AUTH_TYPE_MAP = {
     1: "密码认证",
-    2: "公钥认证"
+    2: "公钥认证",
+    3: "应用密码"
 }
 const columns = [
     {

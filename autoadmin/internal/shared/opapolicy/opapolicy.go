@@ -15,10 +15,23 @@ var ReservedInputKeys = map[string]bool{"host": true, "vars": true}
 
 // inputRefPattern 匹配策略里对 input.<key> 的引用（取首段 key）。
 var inputRefPattern = regexp.MustCompile(`input\.([A-Za-z_][A-Za-z0-9_]*)`)
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func ValidEnvironmentName(name string) bool {
+	return envNamePattern.MatchString(name)
+}
 
 // Validate 校验 OPA 检查项 config（反序列化后的对象）。
 // 返回 "" 表示合法，否则为面向用户的错误描述。
 func Validate(config map[string]any) string {
+	return validate(config, false)
+}
+
+func ValidateInspection(config map[string]any) string {
+	return validate(config, true)
+}
+
+func validate(config map[string]any, allowCredentialEnv bool) string {
 	policy, _ := config["policy"].(string)
 	if strings.TrimSpace(policy) == "" {
 		return "OPA 策略不能为空"
@@ -58,6 +71,37 @@ func Validate(config map[string]any) string {
 				case "raw", "lines", "json":
 				default:
 					return fmt.Sprintf("采集 %q 的 parse 仅支持 raw/lines/json", key)
+				}
+			}
+			if rawEnv, exists := entry["env"]; exists {
+				env, ok := rawEnv.(map[string]any)
+				if field != "input_commands" || !ok {
+					return fmt.Sprintf("采集 %q 的 env 只能是命令的环境变量对象", key)
+				}
+				for name, rawValue := range env {
+					value, ok := rawValue.(string)
+					if !ValidEnvironmentName(name) || !ok || strings.ContainsRune(value, 0) {
+						return fmt.Sprintf("采集 %q 的环境变量名称或值无效", key)
+					}
+				}
+				if raw, exists := entry["credential_env"]; exists {
+					if !allowCredentialEnv {
+						return fmt.Sprintf("采集 %q 的 credential_env 仅支持巡检中心", key)
+					}
+					names, ok := raw.([]any)
+					if field != "input_commands" || !hasCommand || !ok || len(names) == 0 {
+						return fmt.Sprintf("采集 %q 的 credential_env 必须是非空命令环境变量名称数组", key)
+					}
+					env, _ := entry["env"].(map[string]any)
+					seen := make(map[string]bool, len(names))
+					for _, rawName := range names {
+						name, ok := rawName.(string)
+						_, inEnv := env[name]
+						if !ok || !ValidEnvironmentName(name) || seen[name] || inEnv {
+							return fmt.Sprintf("采集 %q 的凭据变量无效、重复或与普通环境变量冲突", key)
+						}
+						seen[name] = true
+					}
 				}
 			}
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -32,6 +33,8 @@ const (
 
 type mountBinding struct {
 	runGroup
+	BindingID        int64
+	ApplicationID    sql.NullInt64
 	Enabled          bool
 	MountType        string
 	ProjectID        sql.NullInt64
@@ -50,14 +53,18 @@ type mountBinding struct {
 // checkSet 是一个目标检查计划的分片：同上下文的一组检查项。
 // Instance 为空表示主机级分片（通用组），否则为逻辑服务实例分片（应用组）。
 type checkSet struct {
-	Context  runTarget
-	Instance string
-	Groups   []runGroup
+	Context   runTarget
+	Instance  string
+	BindingID int64
+	// Groups is read only for dispatch snapshots created before binding IDs were stored.
+	Groups []runGroup `json:",omitempty"`
 }
 
 func mountBindingFromRow(row db.ListInspectionTaskBindingsRow) mountBinding {
 	binding := mountBinding{
 		runGroup:         runGroup{ID: row.GroupID, Name: row.GroupName, Category: row.Category},
+		BindingID:        row.BindingID,
+		ApplicationID:    row.ApplicationID,
 		Enabled:          row.Enabled,
 		MountType:        row.MountType,
 		ProjectID:        row.ProjectID,
@@ -74,7 +81,7 @@ func mountBindingFromRow(row db.ListInspectionTaskBindingsRow) mountBinding {
 }
 
 func (binding mountBinding) mountSummary() gin.H {
-	summary := gin.H{"group_id": binding.ID, "group_name": binding.Name, "category": binding.Category, "mount_type": binding.MountType}
+	summary := gin.H{"binding_id": binding.BindingID, "group_id": binding.ID, "group_name": binding.Name, "category": binding.Category, "mount_type": binding.MountType}
 	switch binding.MountType {
 	case mountProject:
 		summary["project_id"] = binding.ProjectID.Int64
@@ -82,6 +89,9 @@ func (binding mountBinding) mountSummary() gin.H {
 		summary["project_id"], summary["environment_id"] = binding.ProjectID.Int64, binding.EnvironmentID.Int64
 	case mountBusiness:
 		summary["business_system_id"], summary["instance_mode"] = binding.BusinessSystemID.Int64, binding.InstanceMode
+		if binding.EnvironmentID.Valid {
+			summary["environment_id"] = binding.EnvironmentID.Int64
+		}
 	case mountService:
 		summary["service_id"], summary["instance_mode"] = binding.ServiceID.Int64, binding.InstanceMode
 	}
@@ -96,13 +106,49 @@ func (binding mountBinding) mountSummary() gin.H {
 }
 
 // resolveMounts 把全部挂载点绑定解析成目标列表（按主机去重，ID 升序稳定排序）。
-func (handler *Handler) resolveMounts(ctx context.Context, bindings []mountBinding) ([]runTarget, error) {
-	queries := db.New(handler.db)
-	targetsByHost := make(map[int64]*runTarget)
-	hostSetGroups := make(map[int64]map[int64]runGroup) // hostID -> 通用组（去重）
-	instanceSets := make(map[int64]*checkSet)           // deploymentID -> 实例分片
-	instanceOrder := make([]int64, 0)
+type taskScope struct {
+	projectID, environmentID int64
+}
 
+func (scope taskScope) validateBinding(ctx context.Context, queries *db.Queries, binding mountBinding) (string, error) {
+	outside := "巡检对象不在任务所属的项目和环境内"
+	matches := func(value sql.NullInt64, id int64) bool { return value.Valid && value.Int64 == id }
+	switch binding.MountType {
+	case mountEnv:
+		if matches(binding.ProjectID, scope.projectID) && matches(binding.EnvironmentID, scope.environmentID) {
+			return "", nil
+		}
+	case mountBusiness:
+		if !matches(binding.EnvironmentID, scope.environmentID) {
+			break
+		}
+		business, err := queries.GetBusinessSystem(ctx, binding.BusinessSystemID.Int64)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if matches(business.ProjectID, scope.projectID) {
+			return "", nil
+		}
+	case mountService:
+		chain, err := queries.GetInspectionServiceBusinessChain(ctx, binding.ServiceID.Int64)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if matches(chain.ProjectID, scope.projectID) && matches(chain.EnvironmentID, scope.environmentID) {
+			return "", nil
+		}
+	}
+	return outside, nil
+}
+
+func resolveMounts(ctx context.Context, queries *db.Queries, bindings []mountBinding) ([]runTarget, error) {
+	targetsByHost := make(map[int64]*runTarget)
 	ensureTarget := func(hostID int64, name, hostName, ip, hostInstanceName string, online bool) *runTarget {
 		target, exists := targetsByHost[hostID]
 		if !exists {
@@ -117,6 +163,27 @@ func (handler *Handler) resolveMounts(ctx context.Context, bindings []mountBindi
 
 	for index := range bindings {
 		binding := &bindings[index]
+		if len(binding.Checks) == 0 {
+			binding.SkippedReason = "巡检组没有启用的检查项"
+			continue
+		}
+		if binding.Category == "application" && !binding.ApplicationID.Valid {
+			binding.SkippedReason = "应用类型巡检组未指定适用应用"
+			continue
+		}
+		// Deduplicate only within this binding: another binding can use the same group with different parameters.
+		seenHosts := map[int64]bool{}
+		addHost := func(target *runTarget) {
+			if seenHosts[target.HostID] {
+				return
+			}
+			seenHosts[target.HostID] = true
+			target.RunUser, target.WorkDirectory = "root", "/"
+			context := *target
+			context.CheckSets, context.ServicesSnapshot = nil, nil
+			target.CheckSets = append(target.CheckSets, checkSet{Context: context, BindingID: binding.BindingID})
+			binding.TargetCount++
+		}
 		switch binding.MountType {
 		case mountProject, mountEnv:
 			if binding.MountType == mountProject {
@@ -130,12 +197,7 @@ func (handler *Handler) resolveMounts(ctx context.Context, bindings []mountBindi
 				}
 				for _, row := range rows {
 					target := ensureTarget(row.ID, row.InstanceName, row.InstanceName, row.Ip, row.InstanceName, row.AgentOnline)
-					if hostSetGroups[row.ID] == nil {
-						hostSetGroups[row.ID] = make(map[int64]runGroup)
-					}
-					hostSetGroups[row.ID][binding.ID] = binding.runGroup
-					target.RunUser, target.WorkDirectory = "root", "/"
-					binding.TargetCount++
+					addHost(target)
 				}
 			} else {
 				rows, err := queries.ListMountProjectEnvironmentHosts(ctx, db.ListMountProjectEnvironmentHostsParams{ProjectID: binding.ProjectID, EnvironmentID: binding.EnvironmentID})
@@ -148,12 +210,7 @@ func (handler *Handler) resolveMounts(ctx context.Context, bindings []mountBindi
 				}
 				for _, row := range rows {
 					target := ensureTarget(row.ID, row.InstanceName, row.InstanceName, row.Ip, row.InstanceName, row.AgentOnline)
-					if hostSetGroups[row.ID] == nil {
-						hostSetGroups[row.ID] = make(map[int64]runGroup)
-					}
-					hostSetGroups[row.ID][binding.ID] = binding.runGroup
-					target.RunUser, target.WorkDirectory = "root", "/"
-					binding.TargetCount++
+					addHost(target)
 				}
 			}
 		case mountBusiness, mountService:
@@ -181,6 +238,14 @@ func (handler *Handler) resolveMounts(ctx context.Context, bindings []mountBindi
 			// 通用组挂业务/逻辑服务：解析为**主机去重**（主机上下文，禁应用变量）；
 			// 应用组：解析为**部署实例**（每实例变量各自展开），once 只选一台在线实例。
 			applicationGroup := binding.Category == "application"
+			if applicationGroup {
+				rows = nil
+				for _, row := range instances {
+					if row.ApplicationID == binding.ApplicationID.Int64 {
+						rows = append(rows, row)
+					}
+				}
+			}
 			if applicationGroup && binding.InstanceMode == instanceOnce {
 				// HA 场景：只选一台在线实例（优先 online，按 service/deployment 稳定排序）。
 				selected := -1
@@ -200,30 +265,30 @@ func (handler *Handler) resolveMounts(ctx context.Context, bindings []mountBindi
 			}
 			if len(rows) == 0 {
 				binding.SkippedReason = "挂载点没有解析到部署实例"
+				if applicationGroup {
+					binding.SkippedReason = "挂载点没有解析到匹配适用应用的部署实例"
+				}
 				continue
 			}
+			seenInstances := map[[2]int64]bool{}
 			for _, row := range rows {
 				target := ensureTarget(row.HostID, row.HostName, row.HostName, row.Ip, row.HostName, row.AgentOnline)
-				target.RunUser, target.WorkDirectory = "root", "/"
 				if !applicationGroup {
-					if hostSetGroups[row.HostID] == nil {
-						hostSetGroups[row.HostID] = make(map[int64]runGroup)
-					}
-					hostSetGroups[row.HostID][binding.ID] = binding.runGroup
-					binding.TargetCount++
+					addHost(target)
 					continue
 				}
-				set, exists := instanceSets[row.DeploymentID]
-				if !exists {
-					set = &checkSet{
-						Context:  runTarget{HostID: row.HostID, HostName: row.HostName, HostIP: row.Ip, HostInstanceName: row.HostName, AgentOnline: row.AgentOnline, DeploymentID: row.DeploymentID, InstanceName: row.InstanceName, ServiceName: row.ServiceName, AppHome: row.AppHome, RunUser: row.RunUser, WorkDirectory: row.WorkDirectory, Version: row.Version, Name: instanceDisplayName(row), Macros: macrosWithTemplateDefaults(row.MacroDefinitions, row.MacroValues)},
-						Instance: instanceDisplayName(row),
-					}
-					instanceSets[row.DeploymentID] = set
-					instanceOrder = append(instanceOrder, row.DeploymentID)
-					target.ServicesSnapshot = append(target.ServicesSnapshot, gin.H{"service_id": row.ServiceID, "service_name": row.ServiceName, "instance": set.Instance, "deployment_id": row.DeploymentID, "mode": binding.InstanceMode})
+				key := [2]int64{row.ServiceID, row.DeploymentID}
+				if seenInstances[key] {
+					continue
 				}
-				set.Groups = append(set.Groups, binding.runGroup)
+				seenInstances[key] = true
+				set := checkSet{
+					Context:   runTarget{HostID: row.HostID, HostName: row.HostName, HostIP: row.Ip, HostInstanceName: row.HostName, AgentOnline: row.AgentOnline, DeploymentID: row.DeploymentID, InstanceName: row.InstanceName, ServiceName: row.ServiceName, AppHome: row.AppHome, RunUser: row.RunUser, WorkDirectory: row.WorkDirectory, Version: row.Version, Name: instanceDisplayName(row), Macros: macrosWithTemplateDefaults(row.MacroDefinitions, row.MacroValues)},
+					Instance:  instanceDisplayName(row),
+					BindingID: binding.BindingID,
+				}
+				target.CheckSets = append(target.CheckSets, set)
+				target.ServicesSnapshot = append(target.ServicesSnapshot, gin.H{"binding_id": binding.BindingID, "service_id": row.ServiceID, "service_name": row.ServiceName, "instance": set.Instance, "deployment_id": row.DeploymentID, "mode": binding.InstanceMode})
 				binding.TargetCount++
 			}
 		default:
@@ -236,23 +301,10 @@ func (handler *Handler) resolveMounts(ctx context.Context, bindings []mountBindi
 		hostIDs = append(hostIDs, hostID)
 	}
 	sort.Slice(hostIDs, func(i, j int) bool { return hostIDs[i] < hostIDs[j] })
-	sort.Slice(instanceOrder, func(i, j int) bool { return instanceOrder[i] < instanceOrder[j] })
 
 	targets := make([]runTarget, 0, len(hostIDs))
 	for _, hostID := range hostIDs {
 		target := targetsByHost[hostID]
-		if groups := hostSetGroups[hostID]; len(groups) > 0 {
-			set := checkSet{Context: *target}
-			for _, groupID := range sortedGroupIDs(groups) {
-				set.Groups = append(set.Groups, groups[groupID])
-			}
-			target.CheckSets = append(target.CheckSets, set)
-		}
-		for _, deploymentID := range instanceOrder {
-			if set := instanceSets[deploymentID]; set.Context.HostID == hostID {
-				target.CheckSets = append(target.CheckSets, *set)
-			}
-		}
 		if len(target.CheckSets) == 0 {
 			continue
 		}
@@ -327,57 +379,75 @@ func instanceDisplayName(row db.ListMountBusinessInstancesRow) string {
 	return row.ServiceName
 }
 
-func sortedGroupIDs(groups map[int64]runGroup) []int64 {
-	ids := make([]int64, 0, len(groups))
-	for id := range groups {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return ids
-}
-
 // buildCheckPlan 把目标的检查分片组装成 Agent 检查计划。每个分片先按任务绑定
 // 实参构造检查参数表（字面量直接取值；引用按该分片实例从内置变量/服务宏展开），
 // 再以参数表展开各检查项。任何分片缺参 → 整个目标失败并返回缺失清单。
-func buildCheckPlan(task runTask, target runTarget, executionID int64) ([]gin.H, []runCheck, []string) {
+type credentialInjector func(runCheck, gin.H) error
+
+func buildCheckPlan(task runTask, target runTarget, executionID int64, inject credentialInjector) ([]gin.H, []runCheck, []checkResult) {
 	agentChecks := make([]gin.H, 0)
 	checks := make([]runCheck, 0)
-	allMissing := make([]string, 0)
-	for _, set := range target.CheckSets {
+	var errors []checkResult
+	bindings := make(map[int64]mountBinding, len(task.Bindings))
+	for _, binding := range task.Bindings {
+		bindings[binding.BindingID] = binding
+	}
+	for index, set := range target.CheckSets {
 		// 参数解析必须用分片自己的实例上下文（内置变量/服务宏都在 Context 上）
-		params, missing := resolveCheckParams(task.Bindings, set.Context)
-		if len(missing) > 0 {
-			allMissing = append(allMissing, missing...)
+		binding, found := bindings[set.BindingID]
+		groupChecks := binding.Checks
+		if set.BindingID == 0 && len(set.Groups) > 0 && len(task.Bindings) == 1 {
+			// Pending single-group executions resume using their original frozen plan.
+			binding, found = task.Bindings[0], true
+			groupChecks = flattenChecks(set.Groups)
+		}
+		if !found {
+			errors = append(errors, checkResult{Key: fmt.Sprintf("binding:%d:%d", set.BindingID, index),
+				Type: "plan", Name: "检查参数", Status: "error", Severity: "critical", BindingID: set.BindingID,
+				Message: "巡检分片没有对应的绑定"})
 			continue
 		}
-		for _, group := range set.Groups {
-			for _, check := range group.Checks {
-				check.GroupID, check.Group = group.ID, group.Name
-				compiled := compileAgentCheck(set.Context, check, len(agentChecks), executionID, params)
-				if set.Instance != "" {
-					if name, ok := compiled["name"].(string); ok {
-						compiled["name"] = fmt.Sprintf("%s · %s", set.Instance, name)
+		params, missing := resolveCheckParams(binding, set.Context)
+		if len(missing) > 0 {
+			errors = append(errors, checkResult{Key: fmt.Sprintf("binding:%d:%d", binding.BindingID, index),
+				Type: "plan", Name: "检查参数", Status: "error", Severity: "critical", BindingID: binding.BindingID,
+				GroupID: binding.ID, Group: binding.Name, Message: "巡检参数缺失: " + strings.Join(missing, "、")})
+			continue
+		}
+		for checkIndex, check := range groupChecks {
+			check.GroupID, check.Group, check.BindingID = binding.ID, binding.Name, binding.BindingID
+			compiled := compileAgentCheck(set.Context, check, len(agentChecks), executionID, params)
+			if hasCredentialInput(check.Config) {
+				message := credentialExecutionUnavailable
+				if inject != nil {
+					if err := inject(check, compiled); err != nil {
+						message = err.Error()
+					} else {
+						message = ""
 					}
 				}
-				agentChecks = append(agentChecks, compiled)
-				checks = append(checks, check)
+				if message != "" {
+					errors = append(errors, checkResult{Key: fmt.Sprintf("credential:%d:%d", index, checkIndex),
+						Type: "plan", Name: check.Name, Status: "error", Severity: "critical", BindingID: binding.BindingID,
+						GroupID: binding.ID, Group: binding.Name, Message: message})
+					continue
+				}
 			}
+			if set.Instance != "" {
+				if name, ok := compiled["name"].(string); ok {
+					compiled["name"] = fmt.Sprintf("%s · %s", set.Instance, name)
+				}
+			}
+			agentChecks = append(agentChecks, compiled)
+			checks = append(checks, check)
 		}
 	}
-	if len(allMissing) > 0 {
-		return nil, nil, allMissing
-	}
-	return agentChecks, checks, nil
+	return agentChecks, checks, errors
 }
 
-// resolveCheckParams 计算检查参数最终值（单组模型：取第一个绑定的实参）。
 // 字面量直接取值；引用先查内置变量、再查实例宏；都取不到记入 missing。
-func resolveCheckParams(bindings []mountBinding, target runTarget) (map[string]string, []string) {
+func resolveCheckParams(binding mountBinding, target runTarget) (map[string]string, []string) {
 	params := make(map[string]string)
-	if len(bindings) == 0 {
-		return params, nil
-	}
-	binding := bindings[0]
 	var declarations []struct {
 		Name     string `json:"name"`
 		Required bool   `json:"required"`
@@ -416,8 +486,11 @@ func resolveCheckParams(bindings []mountBinding, target runTarget) (map[string]s
 
 // validateMountBinding 校验单个「组 → 挂载点」绑定的合法性（保存时调用）。
 // 通用组只允许 项目/环境；应用组只允许 业务（×环境）+实例模式。
-func (handler *Handler) validateMountBinding(ctx *gin.Context, binding *groupBindingInput, category string) (mountBinding, string, error) {
+func validateMountBinding(ctx *gin.Context, queries *db.Queries, binding *groupBindingInput, category string, applicationID sql.NullInt64) (mountBinding, string, error) {
 	resolved := mountBinding{MountType: binding.MountType}
+	if category == "application" && !applicationID.Valid {
+		return resolved, "应用类型巡检组未指定适用应用", nil
+	}
 	switch {
 	case binding.MountType == mountProject || binding.MountType == mountEnv:
 		if category != "general" {
@@ -440,23 +513,30 @@ func (handler *Handler) validateMountBinding(ctx *gin.Context, binding *groupBin
 			if binding.BusinessSystemID == nil || *binding.BusinessSystemID <= 0 {
 				return resolved, "挂载到业务时必须选择业务系统", nil
 			}
+			if binding.EnvironmentID != nil && *binding.EnvironmentID <= 0 {
+				return resolved, "挂载的业务环境无效", nil
+			}
 			resolved.BusinessSystemID = sql.NullInt64{Int64: *binding.BusinessSystemID, Valid: true}
+			resolved.EnvironmentID = nullableIDParam(binding.EnvironmentID)
 		} else {
 			if binding.ServiceID == nil || *binding.ServiceID <= 0 {
 				return resolved, "挂载到逻辑服务时必须选择逻辑服务", nil
 			}
-			count, err := db.New(handler.db).CountApplicationServiceByID(ctx, *binding.ServiceID)
+			serviceApplication, err := queries.GetInspectionServiceApplication(ctx, *binding.ServiceID)
+			if err == sql.ErrNoRows {
+				return resolved, "挂载的逻辑服务不存在", nil
+			}
 			if err != nil {
 				return resolved, "", err
 			}
-			if count == 0 {
-				return resolved, "挂载的逻辑服务不存在", nil
+			if category == "application" && serviceApplication != applicationID.Int64 {
+				return resolved, "逻辑服务与巡检组的适用应用不匹配", nil
 			}
 			resolved.ServiceID = sql.NullInt64{Int64: *binding.ServiceID, Valid: true}
 		}
 		if category == "application" {
 			if binding.InstanceMode != instanceAll && binding.InstanceMode != instanceOnce {
-				return resolved, "实例模式无效，仅支持全部实例（all）或主实例（once）", nil
+				return resolved, "实例模式无效，仅支持全部实例（all）或任选一个实例（once）", nil
 			}
 			resolved.InstanceMode = binding.InstanceMode
 			resolved.Category = category
@@ -502,23 +582,21 @@ func validateParamValues(raw json.RawMessage, category string) string {
 }
 
 // missingRequiredParams 校验组声明的必填参数在任务绑定里都有赋值（任务保存时）。
-func (handler *Handler) missingRequiredParams(ctx context.Context, groupID int64, paramValues json.RawMessage) string {
-	declared, err := db.New(handler.db).GetInspectionGroup(ctx, groupID)
-	if err != nil {
-		return ""
-	}
+func missingRequiredParams(declared, paramValues json.RawMessage) (string, error) {
 	var params []struct {
 		Name     string `json:"name"`
 		Required bool   `json:"required"`
 	}
-	if len(declared.Params) > 0 {
-		if json.Unmarshal(declared.Params, &params) != nil {
-			return ""
+	if len(declared) > 0 {
+		if err := json.Unmarshal(declared, &params); err != nil {
+			return "", fmt.Errorf("decode inspection group parameters: %w", err)
 		}
 	}
 	assignments := map[string]paramAssignment{}
 	if len(paramValues) > 0 {
-		_ = json.Unmarshal(paramValues, &assignments)
+		if err := json.Unmarshal(paramValues, &assignments); err != nil {
+			return "", err
+		}
 	}
 	missing := make([]string, 0)
 	for _, param := range params {
@@ -530,7 +608,7 @@ func (handler *Handler) missingRequiredParams(ctx context.Context, groupID int64
 		}
 	}
 	if len(missing) == 0 {
-		return ""
+		return "", nil
 	}
-	return "必填巡检参数未赋值: " + strings.Join(missing, "、")
+	return "必填巡检参数未赋值: " + strings.Join(missing, "、"), nil
 }

@@ -6,16 +6,17 @@
                     <a-input v-model:value="form.name" :readonly="readOnly" />
                 </a-form-item>
                 <a-form-item name="auth_type" label="认证类型">
-                    <a-radio-group v-model:value="form.auth_type" :disabled="readOnly">
-                        <a-radio :value="1">密码</a-radio><a-radio :value="2">密钥</a-radio>
+                    <a-radio-group v-model:value="form.auth_type" :disabled="readOnly || (form.id > 0 && applicationPassword)">
+                        <a-radio :value="1">SSH 密码</a-radio><a-radio :value="2">SSH 密钥</a-radio>
+                        <a-radio v-if="form.id === -1 || applicationPassword" :value="3">应用密码</a-radio>
                     </a-radio-group>
                 </a-form-item>
-                <a-form-item name="username" label="用户名"><a-input v-model:value="form.username" :readonly="readOnly" /></a-form-item>
-                <a-form-item name="port" label="端口"><a-input-number v-model:value="form.port" :disabled="readOnly" :min="1" :max="65535" /></a-form-item>
+                <a-form-item v-if="!applicationPassword" name="username" label="用户名"><a-input v-model:value="form.username" :readonly="readOnly" /></a-form-item>
+                <a-form-item v-if="!applicationPassword" name="port" label="端口"><a-input-number v-model:value="form.port" :disabled="readOnly" :min="1" :max="65535" /></a-form-item>
                 <a-form-item v-if="form.auth_type === 2" name="private_key" label="SSH私钥">
                     <a-textarea v-model:value="form.private_key" :readonly="readOnly" />
                 </a-form-item>
-                <a-form-item v-else name="password" label="密码">
+                <a-form-item v-else name="password" label="密码" :rules="applicationPassword ? [{ required: true, message: '请输入应用密码' }] : []">
                     <a-input-password v-model:value="form.password" :readonly="readOnly" :visibility-toggle="!readOnly" />
                 </a-form-item>
                 <a-form-item name="remark" label="备注"><a-textarea v-model:value="form.remark" :readonly="readOnly" /></a-form-item>
@@ -29,7 +30,7 @@
 </template>
 
 <script setup>
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { SaveOrCreateCredential, getCredentailById } from '@/api/assets/credential/index'
 
@@ -37,6 +38,7 @@ const props = defineProps({ open: Boolean, readOnly: Boolean, title: String, ite
 const emit = defineEmits(['update:open', 'initList'])
 const empty = () => ({ id: -1, name: '', username: '', auth_type: 1, port: 22, password: '', private_key: null, remark: '' })
 const form = ref(empty())
+const applicationPassword = computed(() => form.value.auth_type === 3)
 const formRef = ref()
 const loading = ref(false)
 const saving = ref(false)
@@ -66,7 +68,10 @@ async function save() {
     try {
         await formRef.value.validate()
         if (!props.open || props.readOnly) return
-        const { data } = await SaveOrCreateCredential({ ...form.value })
+        const payload = applicationPassword.value
+            ? { ...form.value, username: '', port: 0, private_key: null }
+            : { ...form.value }
+        const { data } = await SaveOrCreateCredential(payload)
         if (data.code !== 200) throw new Error(data.msg)
         message.success('保存凭证成功')
         emit('initList')

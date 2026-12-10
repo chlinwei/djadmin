@@ -267,7 +267,12 @@ func (h *Handler) ListCredentials(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	rows, count, err := h.service.ListCredentials(c.Request.Context(), c.Query("search"), page)
+	usage := c.Query("usage")
+	if usage != "" && usage != "ssh" {
+		response.BusinessError(c, 400, "usage 仅支持 ssh", nil)
+		return
+	}
+	rows, count, err := h.service.ListCredentials(c.Request.Context(), c.Query("search"), page, usage != "ssh")
 	if err != nil {
 		respond(c, nil, err)
 		return

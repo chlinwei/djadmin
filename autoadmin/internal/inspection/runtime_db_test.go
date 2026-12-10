@@ -172,9 +172,9 @@ func TestListExecutionResultsMapsGroupColumns(t *testing.T) {
 	// 方言无关片段：两侧生成的这条查询只差占位符风格（? / $n）。
 	query := regexp.QuoteMeta("FROM inspection_result r JOIN inspection_target_execution t ON t.id = r.target_id")
 	mock.ExpectQuery(query).WithArgs(int64(201)).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "target_id", "check_key", "check_type", "name", "status", "severity", "group_id", "group_name", "expected_value", "actual_value", "message"}).
-			AddRow(1, 301, "inspection:201:0", "opa", "check-1", "fail", "critical", 1, "group-a", []byte("null"), []byte("null"), "failed").
-			AddRow(2, 301, "inspection:201:1", "opa", "check-2", "pass", "warning", nil, "", []byte("null"), []byte("null"), ""))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "target_id", "check_key", "check_type", "name", "status", "severity", "group_id", "group_name", "binding_id", "expected_value", "actual_value", "message"}).
+			AddRow(1, 301, "inspection:201:0", "opa", "check-1", "fail", "critical", 1, "group-a", 10, []byte("null"), []byte("null"), "failed").
+			AddRow(2, 301, "inspection:201:1", "opa", "check-2", "pass", "warning", nil, "", nil, []byte("null"), []byte("null"), ""))
 
 	results, err := (&Handler{db: database}).listExecutionResults(context.Background(), 201)
 	if err != nil {
@@ -188,6 +188,9 @@ func TestListExecutionResultsMapsGroupColumns(t *testing.T) {
 	}
 	if results[301][1].GroupID != nil || results[301][1].GroupName != "" {
 		t.Fatalf("second result group = %v/%q, want nil/empty", results[301][1].GroupID, results[301][1].GroupName)
+	}
+	if first, historical := results[301][0].BindingID, results[301][1].BindingID; first == nil || *first != 10 || historical != nil {
+		t.Fatalf("unexpected current/historical binding IDs: %v/%v", first, historical)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("database expectations: %v", err)
@@ -239,6 +242,29 @@ func TestBusinessChainSnapshotOmitsEmptyLevels(t *testing.T) {
 	}
 }
 
+func TestInspectionTargetPassedRequiresPassOrSkipRegardlessOfSeverity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		item checkResult
+		want bool
+	}{
+		{"warning assertion failure", checkResult{Status: "fail", Severity: "warning"}, false},
+		{"warning execution error", checkResult{Status: "error", Severity: "warning"}, false},
+		{"critical assertion failure", checkResult{Status: "fail", Severity: "critical"}, false},
+		{"warning check passed", checkResult{Status: "pass", Severity: "warning"}, true},
+		{"warning check skipped", checkResult{Status: "skipped", Severity: "warning"}, true},
+		{"unknown status", checkResult{Status: "", Severity: "warning"}, false},
+		{"critical check skipped", checkResult{Status: "skipped", Severity: "critical"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			results := []checkResult{{Status: "pass", Severity: "critical"}, tc.item}
+			if got := inspectionTargetPassed(results); got != tc.want {
+				t.Fatalf("inspectionTargetPassed(%+v) = %v, want %v", results, got, tc.want)
+			}
+		})
+	}
+}
+
 // 手写 SQL 的可空 JSON 列必须 COALESCE 回退 'null' 字面量（jsontext.Value 不接受
 // driver NULL，曾导致执行详情接口 500）。形状断言防再次漏写。
 func TestListExecutionResultsSQLCoalescesNullableJSON(t *testing.T) {
@@ -251,8 +277,8 @@ func TestListExecutionResultsSQLCoalescesNullableJSON(t *testing.T) {
 	// 方言无关片段：两侧生成的这条查询只差占位符风格（? / $n）。
 	query := regexp.QuoteMeta("FROM inspection_result r JOIN inspection_target_execution t ON t.id = r.target_id")
 	mock.ExpectQuery(query).WithArgs(int64(1)).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "target_id", "check_key", "check_type", "name", "status", "severity", "group_id", "group_name", "expected_value", "actual_value", "message"}).
-			AddRow(1, 2, "k", "opa", "n", "error", "critical", nil, "", []byte("null"), []byte("null"), "plan error"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "target_id", "check_key", "check_type", "name", "status", "severity", "group_id", "group_name", "binding_id", "expected_value", "actual_value", "message"}).
+			AddRow(1, 2, "k", "opa", "n", "error", "critical", nil, "", nil, []byte("null"), []byte("null"), "plan error"))
 
 	results, err := (&Handler{db: database}).listExecutionResults(context.Background(), 1)
 	if err != nil {

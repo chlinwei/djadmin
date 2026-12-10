@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	db "autoadmin/internal/platform/database/generated"
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/gin-gonic/gin"
 )
 
 // ---- taskGroupItem / decodeTaskGroups：曾因 DTO 缺 service_id 字段导致接口
@@ -20,7 +22,10 @@ func TestDecodeTaskGroupsKeepsServiceMountFields(t *testing.T) {
 		"mount_type":"service","project_id":null,"environment_id":null,
 		"business_system_id":null,"service_id":10,"instance_mode":"all"}]`)
 
-	groups := decodeTaskGroups(raw)
+	groups, err := decodeTaskGroups(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(groups) != 1 {
 		t.Fatalf("groups = %d, want 1", len(groups))
 	}
@@ -41,9 +46,28 @@ func TestDecodeTaskGroupsKeepsServiceMountFields(t *testing.T) {
 	}
 }
 
+func TestDecodeTaskGroupsUsesSavedBindingOrder(t *testing.T) {
+	groups, err := decodeTaskGroups([]byte(`[
+		{"binding_id":72,"binding_order":0},
+		{"binding_id":70,"binding_order":1},
+		{"binding_id":71,"binding_order":0}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int64{71, 72, 70} {
+		if got := groups[i].BindingID; got != want {
+			t.Fatalf("binding at position %d = %d, want %d", i, got, want)
+		}
+	}
+}
+
 func TestDecodeTaskGroupsKeepsMissingMountType(t *testing.T) {
 	// mount_type 缺失不再默认 legacy（legacy 已删除）；原值透出由校验拦截。
-	groups := decodeTaskGroups([]byte(`[{"id":33,"name":"tomcat check","category":"general"}]`))
+	groups, err := decodeTaskGroups([]byte(`[{"id":33,"name":"tomcat check","category":"general"}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(groups) != 1 || groups[0].MountType != "" {
 		t.Fatalf("missing mount_type should stay empty, got %+v", groups)
 	}
@@ -52,15 +76,12 @@ func TestDecodeTaskGroupsKeepsMissingMountType(t *testing.T) {
 // ---- mergeTaskInput：bindings 字段曾经不存在于 taskInput，前端提交被静默丢弃。
 
 func TestMergeTaskInputPrefersBindingsOverGroupsAndGroup(t *testing.T) {
-	bindingGroup := int64(7)
 	groupsPayload := json.RawMessage(`[8]`)
 	state := taskState{}
 	mergeTaskInput(&state, taskInput{
-		Group:  ptrInt64(9),
-		Groups: &groupsPayload,
-		Bindings: &[]groupBindingInput{{
-			Group: &bindingGroup, MountType: mountService, ServiceID: ptrInt64(10), InstanceMode: instanceAll,
-		}},
+		Group:    ptrInt64(9),
+		Groups:   groupsPayload,
+		Bindings: json.RawMessage(`[{"group_id":7,"mount_type":"service","service_id":10,"instance_mode":"all"}]`),
 	})
 	if len(state.Bindings) != 1 || state.Bindings[0].MountType != mountService || *state.Bindings[0].ServiceID != 10 {
 		t.Fatalf("bindings should win and keep mount payload: %+v", state.Bindings)
@@ -73,7 +94,7 @@ func TestMergeTaskInputPrefersBindingsOverGroupsAndGroup(t *testing.T) {
 func TestMergeTaskInputGroupsObjectArray(t *testing.T) {
 	groupsPayload := json.RawMessage(`[{"group_id":8,"mount_type":"business","business_system_id":2,"instance_mode":"once"}]`)
 	state := taskState{}
-	mergeTaskInput(&state, taskInput{Groups: &groupsPayload})
+	mergeTaskInput(&state, taskInput{Groups: groupsPayload})
 	if len(state.Bindings) != 1 || state.Bindings[0].MountType != mountBusiness || *state.Bindings[0].BusinessSystemID != 2 {
 		t.Fatalf("object-array groups should parse to business mount: %+v", state.Bindings)
 	}
@@ -85,7 +106,7 @@ func TestMergeTaskInputGroupsObjectArray(t *testing.T) {
 func TestMergeTaskInputGroupsIDArrayFallsBackToLegacy(t *testing.T) {
 	groupsPayload := json.RawMessage(`[8,9]`)
 	state := taskState{}
-	mergeTaskInput(&state, taskInput{Groups: &groupsPayload})
+	mergeTaskInput(&state, taskInput{Groups: groupsPayload})
 	// ID 数组没有挂载信息，挂载模型下直接丢弃（不再是 legacy 静态范围）。
 	if len(state.Bindings) != 0 {
 		t.Fatalf("bare id-array groups should be dropped, got %+v", state.Bindings)
@@ -158,6 +179,14 @@ func nullInt64Of(v int64) sql.NullInt64 {
 
 func ptrInt64(v int64) *int64 { return &v }
 
+func TestResolveVariablesDoesNotReexpandWithinSameStage(t *testing.T) {
+	target := runTarget{AppHome: "${RUN_USER}", RunUser: "oracle"}
+	params := map[string]string{"ARG": "${APP_HOME}", "OTHER": "${ARG}", "EMPTY": ""}
+	if got := resolveVariables("${ARG} ${OTHER} ${APP_HOME} ${RUN_USER} [${EMPTY}] ${MISSING}", target, params); got != "${RUN_USER} ${ARG} ${RUN_USER} oracle [] ${MISSING}" {
+		t.Fatalf("unexpected expansion: %q", got)
+	}
+}
+
 // 检查参数（实参）在展开中优先于内置变量；未赋值的变量保持字面量。
 func TestResolveVariablesParamsTakePrecedence(t *testing.T) {
 	target := runTarget{
@@ -186,38 +215,85 @@ func TestResolveVariablesParamsTakePrecedence(t *testing.T) {
 // resolveCheckParams：引用按实例从内置变量/服务宏展开；缺参进 missing。
 func TestResolveCheckParamsLiteralsRefsAndMissing(t *testing.T) {
 	serviceID := int64(9)
-	bindings := []mountBinding{{
+	binding := mountBinding{
 		MountType:   mountService,
 		ServiceID:   nullInt64Of(serviceID),
 		Params:      json.RawMessage(`[{"name":"ORACLE_SID","required":true},{"name":"RUN_MODE","required":true},{"name":"THRESHOLD","default":"85"},{"name":"OPT","required":false}]`),
 		ParamValues: json.RawMessage(`{"ORACLE_SID":{"ref":"ORACLE_SID"},"RUN_MODE":{"ref":"INSTANCE_NAME"},"THRESHOLD":{"value":"60"}}`),
-	}}
+	}
 	target := runTarget{
 		InstanceName: "artemis-1", AppHome: "/app", RunUser: "oracle",
 		Macros: map[string]string{"ORACLE_SID": "orcl1"},
 	}
-	params, missing := resolveCheckParams(bindings, target)
+	params, missing := resolveCheckParams(binding, target)
 	if len(missing) != 0 {
 		t.Fatalf("missing = %v", missing)
 	}
-	if params["ORACLE_SID"] != "orcl1" {
-		t.Fatalf("macro ref = %q, want orcl1", params["ORACLE_SID"])
-	}
-	if params["RUN_MODE"] != "artemis-1" {
-		t.Fatalf("standard ref = %q, want artemis-1", params["RUN_MODE"])
-	}
-	if params["THRESHOLD"] != "60" {
-		t.Fatalf("literal = %q, want 60", params["THRESHOLD"])
+	if params["ORACLE_SID"] != "orcl1" || params["RUN_MODE"] != "artemis-1" || params["THRESHOLD"] != "60" {
+		t.Fatalf("unexpected parameters: %v", params)
 	}
 	if _, hasOpt := params["OPT"]; hasOpt {
 		t.Fatal("optional param without assignment should be absent")
 	}
-
-	// 宏不存在 → missing
-	target.Macros = map[string]string{}
-	_, missing = resolveCheckParams(bindings, target)
+	target.Macros = nil
+	_, missing = resolveCheckParams(binding, target)
 	if len(missing) != 1 || !strings.Contains(missing[0], "ORACLE_SID") {
 		t.Fatalf("missing = %v, want ORACLE_SID", missing)
+	}
+}
+
+func TestResolveMountsKeepsBindingAndServiceContextsSeparate(t *testing.T) {
+	database, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	group := runGroup{ID: 7, Name: "Application check", Category: "application", Checks: []runCheck{{
+		Name: "Check port", Config: map[string]any{"input_commands": []any{
+			map[string]any{"exec": "check ${port} ${SERVICE_NAME}"},
+		}},
+	}}}
+	bindings := []mountBinding{
+		{runGroup: group, BindingID: 21, ApplicationID: nullInt64Of(11), MountType: mountBusiness, BusinessSystemID: nullInt64Of(2), InstanceMode: instanceAll,
+			Params: json.RawMessage(`[{"name":"port","required":true}]`), ParamValues: json.RawMessage(`{"port":{"ref":"PORT"}}`)},
+		{runGroup: group, BindingID: 22, ApplicationID: nullInt64Of(11), MountType: mountService, ServiceID: nullInt64Of(5), InstanceMode: instanceOnce,
+			Params: json.RawMessage(`[{"name":"port","required":true}]`), ParamValues: json.RawMessage(`{"port":{"value":"7003"}}`)},
+	}
+	columns := []string{"deployment_id", "host_id", "host_id2", "host_name", "ip", "agent_online", "service_id", "application_id",
+		"service_name", "instance_name", "app_home", "run_user", "work_directory", "version", "macro_values", "macro_definitions"}
+	mock.ExpectQuery(`WHERE s.business_system_id =`).WillReturnRows(sqlmock.NewRows(columns).
+		AddRow(1, 8, 8, "host-a", "192.0.2.1", true, 4, 99, "another-app", "instance", "", "root", "/", "1", []byte(`{}`), []byte(`[]`)).
+		AddRow(1, 8, 8, "host-a", "192.0.2.1", true, 5, 11, "service-a", "instance", "", "root", "/", "1", []byte(`{"PORT":"7001"}`), []byte(`[]`)).
+		AddRow(1, 8, 8, "host-a", "192.0.2.1", true, 6, 11, "service-b", "instance", "", "root", "/", "1", []byte(`{"PORT":"7002"}`), []byte(`[]`)))
+	mock.ExpectQuery(`WHERE s.id =`).WillReturnRows(sqlmock.NewRows(columns).
+		AddRow(1, 8, 8, "host-a", "192.0.2.1", true, 5, 11, "service-a", "instance", "", "root", "/", "1", []byte(`{"PORT":"7001"}`), []byte(`[]`)))
+
+	targets, err := resolveMounts(context.Background(), db.New(database), bindings)
+	if err != nil || len(targets) != 1 || bindings[0].TargetCount != 2 || bindings[1].TargetCount != 1 {
+		t.Fatalf("unexpected mount resolution: targets=%+v, counts=%d/%d, err=%v", targets, bindings[0].TargetCount, bindings[1].TargetCount, err)
+	}
+	task := runTask{Bindings: bindings}
+	plans, checks, failures := buildCheckPlan(task, targets[0], 5, nil)
+	if len(plans) != 3 || len(failures) != 0 {
+		t.Fatalf("plans=%v failures=%v", plans, failures)
+	}
+	for i, want := range []string{"check 7001 service-a", "check 7002 service-b", "check 7003 service-a"} {
+		input := plans[i]["config"].(gin.H)["input_commands"].([]any)[0].(gin.H)
+		if got := input["exec"]; got != want {
+			t.Fatalf("command %d = %q, want %q", i, got, want)
+		}
+	}
+	results := decodeAgentResults(`{"checks":[{"Key":"inspection:5:2","Status":"pass"}]}`, checks)
+	if len(results) != 1 || results[0].BindingID != 22 || results[0].GroupID != 7 {
+		t.Fatalf("unexpected result attribution: %+v", results)
+	}
+	targets[0].CheckSets[1].Context.Macros = nil
+	plans, _, failures = buildCheckPlan(task, targets[0], 5, nil)
+	if len(plans) != 2 || len(failures) != 1 || failures[0].BindingID != 21 {
+		t.Fatalf("missing macro should fail only its own shard: plans=%v failures=%v", plans, failures)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

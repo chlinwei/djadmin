@@ -86,11 +86,13 @@ DELETE FROM assets_business_environment WHERE id = ?;
 
 -- name: CountCredentials :one
 SELECT COUNT(*) FROM assets_credential
-WHERE COALESCE(name, '') LIKE sqlc.narg(pattern) OR COALESCE(username, '') LIKE sqlc.narg(pattern) OR COALESCE(remark, '') LIKE sqlc.narg(pattern);
+WHERE (auth_type IN (1, 2) OR auth_type = sqlc.arg(application_auth_type))
+  AND (COALESCE(name, '') LIKE sqlc.narg(pattern) OR COALESCE(username, '') LIKE sqlc.narg(pattern) OR COALESCE(remark, '') LIKE sqlc.narg(pattern));
 
 -- name: ListCredentials :many
 SELECT * FROM assets_credential
-WHERE COALESCE(name, '') LIKE sqlc.narg(pattern) OR COALESCE(username, '') LIKE sqlc.narg(pattern) OR COALESCE(remark, '') LIKE sqlc.narg(pattern)
+WHERE (auth_type IN (1, 2) OR auth_type = sqlc.arg(application_auth_type))
+  AND (COALESCE(name, '') LIKE sqlc.narg(pattern) OR COALESCE(username, '') LIKE sqlc.narg(pattern) OR COALESCE(remark, '') LIKE sqlc.narg(pattern))
 ORDER BY name, id LIMIT ? OFFSET ?;
 
 -- name: GetCredential :one

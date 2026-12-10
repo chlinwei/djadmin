@@ -164,13 +164,17 @@ func (r *Repository) DeleteEnvironment(ctx context.Context, id int64) error {
 	return batchwrite.RequireRow(r.queries.DeleteBusinessEnvironment(ctx, id))
 }
 
-func (r *Repository) ListCredentials(ctx context.Context, search string, page pagination.Page) ([]db.AssetsCredential, int64, error) {
+func (r *Repository) ListCredentials(ctx context.Context, search string, page pagination.Page, includeApplication bool) ([]db.AssetsCredential, int64, error) {
 	p := pattern(search)
-	count, err := r.queries.CountCredentials(ctx, db.CountCredentialsParams{Pattern: p})
+	applicationType := int32(1)
+	if includeApplication {
+		applicationType = credentialAuthApplicationPassword
+	}
+	count, err := r.queries.CountCredentials(ctx, db.CountCredentialsParams{Pattern: p, ApplicationAuthType: applicationType})
 	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := r.queries.ListCredentials(ctx, db.ListCredentialsParams{Pattern: p, Limit: page.Size, Offset: page.Offset})
+	rows, err := r.queries.ListCredentials(ctx, db.ListCredentialsParams{Pattern: p, ApplicationAuthType: applicationType, Limit: page.Size, Offset: page.Offset})
 	return rows, count, err
 }
 func (r *Repository) GetCredential(ctx context.Context, id int64) (db.AssetsCredential, error) {

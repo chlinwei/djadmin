@@ -12,7 +12,7 @@ ORDER BY id;
 
 -- name: GetInspectionGroup :one
 SELECT g.id, g.name, g.description, g.enabled, g.category, COALESCE(g.params,'[]') AS params,
-       g.application_id AS "application", COALESCE(a.name,'') AS application_name,
+       g.shared_env, g.application_id AS "application", COALESCE(a.name,'') AS application_name,
        g.create_time, g.update_time
 FROM inspection_group g
 LEFT JOIN assets_application a ON a.id = g.application_id
@@ -28,7 +28,7 @@ WHERE (name LIKE sqlc.narg(pattern) OR description LIKE sqlc.narg(pattern) OR sq
 
 -- name: ListInspectionGroups :many
 SELECT g.id, g.name, g.description, g.enabled, g.category, COALESCE(g.params,'[]') AS params,
-       g.application_id AS "application", COALESCE(a.name,'') AS application_name,
+       g.shared_env, g.application_id AS "application", COALESCE(a.name,'') AS application_name,
        g.create_time, g.update_time
 FROM inspection_group g
 LEFT JOIN assets_application a ON a.id = g.application_id
@@ -39,48 +39,90 @@ LIMIT $1 OFFSET $2;
 -- name: CountInspectionTasks :one
 SELECT COUNT(*) FROM inspection_task t
 JOIN inspection_group g ON g.id = t.group_id
-WHERE (t.name LIKE sqlc.narg(pattern) OR g.name LIKE sqlc.narg(pattern) OR sqlc.narg(pattern) IS NULL);
+WHERE (t.name LIKE sqlc.narg(pattern) OR sqlc.narg(pattern) IS NULL OR EXISTS (
+    SELECT 1 FROM inspection_task_group tg JOIN inspection_group sg ON sg.id = tg.group_id
+    WHERE tg.task_id = t.id AND sg.name LIKE sqlc.narg(pattern)
+));
 
 -- name: ListInspectionTasksTyped :many
 SELECT t.id, t.name, t.inspection_name, t.group_id AS "group", g.name AS group_name,
-       (SELECT COALESCE(json_agg(json_build_object('id', tg2.group_id, 'name', g2.name, 'category', g2.category,
-              'mount_type', tg2.mount_type, 'project_id', tg2.project_id, 'environment_id', tg2.environment_id,
+       t.project_id, t.environment_id, COALESCE(tp.name,'') AS project_name, COALESCE(te.name,'') AS environment_name,
+       (SELECT COALESCE(json_agg(json_build_object('id', tg2.group_id, 'binding_id', tg2.id, 'name', g2.name, 'category', g2.category, 'application_id', g2.application_id,
+              'binding_order', tg2.binding_order, 'mount_type', tg2.mount_type, 'project_id', tg2.project_id, 'environment_id', tg2.environment_id,
               'business_system_id', tg2.business_system_id, 'instance_mode', tg2.instance_mode,
-              'service_id', tg2.service_id, 'params', COALESCE(g2.params,'[]'), 'param_values', COALESCE(tg2.param_values,'{}'))), '[]'::json)
+              'service_id', tg2.service_id, 'project_name', bp.name, 'business_system_name', bs.name,
+              'environment_name', be.name, 'shared_env', g2.shared_env, 'params', COALESCE(g2.params,'[]'), 'param_values', COALESCE(tg2.param_values,'{}'))), '[]'::json)
         FROM inspection_task_group tg2 JOIN inspection_group g2 ON g2.id = tg2.group_id
+        LEFT JOIN assets_application_service svc ON svc.id = tg2.service_id
+        LEFT JOIN assets_business_system bs ON bs.id = COALESCE(svc.business_system_id, tg2.business_system_id)
+        LEFT JOIN assets_project bp ON bp.id = COALESCE(bs.project_id, tg2.project_id)
+        LEFT JOIN assets_business_environment be ON be.id = CASE WHEN tg2.mount_type = 'service' THEN svc.environment_id ELSE tg2.environment_id END
         WHERE tg2.task_id = t.id) AS "groups",
        t.concurrency, t.timeout_seconds, t.cron_expression, t.next_run_time,
        t.last_run_time, t.enabled, t.create_time, t.update_time
 FROM inspection_task t
 JOIN inspection_group g ON g.id = t.group_id
-WHERE (t.name LIKE sqlc.narg(pattern) OR g.name LIKE sqlc.narg(pattern) OR sqlc.narg(pattern) IS NULL)
+LEFT JOIN assets_project tp ON tp.id = t.project_id
+LEFT JOIN assets_business_environment te ON te.id = t.environment_id
+WHERE (t.name LIKE sqlc.narg(pattern) OR sqlc.narg(pattern) IS NULL OR EXISTS (
+    SELECT 1 FROM inspection_task_group tg JOIN inspection_group sg ON sg.id = tg.group_id
+    WHERE tg.task_id = t.id AND sg.name LIKE sqlc.narg(pattern)
+))
 ORDER BY t.id DESC
 LIMIT $1 OFFSET $2;
 
 -- name: GetInspectionTask :one
 SELECT t.id, t.name, t.inspection_name, t.group_id AS "group", g.name AS group_name,
-       (SELECT COALESCE(json_agg(json_build_object('id', tg2.group_id, 'name', g2.name, 'category', g2.category,
-              'mount_type', tg2.mount_type, 'project_id', tg2.project_id, 'environment_id', tg2.environment_id,
+       t.project_id, t.environment_id, COALESCE(tp.name,'') AS project_name, COALESCE(te.name,'') AS environment_name,
+       (SELECT COALESCE(json_agg(json_build_object('id', tg2.group_id, 'binding_id', tg2.id, 'name', g2.name, 'category', g2.category, 'application_id', g2.application_id,
+              'binding_order', tg2.binding_order, 'mount_type', tg2.mount_type, 'project_id', tg2.project_id, 'environment_id', tg2.environment_id,
               'business_system_id', tg2.business_system_id, 'instance_mode', tg2.instance_mode,
-              'service_id', tg2.service_id, 'params', COALESCE(g2.params,'[]'), 'param_values', COALESCE(tg2.param_values,'{}'))), '[]'::json)
+              'service_id', tg2.service_id, 'project_name', bp.name, 'business_system_name', bs.name,
+              'environment_name', be.name, 'shared_env', g2.shared_env, 'params', COALESCE(g2.params,'[]'), 'param_values', COALESCE(tg2.param_values,'{}'))), '[]'::json)
         FROM inspection_task_group tg2 JOIN inspection_group g2 ON g2.id = tg2.group_id
+        LEFT JOIN assets_application_service svc ON svc.id = tg2.service_id
+        LEFT JOIN assets_business_system bs ON bs.id = COALESCE(svc.business_system_id, tg2.business_system_id)
+        LEFT JOIN assets_project bp ON bp.id = COALESCE(bs.project_id, tg2.project_id)
+        LEFT JOIN assets_business_environment be ON be.id = CASE WHEN tg2.mount_type = 'service' THEN svc.environment_id ELSE tg2.environment_id END
         WHERE tg2.task_id = t.id) AS "groups",
        t.concurrency, t.timeout_seconds, t.cron_expression, t.next_run_time,
        t.last_run_time, t.enabled, t.create_time, t.update_time
 FROM inspection_task t
 JOIN inspection_group g ON g.id = t.group_id
+LEFT JOIN assets_project tp ON tp.id = t.project_id
+LEFT JOIN assets_business_environment te ON te.id = t.environment_id
 WHERE t.id = sqlc.arg(id);
 
 -- name: ListInspectionTaskGroupIDs :many
-SELECT group_id FROM inspection_task_group WHERE task_id = sqlc.arg(task_id) ORDER BY id;
+SELECT group_id FROM inspection_task_group WHERE task_id = sqlc.arg(task_id) ORDER BY binding_order, id;
 
 -- name: ListInspectionTaskBindings :many
-SELECT tg.group_id, g.name AS group_name, g.category, g.enabled, COALESCE(g.params,'[]') AS params,
-       tg.mount_type, tg.project_id, tg.environment_id, tg.business_system_id, tg.instance_mode, tg.service_id, tg.param_values
+SELECT tg.id AS binding_id, tg.group_id, g.name AS group_name, g.category, g.application_id, g.enabled, COALESCE(g.params,'[]') AS params,
+       tg.mount_type, tg.project_id, tg.environment_id, tg.business_system_id, tg.instance_mode, tg.service_id, tg.param_values, g.shared_env
 FROM inspection_task_group tg
 JOIN inspection_group g ON g.id = tg.group_id
 WHERE tg.task_id = sqlc.arg(task_id)
-ORDER BY tg.id;
+ORDER BY tg.binding_order, tg.id;
+
+-- name: GetInspectionBindingCredentialGrant :one
+SELECT COALESCE(credential_grant, '{}') AS credential_grant FROM inspection_task_group
+WHERE task_id = sqlc.arg(task_id) AND id = sqlc.arg(binding_id);
+
+-- name: SetInspectionBindingCredentialGrant :execrows
+UPDATE inspection_task_group SET credential_grant = sqlc.narg(credential_grant)
+WHERE task_id = sqlc.arg(task_id) AND id = sqlc.arg(binding_id);
+
+-- name: LockInspectionBindingCredentialGrant :one
+SELECT COALESCE(credential_grant, '{}') AS credential_grant FROM inspection_task_group
+WHERE task_id = sqlc.arg(task_id) AND id = sqlc.arg(binding_id) FOR UPDATE;
+
+-- name: ListInspectionApplicationPasswordOptions :many
+SELECT id, COALESCE(name, '') AS name FROM assets_credential WHERE auth_type = 3 ORDER BY name, id;
+
+-- name: ListInspectionCredentialReviewChecks :many
+SELECT id, name, config FROM inspection_check
+WHERE group_id = sqlc.arg(group_id) AND enabled = TRUE
+ORDER BY "order", id;
 
 -- 挂载点解析：通用组@项目 → 项目下全部实例主机（去重）。
 -- name: ListMountProjectHosts :many
@@ -111,7 +153,7 @@ ORDER BY h.id;
 -- name: ListMountBusinessInstances :many
 SELECT d.id AS deployment_id, d.host_id, h.id AS host_id2, COALESCE(h.instance_name,'') AS host_name,
        COALESCE(h.ip,'') AS ip, h.agent_online,
-       s.id AS service_id, s.name AS service_name, COALESCE(d.instance_name,'') AS instance_name,
+       s.id AS service_id, s.application_id, s.name AS service_name, COALESCE(d.instance_name,'') AS instance_name,
        t.app_home, t.run_user, t.work_directory, v.version, s.macro_values, t.macro_definitions
 FROM assets_application_service s
 JOIN assets_application_service_deployment l ON l.service_id = s.id AND l.enabled = TRUE
@@ -127,7 +169,7 @@ ORDER BY s.id, d.id;
 -- name: ListMountServiceInstances :many
 SELECT d.id AS deployment_id, d.host_id, h.id AS host_id2, COALESCE(h.instance_name,'') AS host_name,
        COALESCE(h.ip,'') AS ip, h.agent_online,
-       s.id AS service_id, s.name AS service_name, COALESCE(d.instance_name,'') AS instance_name,
+       s.id AS service_id, s.application_id, s.name AS service_name, COALESCE(d.instance_name,'') AS instance_name,
        t.app_home, t.run_user, t.work_directory, v.version, s.macro_values, t.macro_definitions
 FROM assets_application_service s
 JOIN assets_application_service_deployment l ON l.service_id = s.id AND l.enabled = TRUE
@@ -206,6 +248,7 @@ WHERE e.id = sqlc.arg(id);
 -- name: ListInspectionResultsByTarget :many
 -- expected_value/actual_value 可空，NULL 无法 Scan 进 json.RawMessage，统一回填 JSON null 字面量。
 SELECT id, check_key, check_type, name, status, severity, group_id, group_name,
+       binding_id,
        COALESCE(expected_value, 'null') AS expected_value,
        COALESCE(actual_value, 'null') AS actual_value, message
 FROM inspection_result WHERE target_id = sqlc.arg(target_id) ORDER BY id;
@@ -251,19 +294,19 @@ DELETE FROM inspection_execution
 WHERE status <> 'pending' AND status <> 'running' AND end_time < sqlc.arg(cutoff);
 
 -- name: CreateInspectionGroup :one
-INSERT INTO inspection_group(name, description, enabled, category, application_id, params, create_time, update_time)
+INSERT INTO inspection_group(name, description, enabled, category, application_id, params, shared_env, create_time, update_time)
 VALUES (sqlc.arg(name), sqlc.arg(description), sqlc.arg(enabled), sqlc.arg(category), sqlc.narg(application_id),
-        sqlc.arg(params), sqlc.arg(create_time), sqlc.arg(update_time))
+        sqlc.arg(params), sqlc.arg(shared_env), sqlc.arg(create_time), sqlc.arg(update_time))
 RETURNING id;
 
 -- name: GetInspectionGroupForUpdate :one
-SELECT name, description, enabled, category, application_id, params
+SELECT name, description, enabled, category, application_id, params, shared_env
 FROM inspection_group WHERE id = sqlc.arg(id) FOR UPDATE;
 
 -- name: UpdateInspectionGroup :execrows
 UPDATE inspection_group
 SET name = sqlc.arg(name), description = sqlc.arg(description), enabled = sqlc.arg(enabled),
-    category = sqlc.arg(category), application_id = sqlc.narg(application_id), params = sqlc.arg(params),
+    category = sqlc.arg(category), application_id = sqlc.narg(application_id), params = sqlc.arg(params), shared_env = sqlc.arg(shared_env),
     update_time = sqlc.arg(update_time)
 WHERE id = sqlc.arg(id);
 
@@ -276,7 +319,11 @@ VALUES (sqlc.arg(group_id), sqlc.arg(name), sqlc.arg(config), sqlc.arg(severity)
         sqlc.arg(check_order), sqlc.arg(create_time), sqlc.arg(update_time));
 
 -- name: CountInspectionTasksByGroup :one
-SELECT COUNT(*) FROM inspection_task WHERE group_id = sqlc.arg(group_id);
+SELECT COUNT(*) FROM inspection_group g
+JOIN inspection_task t ON (t.group_id = g.id OR EXISTS (
+    SELECT 1 FROM inspection_task_group tg WHERE tg.task_id = t.id AND tg.group_id = g.id
+))
+WHERE g.id = sqlc.arg(group_id);
 
 -- name: DeleteInspectionGroup :execrows
 DELETE FROM inspection_group WHERE id = sqlc.arg(id);
@@ -288,15 +335,15 @@ SELECT COUNT(*) FROM assets_application WHERE id = sqlc.arg(id);
 SELECT COUNT(*) FROM assets_application_service WHERE id = sqlc.arg(id);
 
 -- name: GetInspectionTaskState :one
-SELECT name, inspection_name, group_id, concurrency, timeout_seconds, cron_expression, enabled
-FROM inspection_task WHERE id = sqlc.arg(id);
+SELECT name, inspection_name, group_id, concurrency, timeout_seconds, cron_expression, enabled, project_id, environment_id
+FROM inspection_task WHERE id = sqlc.arg(id) FOR UPDATE;
 
 -- name: CreateInspectionTask :one
 INSERT INTO inspection_task(name, inspection_name, group_id, concurrency, timeout_seconds, cron_expression,
-                           next_run_time, last_run_time, enabled, create_time, update_time)
+                           next_run_time, last_run_time, enabled, create_time, update_time, project_id, environment_id)
 VALUES (sqlc.arg(name), sqlc.arg(inspection_name), sqlc.arg(group_id), sqlc.arg(concurrency),
         sqlc.arg(timeout_seconds), sqlc.arg(cron_expression), sqlc.narg(next_run_time), NULL,
-        sqlc.arg(enabled), sqlc.arg(create_time), sqlc.arg(update_time))
+        sqlc.arg(enabled), sqlc.arg(create_time), sqlc.arg(update_time), sqlc.arg(project_id), sqlc.arg(environment_id))
 RETURNING id;
 
 -- name: UpdateInspectionTask :execrows
@@ -304,18 +351,26 @@ UPDATE inspection_task
 SET name = sqlc.arg(name), inspection_name = sqlc.arg(inspection_name), group_id = sqlc.arg(group_id),
     concurrency = sqlc.arg(concurrency), timeout_seconds = sqlc.arg(timeout_seconds),
     cron_expression = sqlc.arg(cron_expression), next_run_time = sqlc.narg(next_run_time),
-    enabled = sqlc.arg(enabled), update_time = sqlc.arg(update_time)
+    enabled = sqlc.arg(enabled), update_time = sqlc.arg(update_time),
+    project_id = sqlc.arg(project_id), environment_id = sqlc.arg(environment_id)
 WHERE id = sqlc.arg(id);
 
 -- name: DeleteInspectionTaskGroups :exec
 DELETE FROM inspection_task_group WHERE task_id = sqlc.arg(task_id);
 
+-- name: DeleteInspectionBinding :exec
+DELETE FROM inspection_task_group WHERE task_id = sqlc.arg(task_id) AND id = sqlc.arg(binding_id);
+
+-- name: UpdateInspectionBindingSettings :exec
+UPDATE inspection_task_group SET binding_order = sqlc.arg(binding_order), instance_mode = sqlc.narg(instance_mode),
+    param_values = sqlc.arg(param_values) WHERE task_id = sqlc.arg(task_id) AND id = sqlc.arg(binding_id);
+
 -- name: CreateInspectionTaskGroup :exec
 INSERT INTO inspection_task_group(task_id, group_id, mount_type, project_id, environment_id, business_system_id,
-                                  service_id, instance_mode, param_values)
+                                  service_id, instance_mode, param_values, binding_order)
 VALUES (sqlc.arg(task_id), sqlc.arg(group_id), sqlc.arg(mount_type), sqlc.narg(project_id),
         sqlc.narg(environment_id), sqlc.narg(business_system_id), sqlc.narg(service_id),
-        sqlc.narg(instance_mode), sqlc.arg(param_values));
+        sqlc.narg(instance_mode), sqlc.arg(param_values), sqlc.arg(binding_order));
 
 -- name: DetachInspectionExecutionsFromTask :exec
 UPDATE inspection_execution SET task_id = NULL, update_time = sqlc.arg(update_time)
@@ -329,12 +384,16 @@ SELECT COUNT(*) FROM inspection_task
 WHERE name = sqlc.arg(name) AND group_id = sqlc.arg(group_id) AND id <> sqlc.arg(exclude_id);
 
 -- name: GetInspectionGroupRunMeta :one
-SELECT g.enabled, g.category,
+SELECT g.enabled, g.category, g.application_id, COALESCE(g.params,'[]') AS params, g.shared_env,
        (SELECT COUNT(*) FROM inspection_check c WHERE c.group_id = g.id AND c.enabled = TRUE) AS enabled_check_count
-FROM inspection_group g WHERE g.id = sqlc.arg(id);
+FROM inspection_group g WHERE g.id = sqlc.arg(id) FOR UPDATE;
+
+-- name: GetInspectionServiceApplication :one
+SELECT application_id FROM assets_application_service WHERE id = sqlc.arg(id);
 
 -- name: ListInspectionResultsByExecution :many
 SELECT r.id, r.target_id, r.check_key, r.check_type, r.name, r.status, r.severity, r.group_id, r.group_name,
+       r.binding_id,
        COALESCE(r.expected_value, 'null') AS expected_value,
        COALESCE(r.actual_value, 'null') AS actual_value, r.message
 FROM inspection_result r
@@ -356,7 +415,12 @@ SET status = 'canceled', end_time = sqlc.arg(end_time), update_time = sqlc.arg(u
 WHERE execution_id = sqlc.arg(execution_id) AND status IN ('pending', 'running');
 
 -- name: GetInspectionTaskRunState :one
-SELECT id, name, concurrency, timeout_seconds, enabled FROM inspection_task WHERE id = sqlc.arg(id);
+SELECT id, name, concurrency, timeout_seconds, enabled, project_id, environment_id FROM inspection_task WHERE id = sqlc.arg(id);
+
+-- name: CountInspectionProjectEnvironment :one
+SELECT COUNT(*) FROM assets_project p
+JOIN assets_business_environment e ON e.id = sqlc.arg(environment_id)
+WHERE p.id = sqlc.arg(project_id);
 
 -- name: CreateInspectionExecution :one
 INSERT INTO inspection_execution(task_id, status, trigger_type, task_snapshot, group_snapshot, service_snapshot,
@@ -397,7 +461,7 @@ FROM inspection_target_execution WHERE execution_id = sqlc.arg(execution_id);
 -- name: CountInspectionWarningResults :one
 SELECT COUNT(*) FROM inspection_result r
 JOIN inspection_target_execution t ON t.id = r.target_id
-WHERE t.execution_id = sqlc.arg(execution_id) AND r.severity = 'warning' AND r.status NOT IN ('pass', 'skipped');
+WHERE t.execution_id = sqlc.arg(execution_id) AND r.severity = 'warning' AND r.status = 'fail';
 
 -- name: FinishInspectionExecution :execrows
 UPDATE inspection_execution
@@ -459,8 +523,8 @@ WHERE id = sqlc.arg(id) AND status = 'running';
 -- 检查结果落库：原实现按 100 行/批拼多行 INSERT（占位符个数随入参变化，且用 `?`，
 -- PG 变体跑不通），改为逐条 sqlc INSERT —— 与 baseline 的 flushResults 同一取舍（见 SQL_DESIGN §6.3）。
 -- name: CreateInspectionResult :exec
-INSERT INTO inspection_result(target_id, check_key, check_type, name, status, severity, group_id, group_name,
+INSERT INTO inspection_result(target_id, check_key, check_type, name, status, severity, group_id, group_name, binding_id,
                               expected_value, actual_value, message, create_time, update_time)
 VALUES (sqlc.arg(target_id), sqlc.arg(check_key), sqlc.arg(check_type), sqlc.arg(name), sqlc.arg(status),
-        sqlc.arg(severity), sqlc.narg(group_id), sqlc.arg(group_name), sqlc.narg(expected_value),
+        sqlc.arg(severity), sqlc.narg(group_id), sqlc.arg(group_name), sqlc.narg(binding_id), sqlc.narg(expected_value),
         sqlc.narg(actual_value), sqlc.arg(message), sqlc.arg(create_time), sqlc.arg(update_time));

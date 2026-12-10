@@ -80,7 +80,7 @@ func TestSmokeInspectionQueriesAgainstRealDatabase(t *testing.T) {
 	// 建组（:execlastid 取主键）+ 检查项 + 检查项整表替换。
 	groupID, err = queries.CreateInspectionGroup(ctx, db.CreateInspectionGroupParams{
 		CreateTime: now, UpdateTime: now, Name: "smoke-group-" + suffix, Description: "冒烟",
-		Enabled: true, Category: "general", Params: json.RawMessage("[]"),
+		Enabled: true, Category: "general", Params: json.RawMessage("[]"), SharedEnv: json.RawMessage("[]"),
 	})
 	if err != nil {
 		t.Fatalf("建组：%v", err)
@@ -88,7 +88,7 @@ func TestSmokeInspectionQueriesAgainstRealDatabase(t *testing.T) {
 	// 名字唯一键冲突必须是业务错误（MySQL 1062 / PG 23505），不能静默成功。
 	if _, err = queries.CreateInspectionGroup(ctx, db.CreateInspectionGroupParams{
 		CreateTime: now, UpdateTime: now, Name: "smoke-group-" + suffix, Description: "",
-		Enabled: true, Category: "general", Params: json.RawMessage("[]"),
+		Enabled: true, Category: "general", Params: json.RawMessage("[]"), SharedEnv: json.RawMessage("[]"),
 	}); err == nil {
 		t.Fatalf("重名建组应报错")
 	}
@@ -108,7 +108,7 @@ func TestSmokeInspectionQueriesAgainstRealDatabase(t *testing.T) {
 	}
 	if _, err = queries.UpdateInspectionGroup(ctx, db.UpdateInspectionGroupParams{
 		Name: current.Name, Description: "冒烟-改名", Enabled: false, Category: current.Category,
-		ApplicationID: current.ApplicationID, Params: current.Params, UpdateTime: time.Now().UTC(), ID: groupID,
+		ApplicationID: current.ApplicationID, Params: current.Params, SharedEnv: current.SharedEnv, UpdateTime: time.Now().UTC(), ID: groupID,
 	}); err != nil {
 		t.Fatalf("改组：%v", err)
 	}
@@ -125,13 +125,15 @@ func TestSmokeInspectionQueriesAgainstRealDatabase(t *testing.T) {
 		Name: "smoke-task-" + suffix, InspectionName: "冒烟", GroupID: groupID, Concurrency: 5,
 		TimeoutSeconds: 60, CronExpression: "", NextRunTime: sql.NullTime{}, Enabled: true,
 		CreateTime: now, UpdateTime: now,
+		ProjectID: 1, EnvironmentID: 1,
 	})
 	if err != nil {
 		t.Fatalf("建任务：%v", err)
 	}
 	if err = queries.CreateInspectionTaskGroup(ctx, db.CreateInspectionTaskGroupParams{
-		TaskID: taskID, GroupID: groupID, MountType: mountProject, ProjectID: sql.NullInt64{Int64: 1, Valid: true},
-		ParamValues: json.RawMessage("{}"),
+		TaskID: taskID, GroupID: groupID, MountType: mountEnv, ProjectID: sql.NullInt64{Int64: 1, Valid: true},
+		EnvironmentID: sql.NullInt64{Int64: 1, Valid: true},
+		ParamValues:   json.RawMessage("{}"),
 	}); err != nil {
 		t.Fatalf("建任务绑定：%v", err)
 	}

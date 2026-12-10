@@ -117,6 +117,7 @@ type Querier interface {
 	CountHostsByGroup(ctx context.Context, groupID sql.NullInt64) (int64, error)
 	CountInspectionExecutions(ctx context.Context, arg CountInspectionExecutionsParams) (int64, error)
 	CountInspectionGroups(ctx context.Context, arg CountInspectionGroupsParams) (int64, error)
+	CountInspectionProjectEnvironment(ctx context.Context, arg CountInspectionProjectEnvironmentParams) (int64, error)
 	// 目标结果统计：原实现用 `SUM(status='failed')`（MySQL 把布尔当 0/1，PG 不接受），
 	// 换成两方言都认的 `COUNT(CASE WHEN ... THEN 1 END)`，且零行时为 0 而不是 NULL（§4.3）。
 	CountInspectionTargetOutcomes(ctx context.Context, executionID int64) (CountInspectionTargetOutcomesRow, error)
@@ -363,6 +364,7 @@ type Querier interface {
 	DeleteHostDisks(ctx context.Context, hostID int64) error
 	DeleteHostGroup(ctx context.Context, id int64) (int64, error)
 	DeleteInactiveLogFormatTargets(ctx context.Context) error
+	DeleteInspectionBinding(ctx context.Context, arg DeleteInspectionBindingParams) error
 	DeleteInspectionChecksByGroup(ctx context.Context, groupID int64) error
 	DeleteInspectionGroup(ctx context.Context, id int64) (int64, error)
 	DeleteInspectionTask(ctx context.Context, id int64) (int64, error)
@@ -573,11 +575,13 @@ type Querier interface {
 	GetHostStatisticsSummary(ctx context.Context, arg GetHostStatisticsSummaryParams) (GetHostStatisticsSummaryRow, error)
 	GetHostSystem(ctx context.Context, hostID int64) (GetHostSystemRow, error)
 	GetHostTargetIdentity(ctx context.Context, id int64) (GetHostTargetIdentityRow, error)
+	GetInspectionBindingCredentialGrant(ctx context.Context, arg GetInspectionBindingCredentialGrantParams) (json.RawMessage, error)
 	GetInspectionExecutionForUpdate(ctx context.Context, id int64) (GetInspectionExecutionForUpdateRow, error)
 	GetInspectionExecutionTyped(ctx context.Context, id int64) (GetInspectionExecutionTypedRow, error)
 	GetInspectionGroup(ctx context.Context, id int64) (GetInspectionGroupRow, error)
 	GetInspectionGroupForUpdate(ctx context.Context, id int64) (GetInspectionGroupForUpdateRow, error)
 	GetInspectionGroupRunMeta(ctx context.Context, id int64) (GetInspectionGroupRunMetaRow, error)
+	GetInspectionServiceApplication(ctx context.Context, id int64) (int64, error)
 	GetInspectionServiceBusinessChain(ctx context.Context, serviceID int64) (GetInspectionServiceBusinessChainRow, error)
 	GetInspectionTask(ctx context.Context, id int64) (GetInspectionTaskRow, error)
 	GetInspectionTaskRunState(ctx context.Context, id int64) (GetInspectionTaskRunStateRow, error)
@@ -831,7 +835,9 @@ type Querier interface {
 	// 列表直接带出持久化的系统/硬件快照（与 Django HostListSerializer 的 system/hardware 契约一致），
 	// 避免前端靠二阶段采集合并，agent 离线时也有上次采集值可显示。
 	ListHosts(ctx context.Context, arg ListHostsParams) ([]ListHostsRow, error)
+	ListInspectionApplicationPasswordOptions(ctx context.Context) ([]ListInspectionApplicationPasswordOptionsRow, error)
 	ListInspectionChecksByGroup(ctx context.Context, groupID int64) ([]ListInspectionChecksByGroupRow, error)
+	ListInspectionCredentialReviewChecks(ctx context.Context, groupID int64) ([]ListInspectionCredentialReviewChecksRow, error)
 	ListInspectionExecutions(ctx context.Context, arg ListInspectionExecutionsParams) ([]ListInspectionExecutionsRow, error)
 	ListInspectionGroups(ctx context.Context, arg ListInspectionGroupsParams) ([]ListInspectionGroupsRow, error)
 	ListInspectionResultsByExecution(ctx context.Context, executionID int64) ([]ListInspectionResultsByExecutionRow, error)
@@ -1062,6 +1068,7 @@ type Querier interface {
 	LockHistoricalStreamService(ctx context.Context, serviceID int64) (int64, error)
 	LockHistoricalStreamSettings(ctx context.Context, serviceID int64) ([]int64, error)
 	LockHistoricalStreamTiers(ctx context.Context) ([]int64, error)
+	LockInspectionBindingCredentialGrant(ctx context.Context, arg LockInspectionBindingCredentialGrantParams) (json.RawMessage, error)
 	LockLinuxAuditRule(ctx context.Context, id int64) (int64, error)
 	LockLogCollectionFilterRuleEnabled(ctx context.Context, id int64) (bool, error)
 	LockLogRetentionTierEnabled(ctx context.Context, id int64) (bool, error)
@@ -1155,6 +1162,7 @@ type Querier interface {
 	SetAutomationTaskEnabled(ctx context.Context, arg SetAutomationTaskEnabledParams) error
 	// 仅改状态 + 报错文案（失败/跳过两类终态），不动计数列。
 	SetBaselineScanTargetStatus(ctx context.Context, arg SetBaselineScanTargetStatusParams) error
+	SetInspectionBindingCredentialGrant(ctx context.Context, arg SetInspectionBindingCredentialGrantParams) (int64, error)
 	SetLinuxAuditAssignmentArchiveSyncStatus(ctx context.Context, arg SetLinuxAuditAssignmentArchiveSyncStatusParams) error
 	SetLinuxAuditRuleArchiveTier(ctx context.Context, arg SetLinuxAuditRuleArchiveTierParams) error
 	SetLogTargetLastError(ctx context.Context, arg SetLogTargetLastErrorParams) error
@@ -1218,6 +1226,7 @@ type Querier interface {
 	UpdateElasticsearchClusterEnabled(ctx context.Context, arg UpdateElasticsearchClusterEnabledParams) error
 	UpdateHost(ctx context.Context, arg UpdateHostParams) error
 	UpdateHostGroup(ctx context.Context, arg UpdateHostGroupParams) error
+	UpdateInspectionBindingSettings(ctx context.Context, arg UpdateInspectionBindingSettingsParams) error
 	UpdateInspectionGroup(ctx context.Context, arg UpdateInspectionGroupParams) (int64, error)
 	UpdateInspectionTask(ctx context.Context, arg UpdateInspectionTaskParams) (int64, error)
 	UpdateLogBatchJobHeartbeat(ctx context.Context, arg UpdateLogBatchJobHeartbeatParams) error

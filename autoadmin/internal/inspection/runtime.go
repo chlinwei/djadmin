@@ -7,21 +7,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"autoadmin/internal/agent"
 	"autoadmin/internal/agent/pb"
+	"autoadmin/internal/api/middleware"
 	"autoadmin/internal/api/response"
 	"autoadmin/internal/identity"
 	"autoadmin/internal/job"
 	db "autoadmin/internal/platform/database/generated"
+	"autoadmin/internal/shared/apperror"
 
 	"github.com/gin-gonic/gin"
 )
 
 type runTask struct {
+	Scope          taskScope
 	ID             int64
 	Name           string
 	Concurrency    int
@@ -39,12 +44,13 @@ type runGroup struct {
 }
 
 type runCheck struct {
-	Name     string         `json:"name"`
-	Config   map[string]any `json:"config"`
-	Severity string         `json:"severity"`
-	Order    uint32         `json:"order"`
-	GroupID  int64          `json:"group_id"`
-	Group    string         `json:"group"`
+	Name      string         `json:"name"`
+	Config    map[string]any `json:"config"`
+	Severity  string         `json:"severity"`
+	Order     uint32         `json:"order"`
+	GroupID   int64          `json:"group_id"`
+	Group     string         `json:"group"`
+	BindingID int64          `json:"binding_id,omitempty"`
 }
 
 type runTarget struct {
@@ -68,7 +74,7 @@ type runTarget struct {
 type checkResult struct {
 	Key, Type, Name, Status, Severity, Message string
 	Expected, Actual                           any
-	GroupID                                    int64
+	GroupID, BindingID                         int64
 	Group                                      string
 }
 
@@ -91,7 +97,7 @@ func (handler *Handler) RunTask(context *gin.Context) {
 	if claims != nil {
 		userID, username = claims.UserID, claims.Username
 	}
-	executionID, message, err := handler.startRun(context, parseID(context.Param("id")), "manual", userID, username)
+	executionID, message, err := handler.startRunWithClaim(context, parseID(context.Param("id")), "manual", userID, username, nil, claims)
 	if err != nil {
 		response.Error(context, err)
 		return
@@ -105,25 +111,21 @@ func (handler *Handler) RunTask(context *gin.Context) {
 
 // startRun prepares and dispatches one execution. message is a user-facing
 // business rejection (empty when the run was accepted); err is an infrastructure failure.
-func (handler *Handler) startRun(ctx context.Context, taskID int64, triggerType string, userID int32, username string) (int64, string, error) {
-	return handler.startRunWithClaim(ctx, taskID, triggerType, userID, username, nil)
-}
-
-func (handler *Handler) startRunWithClaim(ctx context.Context, taskID int64, triggerType string, userID int32, username string, claim *db.ClaimDueInspectionTaskParams) (int64, string, error) {
-	task, message, err := handler.prepareRunTask(ctx, taskID)
+func (handler *Handler) startRunWithClaim(ctx context.Context, taskID int64, triggerType string, userID int32, username string, claim *db.ClaimDueInspectionTaskParams, claims *identity.Claims) (int64, string, error) {
+	// Only the internal scheduler has a claim. Manual runs use the caller's permissions.
+	allowCredentials := claim != nil || middleware.HasPermission(claims, CredentialAuthorizePermission)
+	task, targets, message, err := handler.prepareRunTask(ctx, taskID, allowCredentials)
 	if err != nil || message != "" {
 		return 0, message, err
-	}
-	targets, err := handler.resolveMounts(ctx, task.Bindings)
-	if err != nil {
-		return 0, "", err
 	}
 	if len(targets) == 0 {
 		return 0, "巡检挂载点没有解析到任何目标", nil
 	}
 	task.MountSummaries = make([]gin.H, 0, len(task.Bindings))
 	for _, binding := range task.Bindings {
-		task.MountSummaries = append(task.MountSummaries, binding.mountSummary())
+		mount := binding.mountSummary()
+		mount["target_name"] = handler.mountTargetName(ctx, []mountBinding{binding})
+		task.MountSummaries = append(task.MountSummaries, mount)
 	}
 	executionID, err := handler.createExecution(ctx, task, targets, triggerType, userID, username, claim)
 	if err != nil {
@@ -135,47 +137,69 @@ func (handler *Handler) startRunWithClaim(ctx context.Context, taskID int64, tri
 	return executionID, "", nil
 }
 
-func (handler *Handler) prepareRunTask(ctx context.Context, id int64) (runTask, string, error) {
+func (handler *Handler) prepareRunTask(ctx context.Context, id int64, allowCredentials bool) (runTask, []runTarget, string, error) {
 	var task runTask
-	current, err := db.New(handler.db).GetInspectionTaskRunState(ctx, id)
+	tx, err := handler.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return task, nil, "", err
+	}
+	defer tx.Rollback()
+	queries := db.New(tx)
+	current, err := queries.GetInspectionTaskRunState(ctx, id)
 	if err == sql.ErrNoRows {
-		return task, "巡检任务不存在", nil
+		return task, nil, "巡检任务不存在", nil
 	}
 	if err != nil {
-		return task, "", err
+		return task, nil, "", err
 	}
 	task.ID, task.Name = current.ID, current.Name
+	task.Scope = taskScope{current.ProjectID, current.EnvironmentID}
 	task.Concurrency, task.Timeout, task.Enabled = int(current.Concurrency), int(current.TimeoutSeconds), current.Enabled
 	if !task.Enabled {
-		return task, "巡检任务已禁用", nil
+		return task, nil, "巡检任务已禁用", nil
 	}
-	bindingRows, err := db.New(handler.db).ListInspectionTaskBindings(ctx, task.ID)
+	bindingRows, err := queries.ListInspectionTaskBindings(ctx, task.ID)
 	if err != nil {
-		return task, "", err
+		return task, nil, "", err
 	}
 	if len(bindingRows) == 0 {
-		return task, "巡检任务没有绑定巡检组", nil
+		return task, nil, "巡检任务没有绑定巡检组", nil
 	}
-	queries := db.New(handler.db)
 	task.Bindings = make([]mountBinding, 0, len(bindingRows))
 	totalChecks := 0
 	for _, row := range bindingRows {
 		binding := mountBindingFromRow(row)
+		shared, envErr := decodeSharedEnvironment(row.SharedEnv)
+		if envErr != nil {
+			return task, nil, "", envErr
+		}
+		for _, entry := range shared {
+			if entry.Credential && !allowCredentials {
+				return task, nil, "", apperror.ErrPermissionDenied
+			}
+		}
+		if message, scopeErr := task.Scope.validateBinding(ctx, queries, binding); message != "" || scopeErr != nil {
+			return task, nil, message, scopeErr
+		}
 		if !binding.Enabled {
-			return task, "巡检组已禁用: " + binding.Name, nil
+			return task, nil, "巡检组已禁用: " + binding.Name, nil
 		}
 		checkRows, checkErr := queries.ListEnabledInspectionChecksForRun(ctx, binding.ID)
 		if checkErr != nil {
-			return task, "", checkErr
+			return task, nil, "", checkErr
 		}
 		binding.Checks = make([]runCheck, 0, len(checkRows))
 		for _, checkRow := range checkRows {
 			var config map[string]any
 			if err = json.Unmarshal(checkRow.Config, &config); err != nil {
-				return task, "巡检检查项配置数据无效", nil
+				return task, nil, "巡检检查项配置数据无效", nil
 			}
 			if config == nil {
 				config = map[string]any{}
+			}
+			config, err = renderCheckEnvironment(config, shared)
+			if err != nil {
+				return task, nil, "检查项 " + checkRow.Name + "：" + err.Error(), nil
 			}
 			binding.Checks = append(binding.Checks, runCheck{Name: checkRow.Name, Config: config, Severity: checkRow.Severity, Order: checkRow.Order})
 		}
@@ -183,9 +207,14 @@ func (handler *Handler) prepareRunTask(ctx context.Context, id int64) (runTask, 
 		task.Bindings = append(task.Bindings, binding)
 	}
 	if totalChecks == 0 {
-		return task, "巡检组没有启用的检查项", nil
+		return task, nil, "巡检组没有启用的检查项", nil
 	}
-	return task, "", nil
+	// Boundary validation and target resolution must observe the same asset snapshot.
+	targets, err := resolveMounts(ctx, queries, task.Bindings)
+	if err != nil {
+		return task, nil, "", err
+	}
+	return task, targets, "", tx.Commit()
 }
 
 // groupsFromBindings 提取绑定里的组（快照用）。
@@ -199,11 +228,20 @@ func groupsFromBindings(bindings []mountBinding) []runGroup {
 
 func (handler *Handler) createExecution(ctx context.Context, task runTask, targets []runTarget, triggerType string, userID int32, username string, claim *db.ClaimDueInspectionTaskParams) (int64, error) {
 	businessByHostForTargets := map[int64]gin.H{}
-	targetName := handler.mountTargetName(ctx, task.Bindings)
-	taskSnapshot := jsonBytes(gin.H{"id": task.ID, "name": task.Name, "concurrency": task.Concurrency, "timeout_seconds": task.Timeout, "groups": groupsFromBindings(task.Bindings)})
+	names := make([]string, 0, len(task.MountSummaries))
+	for _, mount := range task.MountSummaries {
+		name, _ := mount["target_name"].(string)
+		names = append(names, name)
+	}
+	targetName := combinedTargetName(names)
+	if len(names) == 0 {
+		targetName = handler.mountTargetName(ctx, task.Bindings)
+	}
+	taskSnapshot := jsonBytes(gin.H{"id": task.ID, "name": task.Name, "project_id": task.Scope.projectID, "environment_id": task.Scope.environmentID,
+		"concurrency": task.Concurrency, "timeout_seconds": task.Timeout, "groups": groupsFromBindings(task.Bindings)})
 	groupSnapshots := make([]gin.H, 0, len(task.Bindings))
 	for _, binding := range task.Bindings {
-		entry := gin.H{"id": binding.ID, "name": binding.Name, "category": binding.Category, "checks": binding.Checks, "mount": binding.mountSummary()}
+		entry := gin.H{"id": binding.ID, "binding_id": binding.BindingID, "name": binding.Name, "category": binding.Category, "checks": binding.Checks, "mount": binding.mountSummary()}
 		groupSnapshots = append(groupSnapshots, entry)
 	}
 	groupSnapshot := jsonBytes(groupSnapshots)
@@ -232,6 +270,11 @@ func (handler *Handler) createExecution(ctx context.Context, task runTask, targe
 		if len(target.ServicesSnapshot) > 0 {
 			item["services"] = target.ServicesSnapshot
 		}
+		bindingIDs := make([]int64, 0, len(target.CheckSets))
+		for _, set := range target.CheckSets {
+			bindingIDs = append(bindingIDs, set.BindingID)
+		}
+		item["binding_ids"] = uniqueInt64s(bindingIDs)
 		targetSnapshot = append(targetSnapshot, item)
 	}
 	tx, err := handler.db.BeginTx(ctx, nil)
@@ -344,10 +387,10 @@ func (handler *Handler) execute(ctx context.Context, executionID int64, task run
 		slog.Error("reconcile unfinished inspection targets", "execution_id", executionID, "error", err)
 		return
 	}
-	handler.finishExecution(stopping, executionID)
+	handler.finishExecution(stopping, executionID, task.Bindings)
 }
 
-func (handler *Handler) finishExecution(ctx context.Context, executionID int64) {
+func (handler *Handler) finishExecution(ctx context.Context, executionID int64, bindings []mountBinding) {
 	queries := db.New(handler.db)
 	outcomes, err := queries.CountInspectionTargetOutcomes(ctx, executionID)
 	if err != nil {
@@ -360,6 +403,12 @@ func (handler *Handler) finishExecution(ctx context.Context, executionID int64) 
 		return
 	}
 	status := "success"
+	skippedBindings := 0
+	for _, binding := range bindings {
+		if binding.SkippedReason != "" {
+			skippedBindings++
+		}
+	}
 	switch {
 	case outcomes.Failed > 0:
 		status = "failed"
@@ -370,12 +419,15 @@ func (handler *Handler) finishExecution(ctx context.Context, executionID int64) 
 		status = "skipped"
 	case outcomes.Success == 0:
 		status = "failed"
+	case len(bindings) > 1 && (skippedBindings > 0 || outcomes.Skipped > 0):
+		// A multi-binding round must not report complete success for partial coverage.
+		status = "failed"
 	}
 	if handler.isCanceled(executionID) {
 		status = "canceled"
 	}
 	summary := jsonBytes(gin.H{"total": outcomes.Success + outcomes.Failed + outcomes.Canceled + outcomes.Skipped, "success": outcomes.Success, "failed": outcomes.Failed,
-		"canceled": outcomes.Canceled, "skipped": outcomes.Skipped, "warning": warnings})
+		"canceled": outcomes.Canceled, "skipped": outcomes.Skipped, "warning": warnings, "skipped_bindings": skippedBindings})
 	now := time.Now().UTC()
 	if _, err := queries.FinishInspectionExecution(ctx, db.FinishInspectionExecutionParams{
 		Status: status, Summary: summary, EndTime: sql.NullTime{Time: now, Valid: true},
@@ -385,8 +437,18 @@ func (handler *Handler) finishExecution(ctx context.Context, executionID int64) 
 	}
 }
 
-// mountTargetName 把首个挂载点绑定转成人类可读的目标名，如
-// "逻辑服务 artemis"、"业务 cdm @ test"、"项目 kul @ test"；查不到名称时回退 ID。
+func combinedTargetName(names []string) string {
+	seen := make(map[string]bool, len(names))
+	unique := make([]string, 0, len(names))
+	for _, name := range names {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			unique = append(unique, name)
+		}
+	}
+	return strings.Join(unique, "；")
+}
+
 // mountTargetName 把首个挂载点绑定转成带完整业务链路的目标名，如
 // "项目 kul · 业务 cdm @ test · 逻辑服务 artemis"；查不到名称时回退 ID。
 func (handler *Handler) mountTargetName(ctx context.Context, bindings []mountBinding) string {
@@ -492,6 +554,15 @@ func nullablePositiveID(value int64) sql.NullInt64 {
 	return sql.NullInt64{}
 }
 
+func inspectionTargetPassed(results []checkResult) bool {
+	for _, item := range results {
+		if item.Status != "pass" && item.Status != "skipped" {
+			return false
+		}
+	}
+	return len(results) > 0
+}
+
 func (handler *Handler) executeTarget(ctx, stopping context.Context, executionID int64, task runTask, target runTarget) {
 	if handler.isCanceled(executionID) {
 		return
@@ -508,45 +579,72 @@ func (handler *Handler) executeTarget(ctx, stopping context.Context, executionID
 	if claimed == 0 {
 		return
 	}
-	results := make([]checkResult, 0)
-	agentChecks, checks, missingParams := buildCheckPlan(task, target, executionID)
+	dispatch := credentialDispatch{handler: handler, ctx: ctx, taskID: task.ID, target: target}
+	if handler.credentialDecryptor != nil {
+		dispatch.generation = handler.gateway.ReadySessionGeneration(target.HostInstanceName)
+	}
+	agentChecks, checks, results := buildCheckPlan(task, target, executionID, dispatch.inject)
+	dispatch.close()
 	errorMessage := ""
-	if len(missingParams) > 0 {
-		// 缺参属于配置错误：目标失败并写明缺什么，而不是拿错误路径静默执行。
-		message := "巡检参数缺失: " + strings.Join(missingParams, "、")
-		results = append(results, checkResult{Key: "check_plan", Type: "plan", Name: "检查参数", Status: "error", Severity: "critical", Message: message})
-		errorMessage = message
+	if len(results) > 0 {
+		errorMessage = results[0].Message
+	}
+	skipOffline := func() {
+		if err := queries.SkipInspectionTarget(ctx, db.SkipInspectionTargetParams{
+			ErrorMessage: "Agent 离线，未执行巡检", EndTime: sql.NullTime{Time: now(), Valid: true},
+			UpdateTime: now(), ID: target.ID,
+		}); err != nil {
+			slog.Error("skip offline inspection target", "target_id", target.ID, "error", err)
+		}
 	}
 	if len(agentChecks) > 0 {
 		if target.HostInstanceName == "" || !handler.gateway.IsOnline(target.HostInstanceName) {
-			// 离线是"未执行"而非"检查失败"：目标置 skipped、不产生检查结果，
-			// 避免常态离线的机器污染失败统计。
-			_ = queries.SkipInspectionTarget(ctx, db.SkipInspectionTargetParams{
-				ErrorMessage: "Agent 离线，未执行巡检", EndTime: sql.NullTime{Time: now(), Valid: true},
-				UpdateTime: now(), ID: target.ID,
-			})
-			return
-		}
-		// 巡检中心模式：只下发检查计划，基线类的应用控制状态/端口/路径/日志内置检查已移除。
-		params := jsonBytes(gin.H{"check_plan": gin.H{"schema_version": 1, "checks": agentChecks}})
-		requestCtx, cancel := context.WithTimeout(ctx, time.Duration(task.Timeout+45)*time.Second)
-		agentResponse, err := handler.gateway.Execute(requestCtx, target.HostInstanceName, &pb.AutomationExecuteRequest{JobId: fmt.Sprintf("inspection-%d-%d", executionID, target.ID), Type: "custom", Action: "check_application_baseline", ParamsJson: string(params), TimeoutSeconds: int32(task.Timeout)})
-		cancel()
-		if err != nil {
-			// 与前置在线检查一致：下发瞬间掉线按"未执行"跳过，不计为检查失败。
-			if errors.Is(err, agent.ErrAgentOffline) {
-				_ = queries.SkipInspectionTarget(ctx, db.SkipInspectionTargetParams{
-					ErrorMessage: "Agent 离线，未执行巡检", EndTime: sql.NullTime{Time: now(), Valid: true},
-					UpdateTime: now(), ID: target.ID,
-				})
+			if len(results) == 0 {
+				skipOffline()
 				return
 			}
-			errorMessage = err.Error()
-			results = append(results, checkResult{Key: "check_plan", Type: "plan", Name: "Agent 检查计划", Status: "error", Severity: "critical", Message: errorMessage})
+			errorMessage += "；Agent 离线，其余检查未执行"
 		} else {
-			results = append(results, decodeAgentResults(agentResponse.ResultDataJson, checks)...)
-			errorMessage = agentResponse.ErrorMessage
+			// 巡检中心模式：只下发检查计划，基线类的应用控制状态/端口/路径/日志内置检查已移除。
+			plan := gin.H{"schema_version": 1, "checks": agentChecks}
+			for _, check := range agentChecks {
+				config, _ := check["config"].(gin.H)
+				commands, _ := config["input_commands"].([]any)
+				if slices.ContainsFunc(commands, func(raw any) bool {
+					command, _ := raw.(gin.H)
+					env, _ := command["env"].(map[string]any)
+					return len(env) != 0
+				}) {
+					plan["required_capabilities"] = []string{"opa:command-env"}
+					break
+				}
+			}
+			params := jsonBytes(gin.H{"check_plan": plan})
+			requestCtx, cancel := context.WithTimeout(ctx, time.Duration(task.Timeout+45)*time.Second)
+			request := &pb.AutomationExecuteRequest{JobId: fmt.Sprintf("inspection-%d-%d", executionID, target.ID), Type: "custom", Action: "check_application_baseline", ParamsJson: string(params), TimeoutSeconds: int32(task.Timeout)}
+			generation := uint64(0)
+			if dispatch.injected {
+				generation = dispatch.generation
+			}
+			agentResponse, err := handler.gateway.ExecuteOnSession(requestCtx, target.HostInstanceName, generation, request)
+			cancel()
+			if err != nil {
+				// 与前置在线检查一致：下发瞬间掉线按"未执行"跳过，不计为检查失败。
+				if errors.Is(err, agent.ErrAgentOffline) && len(results) == 0 && !dispatch.injected {
+					skipOffline()
+					return
+				}
+				errorMessage = err.Error()
+				if dispatch.injected && errors.Is(err, agent.ErrAgentOffline) {
+					errorMessage = "已校验的 Agent 会话断开或变更，未重试应用密码下发"
+				}
+				results = append(results, checkResult{Key: "check_plan", Type: "plan", Name: "Agent 检查计划", Status: "error", Severity: "critical", Message: errorMessage})
+			} else {
+				results = append(results, decodeAgentResults(agentResponse.ResultDataJson, checks)...)
+				errorMessage = first(agentResponse.ErrorMessage, errorMessage)
+			}
 		}
+		errorMessage = dispatch.redact(results, errorMessage)
 	}
 	if handler.isCanceled(executionID) {
 		_ = queries.CancelInspectionTarget(ctx, db.CancelInspectionTargetParams{
@@ -554,14 +652,8 @@ func (handler *Handler) executeTarget(ctx, stopping context.Context, executionID
 		})
 		return
 	}
-	failed := false
-	for _, item := range results {
-		if item.Status != "pass" && item.Status != "skipped" && item.Severity == "critical" {
-			failed = true
-		}
-	}
 	status := "success"
-	if failed || len(results) == 0 {
+	if !inspectionTargetPassed(results) {
 		status = "failed"
 	}
 	if insertErr := handler.insertResults(ctx, target.ID, results); insertErr != nil {
@@ -589,6 +681,7 @@ func (handler *Handler) insertResults(ctx context.Context, targetID int64, resul
 		if err := queries.CreateInspectionResult(ctx, db.CreateInspectionResultParams{
 			TargetID: targetID, CheckKey: item.Key, CheckType: item.Type, Name: item.Name, Status: item.Status,
 			Severity: item.Severity, GroupID: nullablePositiveID(item.GroupID), GroupName: item.Group,
+			BindingID:     nullablePositiveID(item.BindingID),
 			ExpectedValue: nullableJSON(item.Expected), ActualValue: nullableJSON(item.Actual),
 			Message: item.Message, CreateTime: now, UpdateTime: now,
 		}); err != nil {
@@ -657,16 +750,26 @@ func standardVars(target runTarget) map[string]string {
 	}
 }
 
-// resolveVariables 展开 ${变量}：检查参数（任务绑定时赋值的实参）优先，
-// 其次内置变量（部署模板/资产上下文）。两者都没有的变量保持字面量。
+var inspectionVariable = regexp.MustCompile(`\$\{[^{}]+\}`)
+
+// 先展开检查参数，再展开内置变量；每一阶段只扫描一次，避免审阅和下发因 map 顺序不同而产生不同命令。
 func resolveVariables(value string, target runTarget, params map[string]string) string {
-	for key, replacement := range params {
-		value = strings.ReplaceAll(value, "${"+key+"}", replacement)
+	return resolveVariablesWithInputs(value, target, params, nil)
+}
+
+func resolveVariablesWithInputs(value string, target runTarget, params, inputs map[string]string) string {
+	expand := func(text, stage string, variables map[string]string) string {
+		return inspectionVariable.ReplaceAllStringFunc(text, func(token string) string {
+			if replacement, ok := variables[token[2:len(token)-1]]; ok {
+				if inputs != nil {
+					inputs[stage+token] = replacement
+				}
+				return replacement
+			}
+			return token
+		})
 	}
-	for key, replacement := range standardVars(target) {
-		value = strings.ReplaceAll(value, "${"+key+"}", replacement)
-	}
-	return value
+	return expand(expand(value, "param:", params), "builtin:", standardVars(target))
 }
 
 func decodeAgentResults(raw string, checks []runCheck) []checkResult {
@@ -682,17 +785,18 @@ func decodeAgentResults(raw string, checks []runCheck) []checkResult {
 	results := make([]checkResult, 0, len(data.Checks))
 	for _, item := range data.Checks {
 		severity := "critical"
-		var groupID int64
+		var groupID, bindingID int64
 		var groupName string
 		parts := strings.Split(item.Key, ":")
 		if len(parts) == 3 {
 			var index int
-			if _, err := fmt.Sscanf(parts[2], "%d", &index); err == nil && index < len(checks) {
+			if _, err := fmt.Sscanf(parts[2], "%d", &index); err == nil && index >= 0 && index < len(checks) {
 				severity = first(checks[index].Severity, "critical")
 				groupID, groupName = checks[index].GroupID, checks[index].Group
+				bindingID = checks[index].BindingID
 			}
 		}
-		results = append(results, checkResult{Key: item.Key, Type: item.Type, Name: item.Name, Status: item.Status, Severity: severity, Expected: item.Expected, Actual: item.Actual, Message: item.Message, GroupID: groupID, Group: groupName})
+		results = append(results, checkResult{Key: item.Key, Type: item.Type, Name: item.Name, Status: item.Status, Severity: severity, Expected: item.Expected, Actual: item.Actual, Message: item.Message, GroupID: groupID, Group: groupName, BindingID: bindingID})
 	}
 	return results
 }

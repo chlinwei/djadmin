@@ -1,24 +1,24 @@
 <template>
   <div class="inspection-page">
-    <header class="page-header">
+    <header v-show="!hasTaskEditorRoute && !hasExecutionDetailRoute && !hasGroupEditorRoute" class="page-header">
       <div>
         <h1>巡检中心</h1>
         <p>按逻辑服务组织检查，实例巡检由 Agent 并发执行。</p>
       </div>
       <div class="summary-strip">
         <div><strong>{{ groupPagination.total }}</strong><span>巡检组</span></div>
-        <div><strong>{{ taskPagination.total }}</strong><span>巡检任务</span></div>
+        <div><strong>{{ tasks.length }}</strong><span>巡检任务</span></div>
         <div><strong>{{ runningCount }}</strong><span>执行中</span></div>
       </div>
     </header>
 
-    <a-tabs v-model:activeKey="activeTab" class="workspace-tabs" @change="handleTabChange">
+    <a-tabs v-show="!hasTaskEditorRoute && !hasExecutionDetailRoute && !hasGroupEditorRoute" :activeKey="activeTab" class="workspace-tabs" @change="changeTab">
       <a-tab-pane key="tasks" tab="巡检任务">
         <a-row :gutter="16">
         <a-col :span="5">
           <a-tree
             :tree-data="taskNavTreeData"
-            :load-data="loadNavigationBranch"
+            v-model:expanded-keys="taskNavExpanded"
             v-model:selected-keys="taskNavSelected"
             :block-node="true"
             @select="handleTaskNodeSelect"
@@ -33,7 +33,7 @@
         </a-col>
         <a-col :span="19">
         <div class="toolbar">
-          <a-button v-permission="'inspection:tasks:create'" size="large" @click="openTaskModal()">
+          <a-button v-permission="'inspection:tasks:create'" size="large" @click="openTaskEditor()">
             <FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />
             <span>&nbsp;新增任务</span>
           </a-button>
@@ -50,49 +50,48 @@
         </div>
         <a-table
           row-key="id"
-          :row-selection="{ selectedRowKeys: taskSelectedRowKeys, onChange: (keys) => (taskSelectedRowKeys = keys) }"
+          :row-selection="{ selectedRowKeys: taskSelectedRowKeys, onChange: (keys) => (taskSelectedRowKeys = keys), getCheckboxProps: (record) => ({ disabled: !mayRunTask(record) }) }"
           :columns="taskColumns"
           :data-source="visibleTasks"
           :loading="taskLoading"
           :pagination="taskPagination"
           size="small"
           :locale="tableLocale"
-          :scroll="{ x: 1330 }"
+          table-layout="fixed"
+          :scroll="{ x: 1250 }"
           @change="handleTaskTableChange"
         >
           <template #bodyCell="{ column, record }">
             <template v-if="column.key === 'name' && canView">
-              <a @click="openTaskModal(record)">{{ record.name }}</a>
+              <a @click="openTaskEditor(record)">{{ record.name }}</a>
             </template>
-            <template v-else-if="column.key === 'group_name'">
-              <a-space wrap>
-                <a-tooltip v-for="group in (record.groups || [])" :key="group.id" :title="(mountText(group) || '静态范围（存量）') + (canView ? '，点击打开巡检组' : '')">
-                  <a-tag
-                    :color="group.category === 'application' ? 'purple' : 'green'"
-                    :class="{ 'task-group-tag--clickable': canView }"
-                    @click="openGroupFromTask(group)"
-                  >
-                    <a-spin v-if="openingGroupFromTask === group.id" :spinning="true" size="small" />
-                    {{ group.name }}<template v-if="mountText(group)"> · {{ mountText(group) }}</template>
-                  </a-tag>
-                </a-tooltip>
-              </a-space>
-            </template>
-            <template v-else-if="column.key === 'target'">
-              <a-space>
-                <a-tag :color="record.target_type === 'host_group' ? 'gold' : 'geekblue'">
-                  {{ record.target_type === 'host_group' ? '主机组' : '逻辑服务' }}
-                </a-tag>
-                <a-tooltip v-if="record.target_type === 'host_group'" title="查看巡检范围" placement="top">
-                  <span>{{ record.target_name }}</span>
-                </a-tooltip>
-                <span v-else>{{ record.target_name }}</span>
-              </a-space>
+            <template v-else-if="column.key === 'bindings'">
+              <div class="task-binding-summary">
+                <template v-if="record.groups?.length > 1">
+                  <a v-if="canView" href="#" @click.prevent="openTaskEditor(record)">{{ record.groups.length }} 项绑定</a>
+                  <strong v-else>{{ record.groups.length }} 项绑定</strong>
+                  <span class="task-binding-summary-note">{{ taskBindingBreakdown(record.groups) }}</span>
+                </template>
+                <template v-else>
+                  <template v-if="record.groups?.[0]">
+                    <a-tooltip :title="record.groups[0].name" placement="top">
+                      <a v-if="canView" href="#" class="task-binding-summary-line" @click.prevent="openGroupEditor(record.groups[0])">
+                        {{ record.groups[0].name }}
+                      </a>
+                      <span v-else class="task-binding-summary-line">{{ record.groups[0].name }}</span>
+                    </a-tooltip>
+                  </template>
+                  <span v-else class="task-binding-summary-line">{{ record.group_name || '未配置绑定' }}</span>
+                  <a-tooltip :title="taskBindingTargetText(record)" placement="top">
+                    <span class="task-binding-summary-line task-binding-summary-note">{{ taskBindingTargetText(record) }}</span>
+                  </a-tooltip>
+                </template>
+              </div>
             </template>
             <template v-else-if="column.key === 'enabled'">
               <EnabledSwitch
                 :checked="record.enabled === true"
-                :disabled="!canUpdateTask || togglingTaskId === record.id"
+                :disabled="!mayEditTask(record) || togglingTaskId === record.id"
                 :loading="togglingTaskId === record.id"
                 checked-children="启用"
                 un-checked-children="停用"
@@ -101,14 +100,14 @@
             </template>
             <template v-else-if="column.key === 'action'">
               <a-space>
-                <a-tooltip v-if="canView && canUpdateTask" title="编辑" placement="top">
-                  <a-button class="task-edit-button" size="small" type="primary" @click="openTaskModal(record)">
+                <a-tooltip v-if="canView && mayEditTask(record)" title="编辑" placement="top">
+                  <a-button class="task-edit-button" size="small" type="primary" @click="openTaskEditor(record)">
                     <FontAwesomeIcon :icon="['fas', 'pen-to-square']" />
                   </a-button>
                 </a-tooltip>
-                <ViewRecordButton v-else-if="canView" @click="openTaskModal(record)" />
-                <a-tooltip title="运行" placement="top">
-                  <a-button v-permission="'inspection:tasks:run'" size="small" type="primary" ghost :loading="runningTaskIds.has(record.id)" @click="runTask(record)">
+                <ViewRecordButton v-else-if="canView" @click="openTaskEditor(record)" />
+                <a-tooltip v-if="mayRunTask(record)" title="运行" placement="top">
+                  <a-button size="small" type="primary" ghost :loading="runningTaskIds.has(record.id)" @click="runTask(record)">
                     <FontAwesomeIcon :icon="['fas', 'play']" />
                   </a-button>
                 </a-tooltip>
@@ -131,7 +130,7 @@
             <FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />
             <span>&nbsp;新增定时任务</span>
           </a-button>
-          <a-button size="large" @click="loadScheduleTasks">
+          <a-button size="large" @click="loadTasks">
             <FontAwesomeIcon :icon="['fas', 'rotate']" />
             <span>&nbsp;刷新</span>
           </a-button>
@@ -140,7 +139,7 @@
           row-key="id"
           :columns="scheduleColumns"
           :data-source="scheduledTasks"
-          :loading="taskOptionsLoading"
+          :loading="taskLoading"
           :pagination="false"
           size="small"
           :locale="tableLocale"
@@ -150,8 +149,14 @@
             <template v-if="column.key === 'inspection_name' && canView">
               <a @click="openScheduleModal(record)">{{ record.inspection_name }}</a>
             </template>
+            <template v-else-if="column.key === 'group_name' && record.groups?.length > 1">
+              <a-space wrap>
+                <a-tag v-for="(group, index) in record.groups" :key="group.binding_id || index">{{ group.name }}</a-tag>
+              </a-space>
+            </template>
             <template v-else-if="column.key === 'target'">
-              <a-space>
+              <a-tag v-if="record.groups?.length > 1" color="geekblue">{{ record.groups.length }} 项绑定</a-tag>
+              <a-space v-else>
                 <a-tag :color="record.target_type === 'host_group' ? 'gold' : 'geekblue'">
                   {{ record.target_type === 'host_group' ? '主机组' : '逻辑服务' }}
                 </a-tag>
@@ -171,7 +176,7 @@
             <template v-else-if="column.key === 'enabled'">
               <EnabledSwitch
                 :checked="record.enabled === true"
-                :disabled="!canUpdateTask || togglingTaskId === record.id"
+                :disabled="!mayEditTask(record) || togglingTaskId === record.id"
                 :loading="togglingTaskId === record.id"
                 checked-children="启用"
                 un-checked-children="停用"
@@ -180,13 +185,13 @@
             </template>
             <template v-else-if="column.key === 'action'">
               <a-space>
-                <a-tooltip v-if="canView && canUpdateTask" title="编辑" placement="top">
+                <a-tooltip v-if="canView && mayEditTask(record)" title="编辑" placement="top">
                   <a-button size="small" type="primary" @click="openScheduleModal(record)">
                     <FontAwesomeIcon :icon="['fas', 'pen-to-square']" />
                   </a-button>
                 </a-tooltip>
                 <ViewRecordButton v-else-if="canView" @click="openScheduleModal(record)" />
-                <a-tooltip v-if="record.cron_expression" title="删除" placement="top">
+                <a-tooltip v-if="record.cron_expression && mayEditTask(record)" title="删除" placement="top">
                   <a-button v-permission="'inspection:tasks:update'" class="delBtn" size="small" type="primary" danger @click="confirmClearSchedule(record)">
                     <FontAwesomeIcon :icon="['fas', 'trash-can']" />
                   </a-button>
@@ -200,8 +205,10 @@
       <a-tab-pane key="groups" tab="巡检组">
         <a-row :gutter="16">
         <a-col :span="5">
+          <a-input v-model:value="groupNavSearch" allow-clear class="group-nav-search"
+            placeholder="搜索分类或应用" aria-label="搜索分类或应用" />
           <a-tree
-            :tree-data="groupNavTreeData"
+            :tree-data="visibleGroupNavNodes"
             v-model:selected-keys="groupNavSelected"
             :block-node="true"
             default-expand-all
@@ -217,7 +224,9 @@
         </a-col>
         <a-col :span="19">
         <div class="toolbar">
-          <a-button v-permission="'inspection:groups:create'" size="large" @click="openGroupModal()">
+          <a-input v-model:value="groupListSearch" allow-clear size="large" class="group-list-search"
+            placeholder="搜索巡检组名称" aria-label="搜索巡检组名称" />
+          <a-button v-permission="'inspection:groups:create'" size="large" @click="openGroupEditor()">
             <FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />
             <span>&nbsp;新增巡检组</span>
           </a-button>
@@ -239,7 +248,7 @@
         >
           <template #bodyCell="{ column, record }">
             <template v-if="column.key === 'name' && canView">
-              <a @click="openGroupModal(record)">{{ record.name }}</a>
+              <a @click="openGroupEditor(record)">{{ record.name }}</a>
             </template>
             <template v-else-if="column.key === 'category'">
               <a-tag :color="record.category === 'application' ? 'purple' : 'green'">{{ record.category === 'application' ? (record.application_name ? `应用 · ${record.application_name}` : '应用类型') : '通用' }}</a-tag>
@@ -249,20 +258,20 @@
                 <a-tag
                   v-for="check in record.checks"
                   :key="check.id || check.name"
-                  :color="check.severity === 'warning' ? 'orange' : 'red'"
+                  :color="check.enabled ? (check.severity === 'warning' ? 'orange' : 'red') : undefined"
                 >
-                   {{ check.name }} · {{ severityLabel(check.severity) }}
+                  {{ check.name }} · {{ severityLabel(check.severity) }} · {{ check.enabled ? '启用' : '停用' }}
                 </a-tag>
               </a-space>
             </template>
             <template v-else-if="column.key === 'action'">
               <a-space>
-                <a-tooltip v-if="canView && canUpdateGroup" title="编辑" placement="top">
-                  <a-button size="small" type="primary" @click="openGroupModal(record)">
+                <a-tooltip v-if="canView && canEditGroup(record)" title="编辑" placement="top">
+                  <a-button size="small" type="primary" @click="openGroupEditor(record)">
                     <FontAwesomeIcon :icon="['fas', 'pen-to-square']" />
                   </a-button>
                 </a-tooltip>
-                <ViewRecordButton v-else-if="canView" @click="openGroupModal(record)" />
+                <ViewRecordButton v-else-if="canView" @click="openGroupEditor(record)" />
                 <a-tooltip title="删除" placement="top">
                   <a-button v-permission="'inspection:groups:delete'" class="delBtn" size="small" type="primary" danger @click="confirmDeleteGroup(record)">
                     <FontAwesomeIcon :icon="['fas', 'trash-can']" />
@@ -290,7 +299,7 @@
             :getPopupContainer="getPopupContainer"
             @change="handleExecutionFilterChange"
           >
-            <a-select-option v-for="task in taskOptions" :key="task.id" :value="task.id" :label="task.name">{{ task.name }}</a-select-option>
+            <a-select-option v-for="task in tasks" :key="task.id" :value="task.id" :label="task.name">{{ task.name }}</a-select-option>
           </a-select>
           <a-select
             v-model:value="executionFilters.status"
@@ -355,8 +364,8 @@
             <template v-else-if="column.key === 'create_time'">{{ formatTime(record.create_time) }}</template>
             <template v-else-if="column.key === 'action'">
               <a-space :size="6">
-                <a-tooltip title="详细日志" placement="top">
-                  <a-button size="small" @click="openExecution(record)"><FontAwesomeIcon :icon="['fas', 'list-check']" /></a-button>
+                <a-tooltip v-if="canView" title="详细日志" placement="top">
+                  <a-button size="small" aria-label="查看巡检执行详情" @click="openExecution(record)"><FontAwesomeIcon :icon="['fas', 'list-check']" /></a-button>
                 </a-tooltip>
                 <a-tooltip v-if="['pending', 'running'].includes(record.status)" title="取消" placement="top">
                   <a-button
@@ -375,17 +384,16 @@
       </a-tab-pane>
     </a-tabs>
 
-    <a-modal
-      v-model:open="groupModalOpen"
-      :title="groupReadOnly ? '查看巡检组' : groupForm.id ? '编辑巡检组' : '新增巡检组'"
-      width="80vw"
-      style="max-width: 1200px"
-      centered
-      :confirm-loading="savingGroup"
-      @ok="submitGroup"
-    >
-      <template v-if="groupReadOnly" #footer><a-button @click="groupModalOpen = false">关闭</a-button></template>
-      <a-form layout="vertical" :disabled="groupReadOnly">
+    <a-spin v-if="hasGroupEditorRoute && !groupEditorOpen" tip="加载巡检组配置中…" />
+    <section v-if="hasGroupEditorRoute && groupEditorOpen" class="group-editor" aria-labelledby="group-editor-title">
+      <header class="page-header">
+        <div><h1 id="group-editor-title">{{ groupReadOnly ? '查看巡检组' : groupForm.id ? '编辑巡检组' : '新增巡检组' }}</h1></div>
+        <a-space>
+          <a-button :disabled="savingGroup" @click="closeGroupEditor()">{{ groupEditorBackLabel }}</a-button>
+          <a-button v-if="!groupReadOnly" type="primary" :loading="savingGroup" @click="submitGroup">保存</a-button>
+        </a-space>
+      </header>
+      <a-form class="group-editor-form" layout="vertical" :disabled="groupReadOnly">
         <div class="form-grid">
           <a-form-item label="巡检组名称" required><a-input :readonly="groupReadOnly" v-model:value="groupForm.name" /></a-form-item>
         </div>
@@ -432,6 +440,7 @@
             </a-form-item>
           </div>
         </a-form-item>
+        <EnvironmentEditor v-model:entries="groupForm.shared_env" :read-only="groupReadOnly" :allow-credential="canManageGroupCredentials" />
         <a-alert type="info" show-icon class="variable-hint">
           <template #message>
             可用变量（{{ groupTargetsHostGroup ? '主机组巡检' : '逻辑服务巡检' }}）
@@ -450,27 +459,57 @@
             </div>
           </template>
         </a-alert>
-        <div class="check-heading">
-          <span>检查项</span>
-          <a-button v-if="!groupReadOnly" size="large" @click="addCheck"><FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />&nbsp;添加检查项</a-button>
-        </div>
-        <div v-for="(check, index) in groupForm.checks" :key="check.localKey" class="check-editor">
-          <div class="check-editor-head">
-            <strong>检查项 {{ index + 1 }}</strong>
-            <a-tooltip v-if="!groupReadOnly" title="删除" placement="top">
-              <a-button class="delBtn" size="small" type="primary" danger @click="confirmRemoveCheck(check, index)">
-                <FontAwesomeIcon :icon="['fas', 'trash-can']" />
-              </a-button>
-            </a-tooltip>
-          </div>
-          <div class="form-grid">
-            <a-form-item label="名称" required><a-input :readonly="groupReadOnly" v-model:value="check.name" /></a-form-item>
-            <a-form-item label="严重级别" required>
-              <a-segmented :disabled="groupReadOnly" v-model:value="check.severity" :options="severityOptions" block />
-              <div class="field-hint">警告级失败只计入汇总，不会把巡检目标判为失败。</div>
-            </a-form-item>
-          </div>
-          <div class="check-heading">
+        <div class="task-editor-bindings group-check-layout">
+          <aside class="task-binding-panel" aria-labelledby="group-check-list-title">
+            <div class="check-heading group-check-heading">
+              <h2 id="group-check-list-title">检查项（{{ visibleGroupChecks.length }}）</h2>
+              <a-button v-if="!groupReadOnly" size="large" @click="addCheck"><FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />&nbsp;添加检查项</a-button>
+            </div>
+            <a-input v-model:value="groupCheckSearch" allow-clear class="inspection-list-search" placeholder="按检查项名称搜索" aria-label="按检查项名称搜索" />
+            <div v-if="!groupReadOnly && groupForm.checks.length > 1" class="field-hint">
+              {{ groupCheckSearch.trim() ? '清空搜索后可调整顺序' : '保存巡检组后，新顺序生效' }}
+            </div>
+            <a-menu v-if="visibleGroupChecks.length" v-model:selectedKeys="selectedGroupCheckKeys" mode="inline" aria-label="检查项列表" class="task-binding-list">
+              <a-menu-item v-for="{ item, index } in visibleGroupChecks" :key="item.localKey">
+                <div class="inspection-list-row">
+                  <div class="inspection-list-label">
+                    <strong :title="`${item.name || '未命名检查项'}(${item.enabled ? '启用' : '停用'})`">{{ index + 1 }}. {{ item.name || '未命名检查项' }}<span class="group-check-status" :class="{ 'group-check-status-enabled': item.enabled }">({{ item.enabled ? '启用' : '停用' }})</span></strong>
+                    <span class="task-binding-target">{{ severityLabel(item.severity) }}</span>
+                  </div>
+                  <RowOrderButtons v-if="!groupReadOnly"
+                    :disable-up="groupOrderLocked || index === 0"
+                    :disable-down="groupOrderLocked || index === groupForm.checks.length - 1"
+                    @move="(offset) => moveInspectionRow(groupForm.checks, index, offset, groupOrderLocked)" />
+                </div>
+              </a-menu-item>
+            </a-menu>
+          </aside>
+          <section v-if="check" :key="check.localKey" class="check-editor group-check-detail" aria-labelledby="group-check-detail-title">
+            <div class="check-editor-head">
+              <strong id="group-check-detail-title">检查项 {{ activeGroupCheckIndex + 1 }}</strong>
+              <a-tooltip v-if="!groupReadOnly" title="删除" placement="top">
+                <a-button class="delBtn" size="small" type="primary" danger @click="confirmRemoveCheck(check, activeGroupCheckIndex)">
+                  <FontAwesomeIcon :icon="['fas', 'trash-can']" />
+                </a-button>
+              </a-tooltip>
+            </div>
+            <div class="form-grid">
+              <a-form-item label="名称" required><a-input :readonly="groupReadOnly" v-model:value="check.name" /></a-form-item>
+              <a-form-item label="严重级别" required>
+                <a-segmented :disabled="groupReadOnly" v-model:value="check.severity" :options="severityOptions" block />
+                <div class="field-hint">无论严重级别，任一检查项不通过或执行出错，主机均判为失败。</div>
+              </a-form-item>
+              <a-form-item label="检查项状态">
+                <EnabledSwitch v-model:checked="check.enabled" :read-only="groupReadOnly" :disabled="savingGroup" :aria-label="`${check.name || '检查项'}启停状态`" />
+                <div class="field-hint">保存巡检组后生效；停用的检查项不会执行。启用需要应用密码的检查项时，绑定必须已配置对应凭据。</div>
+              </a-form-item>
+            </div>
+            <EnvironmentEditor
+              v-model:entries="check.config.environment"
+              :shared-entries="groupForm.shared_env"
+              :read-only="groupReadOnly"
+            />
+            <div class="check-heading">
               <span>采集命令（{{ (check.config?.input_commands || []).length }}）</span>
               <a-button v-if="!groupReadOnly" size="small" @click="(check.config.input_commands ??= []).push({ key: '', exec: '', parse: 'raw' })">
                 <FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />&nbsp;添加采集命令
@@ -481,13 +520,20 @@
             </div>
             <div v-for="(input, inputIndex) in (check.config?.input_commands || [])" :key="inputIndex" class="input-grid">
               <a-input :readonly="groupReadOnly" v-model:value="input.key" placeholder="key，如 es_limits" />
-              <a-input :readonly="groupReadOnly" v-model:value="input.exec" placeholder="命令，如 cat /proc/1/limits" />
               <a-select v-model:value="input.parse" :options="opaParseOptions" :getPopupContainer="getPopupContainer" />
               <a-tooltip v-if="!groupReadOnly" title="删除" placement="top">
                 <a-button class="delBtn" size="small" type="primary" danger @click="check.config.input_commands.splice(inputIndex, 1)">
                   <FontAwesomeIcon :icon="['fas', 'trash-can']" />
                 </a-button>
               </a-tooltip>
+              <a-textarea
+                v-model:value="input.exec"
+                :readonly="groupReadOnly"
+                aria-label="采集命令"
+                placeholder="命令，如 cat /proc/1/limits"
+                :auto-size="{ minRows: 2, maxRows: 8 }"
+                class="input-grid-value"
+              />
             </div>
             <div class="check-heading">
               <span>文件采集（{{ (check.config?.input_files || []).length }}）</span>
@@ -497,13 +543,13 @@
             </div>
             <div v-for="(input, inputIndex) in (check.config?.input_files || [])" :key="'f' + inputIndex" class="input-grid">
               <a-input :readonly="groupReadOnly" v-model:value="input.key" placeholder="key，如 sshd_config" />
-              <a-input :readonly="groupReadOnly" v-model:value="input.path" placeholder="路径，如 /etc/ssh/sshd_config" />
               <a-select v-model:value="input.parse" :options="opaParseOptions" :getPopupContainer="getPopupContainer" />
               <a-tooltip v-if="!groupReadOnly" title="删除" placement="top">
                 <a-button class="delBtn" size="small" type="primary" danger @click="check.config.input_files.splice(inputIndex, 1)">
                   <FontAwesomeIcon :icon="['fas', 'trash-can']" />
                 </a-button>
               </a-tooltip>
+              <a-input :readonly="groupReadOnly" v-model:value="input.path" placeholder="路径，如 /etc/ssh/sshd_config" class="input-grid-value" />
             </div>
             <a-form-item label="Rego 策略" required>
               <a-textarea :readonly="groupReadOnly" v-model:value="check.config.policy" :rows="10" spellcheck="false" class="opa-policy-editor" />
@@ -517,68 +563,153 @@
               <a-input :readonly="groupReadOnly" v-model:value="check.config.run_user" placeholder="root" />
               <div class="field-hint">采集命令以此用户执行（su -l 登录环境）；OPA 求值本身不降权。支持 ${'{'}HOST_IP{'}'} 等变量（在命令/路径中生效）。</div>
             </a-form-item>
+          </section>
+          <a-empty v-else :description="groupCheckSearch.trim() ? '没有匹配的检查项' : groupForm.checks.length ? '请选择检查项' : '暂无检查项'" />
         </div>
       </a-form>
-    </a-modal>
+    </section>
 
-    <a-modal
-      v-model:open="taskModalOpen"
-      :title="taskReadOnly ? '查看巡检任务' : taskForm.id ? '编辑巡检任务' : '新增巡检任务'"
-      centered
-      :confirm-loading="savingTask"
-      @ok="submitTask"
-    >
-      <template v-if="taskReadOnly" #footer><a-button @click="taskModalOpen = false">关闭</a-button></template>
+    <a-spin v-if="hasTaskEditorRoute && !hasGroupEditorRoute && !taskEditorOpen" tip="加载巡检任务配置中…" />
+    <section v-if="hasTaskEditorRoute && taskEditorOpen" v-show="!hasGroupEditorRoute" class="task-editor" aria-labelledby="task-editor-title">
+      <header class="page-header">
+        <div>
+          <h1 id="task-editor-title">{{ taskReadOnly ? '查看巡检任务' : taskForm.id ? '编辑巡检任务' : '新增巡检任务' }}</h1>
+          <p v-if="taskForm.id">{{ taskForm.name }}</p>
+        </div>
+        <a-space>
+          <a-button :disabled="savingTask" @click="changeTab('tasks')">返回任务列表</a-button>
+          <a-button v-if="!taskReadOnly" type="primary" :loading="savingTask" @click="submitTask">保存</a-button>
+        </a-space>
+      </header>
       <a-form layout="vertical" :disabled="taskReadOnly">
-        <a-form-item label="任务名称" required><a-input :readonly="taskReadOnly" v-model:value="taskForm.name" /></a-form-item>
-        <a-form-item label="巡检组" required>
-          <a-select
-            :value="taskForm.groups[0]"
-            :options="taskGroupSelectOptions"
-            :getPopupContainer="getPopupContainer"
-            :virtual="false"
-            show-search
-            option-filter-prop="label"
-            placeholder="选择巡检组"
-            @change="handleTaskGroupsChange"
-          />
-          <div class="field-hint">一个任务绑定一个巡检组；通用基线和应用巡检请分别创建任务，各自挂载、各自调度。</div>
-        </a-form-item>
-        <a-form-item label="巡检对象" required>
-          <a-tree-select
-            v-model:value="taskTargetSelectKey"
-            :tree-data="taskReadOnly ? [{ value: taskTargetSelectKey, title: taskForm.target_name, pathTitle: taskForm.target_name }] : taskTargetTreeData"
-            tree-node-label-prop="pathTitle"
-            show-search
-            tree-node-filter-prop="title"
-            tree-default-expand-all
-            :tree-line="true"
-            placeholder="选择项目 / 业务 / 环境 / 逻辑服务作为巡检对象"
-            style="width: 100%"
-            @change="handleTaskTargetSelect"
-          />
-          <div class="field-hint">{{ taskTargetHint }}</div>
-        </a-form-item>
-        <a-form-item v-if="Object.keys(taskParamAssignments).length" label="巡检参数" required>
-          <div v-for="(meta, paramName) in taskParamAssignments" :key="paramName" class="param-assign-row">
-            <span class="param-assign-name">{{ paramName }}</span>
-            <a-select v-model:value="taskParamAssignments[paramName].mode" style="width: 140px" :options="paramAssignModes" :getPopupContainer="getPopupContainer" />
-            <a-input v-if="taskParamAssignments[paramName].mode === 'value'" :readonly="taskReadOnly" v-model:value="taskParamAssignments[paramName].literal" placeholder="固定值" style="flex:1" />
-            <a-input :readonly="taskReadOnly" v-else v-model:value="taskParamAssignments[paramName].refName" placeholder="变量名，如 ORACLE_SID / RUN_USER" style="flex:1" />
-            <span class="field-hint">{{ meta.description }}</span>
-          </div>
-          <div class="field-hint">固定值 = 所有目标相同；引用 = 按每个部署实例的内置变量 / 服务宏展开。</div>
-        </a-form-item>
-        <div class="form-grid">
+        <div class="task-editor-settings">
+          <a-form-item label="任务名称" required><a-input :readonly="taskReadOnly" v-model:value="taskForm.name" /></a-form-item>
+          <a-form-item label="项目" required>
+            <a-select aria-label="任务项目" :value="taskForm.project_id" :options="taskProjectOptions" :getPopupContainer="getPopupContainer" :disabled="!canBrowseServiceTree" @change="(id) => changeTaskScope(id, undefined)" />
+          </a-form-item>
+          <a-form-item label="环境" required>
+            <a-select aria-label="任务环境" :value="taskForm.environment_id" :options="taskEnvironmentOptions" :getPopupContainer="getPopupContainer"
+              :disabled="!canBrowseServiceTree || !taskForm.project_id" @change="(id) => changeTaskScope(taskForm.project_id, id)" />
+            <div v-if="!taskReadOnly" class="field-hint">变更项目或环境后，超出新范围的巡检对象需要重新选择，巡检组和参数不变。</div>
+          </a-form-item>
           <a-form-item label="并发数"><a-input-number v-model:value="taskForm.concurrency" :min="1" :max="100" /></a-form-item>
           <a-form-item label="单目标超时（秒）"><a-input-number v-model:value="taskForm.timeout_seconds" :min="5" :max="3600" /></a-form-item>
+          <a-form-item label="状态">
+            <EnabledSwitch :read-only="taskReadOnly" v-model:checked="taskForm.enabled" />
+            <div class="field-hint">停用后不能定时或手动运行。</div>
+          </a-form-item>
         </div>
-        <a-form-item label="状态">
-          <EnabledSwitch :read-only="taskReadOnly" v-model:checked="taskForm.enabled" />
-          <div class="field-hint">停用后任务不会被定时调度，也不能手动运行。</div>
-        </a-form-item>
+        <div class="task-editor-bindings">
+          <aside class="task-binding-panel" aria-labelledby="task-binding-list-title">
+            <div class="check-heading">
+              <h2 id="task-binding-list-title">巡检绑定（{{ taskForm.bindings.length }}）</h2>
+              <a-button v-if="!taskReadOnly" size="large" @click="addTaskBinding">
+                <FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />&nbsp;添加绑定
+              </a-button>
+            </div>
+            <a-input v-model:value="taskBindingSearch" :disabled="false" allow-clear class="inspection-list-search"
+              placeholder="按巡检组或对象搜索" aria-label="按巡检组或对象搜索" />
+            <div v-if="!taskReadOnly && taskForm.bindings.length > 1" class="field-hint">
+              {{ taskBindingSearch.trim() ? '清空搜索后可调整顺序' : '保存巡检任务后，新顺序生效' }}
+            </div>
+            <a-menu v-if="visibleTaskBindings.length" v-model:selectedKeys="selectedTaskBindingKeys" mode="inline" aria-label="巡检绑定" class="task-binding-list">
+              <a-menu-item v-for="{ row, index } in visibleTaskBindings" :key="row.rowKey">
+                <div class="inspection-list-row">
+                  <div class="inspection-list-label">
+                    <strong>{{ index + 1 }}. {{ row.groupName || '未选巡检组' }}</strong>
+                    <span class="task-binding-target" :title="row.targetName">{{ row.targetName || '未选巡检对象' }}</span>
+                  </div>
+                  <RowOrderButtons v-if="!taskReadOnly"
+                    :disable-up="bindingOrderLocked || index === 0"
+                    :disable-down="bindingOrderLocked || index === taskForm.bindings.length - 1"
+                    @move="(offset) => moveInspectionRow(taskForm.bindings, index, offset, bindingOrderLocked)" />
+                </div>
+              </a-menu-item>
+            </a-menu>
+            <a-empty v-else description="没有匹配的巡检绑定" />
+          </aside>
+          <section v-if="activeTaskBinding" :key="activeTaskBinding.rowKey" class="task-binding-panel task-binding-detail" aria-labelledby="task-binding-detail-title">
+            <div class="check-editor-head">
+              <h2 id="task-binding-detail-title">绑定 {{ activeTaskBindingIndex + 1 }}<template v-if="activeTaskBinding.groupName"> · {{ activeTaskBinding.groupName }}</template></h2>
+              <a-space class="task-binding-actions">
+                <a v-if="canView && activeTaskBinding.group_id" href="#" @click.prevent="openGroupEditor({ id: activeTaskBinding.group_id })">巡检组详情</a>
+                <a-tooltip v-if="!taskReadOnly && taskForm.bindings.length !== 1" title="删除" placement="top">
+                  <a-button class="delBtn" size="small" type="primary" danger @click="confirmRemoveTaskBinding(activeTaskBinding, activeTaskBindingIndex)">
+                    <FontAwesomeIcon :icon="['fas', 'trash-can']" />
+                  </a-button>
+                </a-tooltip>
+              </a-space>
+            </div>
+            <a-form-item label="巡检组" required>
+              <a-select
+                :value="activeTaskBinding.group_id"
+                :options="taskBindingGroupOptions(activeTaskBinding)"
+                :getPopupContainer="getPopupContainer"
+                :virtual="false"
+                show-search
+                option-filter-prop="label"
+                placeholder="选择巡检组"
+                @change="(value) => changeTaskBindingGroup(activeTaskBinding, value)"
+              />
+            </a-form-item>
+            <a-form-item label="巡检对象" required>
+              <a-tree-select
+                :value="activeTaskBinding.targetKey"
+                :disabled="taskReadOnly || !canBrowseServiceTree || !taskForm.environment_id"
+                :tree-data="taskBindingTreeData(activeTaskBinding)"
+                :getPopupContainer="getPopupContainer"
+                tree-node-label-prop="pathTitle"
+                show-search
+                tree-node-filter-prop="title"
+                tree-default-expand-all
+                :tree-line="true"
+                placeholder="选择任务环境内的巡检对象"
+                style="width: 100%"
+                @change="(value) => changeTaskBindingTarget(activeTaskBinding, value)"
+              />
+              <div class="field-hint">{{ isApplicationBinding(activeTaskBinding)
+                ? '在任务环境内选择业务或逻辑服务，按匹配应用的部署实例解析。'
+                : '可选择整个任务环境，或进一步限定到该环境内的业务或逻辑服务。' }}</div>
+            </a-form-item>
+            <a-form-item v-if="isApplicationBinding(activeTaskBinding)" label="实例模式" required>
+              <a-select v-model:value="activeTaskBinding.instance_mode" :options="instanceModeOptions" :getPopupContainer="getPopupContainer" />
+            </a-form-item>
+            <a-form-item v-if="activeTaskBinding.paramAssignments.length" label="巡检参数">
+              <div v-for="param in activeTaskBinding.paramAssignments" :key="param.name" class="param-assign-row">
+                <span class="param-assign-name">{{ param.name }}<template v-if="param.required"> *</template></span>
+                <a-select v-if="isApplicationBinding(activeTaskBinding)" v-model:value="param.mode" style="width: 140px" :options="paramAssignModes" :getPopupContainer="getPopupContainer" />
+                <a-input v-if="param.mode === 'value'" :readonly="taskReadOnly" v-model:value="param.literal" placeholder="固定值" style="flex:1" />
+                <a-input v-else :readonly="taskReadOnly" v-model:value="param.refName" placeholder="变量名，如 ORACLE_SID / RUN_USER" style="flex:1" />
+                <span class="field-hint">{{ param.description }}</span>
+              </div>
+              <div v-if="isApplicationBinding(activeTaskBinding)" class="field-hint">固定值 = 所有目标相同；引用 = 按每个部署实例的内置变量 / 服务宏展开。</div>
+            </a-form-item>
+            <a-form-item v-if="canAuthorizeCredentials && activeTaskBinding.binding_id" label="应用密码授权">
+              <div class="field-hint">逻辑服务按绑定授权。修改已授权绑定的固定参数，保存任务即可，无需再点授权。服务宏或运行用户出现未确认的新值时，需核对范围。</div>
+              <a-button :loading="credentialBusy" @click="loadBindingCredentials">查看已保存绑定的授权</a-button>
+              <a-button v-if="!credentialReview || credentialReview.grant" :disabled="credentialBusy" @click="saveBindingCredentials(true)">撤销授权</a-button>
+              <template v-if="credentialReview">
+                <div v-if="credentialReview.grant">
+                  {{ credentialGrantStatus }}（{{ credentialReview.grant.authorized_by }}）
+                </div>
+                <div v-else>{{ credentialReview.slots.length ? '未授权' : '绑定没有声明凭据变量' }}</div>
+                <details v-if="credentialReview.slots.length">
+                  <summary>查看授权范围和命令版本</summary>
+                  <pre>{{ JSON.stringify({ mount: credentialReview.mount, targets: credentialReview.targets || [] }, null, 2) }}</pre>
+                </details>
+                <div v-for="slot in credentialReview.slots" :key="slot" class="param-assign-row">
+                  <span class="param-assign-name">{{ slot }}</span>
+                  <a-select v-model:value="credentialReferences[slot]" :aria-label="slot" :getPopupContainer="getPopupContainer"
+                    :options="credentialOptions" :disabled="credentialBusy" show-search option-filter-prop="label" style="flex: 1"
+                    placeholder="选择应用密码" />
+                </div>
+                <a-button v-if="credentialReview.slots.length" :disabled="credentialBusy || !credentialReferencesComplete" @click="saveBindingCredentials(false)">{{ credentialReview.mount?.mount_type === 'service' ? '授权此服务绑定' : '授权此版本' }}</a-button>
+              </template>
+            </a-form-item>
+          </section>
+        </div>
       </a-form>
-    </a-modal>
+    </section>
 
 
 
@@ -613,11 +744,20 @@
       </a-form>
     </a-modal>
 
-    <a-modal v-model:open="executionDrawerOpen" title="巡检执行详情" centered width="80vw" style="max-width: 1400px" :footer="null" class="execution-detail-modal">
-      <a-descriptions v-if="selectedExecution" bordered size="small" :column="2">
+    <section v-if="hasExecutionDetailRoute && !hasGroupEditorRoute" class="execution-detail-page" aria-labelledby="execution-detail-title">
+      <header class="page-header">
+        <div>
+          <h1 id="execution-detail-title">巡检执行详情</h1>
+          <p v-if="selectedExecution">{{ selectedExecution.task_name }} · 执行 #{{ selectedExecution.id }}</p>
+        </div>
+        <a-button @click="changeTab('executions')">返回执行记录</a-button>
+      </header>
+      <a-alert v-if="executionDetailError" class="target-results" type="error" :message="executionDetailError" show-icon />
+      <a-spin v-else-if="!selectedExecution" class="target-results" tip="加载巡检执行详情中…" />
+      <a-descriptions v-if="selectedExecution" class="target-results execution-summary" bordered size="small" :column="{ xs: 1, sm: 2 }">
         <a-descriptions-item label="任务">{{ selectedExecution.task_name }}</a-descriptions-item>
         <a-descriptions-item label="状态">{{ statusLabel(selectedExecution.status) }}</a-descriptions-item>
-        <a-descriptions-item :label="executionTargetLabel">{{ selectedExecution.service_snapshot?.name }}</a-descriptions-item>
+        <a-descriptions-item v-if="!executionMounts.some((binding) => binding.target_name)" :label="executionTargetLabel">{{ selectedExecution.service_snapshot?.name }}</a-descriptions-item>
         <a-descriptions-item label="触发方式">{{ selectedExecution.trigger_type === 'scheduled' ? '定时' : '手动' }}</a-descriptions-item>
         <a-descriptions-item label="开始时间">{{ formatTime(selectedExecution.start_time) }}</a-descriptions-item>
         <a-descriptions-item label="结束时间">{{ formatTime(selectedExecution.end_time) }}</a-descriptions-item>
@@ -625,18 +765,74 @@
           {{ selectedExecution.service_snapshot.skipped_no_agent }} 台主机未安装 Agent，未纳入本次巡检
         </a-descriptions-item>
       </a-descriptions>
-      <a-collapse v-if="selectedExecution" class="target-results">
-        <a-collapse-panel v-for="target in selectedExecution.targets" :key="target.id">
-          <template #header>
-            <a-space><a-badge :status="target.status === 'skipped' ? 'default' : target.passed ? 'success' : 'error'" />{{ target.target_name }}</a-space>
-          </template>
-          <a-alert v-if="targetErrorMessage(target)" type="error" :message="targetErrorMessage(target)" show-icon />
+      <a-descriptions v-if="executionMounts.length" title="巡检绑定" bordered size="small" :column="1" class="target-results execution-summary">
+        <a-descriptions-item v-for="(binding, index) in executionMounts" :key="binding.binding_id || index" :label="binding.group_name">
+          <a-space wrap>
+            <span>{{ binding.target_name || mountText(binding) || '—' }}</span>
+            <a-tag v-if="binding.binding_id">绑定 #{{ binding.binding_id }}</a-tag>
+            <a-tag v-if="binding.skipped" color="orange">已跳过：{{ binding.skipped }}</a-tag>
+          </a-space>
+        </a-descriptions-item>
+      </a-descriptions>
+      <div v-if="selectedExecution" class="execution-results-layout target-results">
+        <aside class="execution-results-panel" aria-labelledby="execution-host-list-title">
+          <h2 id="execution-host-list-title">主机列表（{{ visibleExecutionTargets.length }}）</h2>
+          <div class="execution-host-filters">
+            <a-input v-model:value="executionHostSearch" allow-clear placeholder="搜索主机名或 IP" aria-label="搜索主机名或 IP" />
+            <a-select
+              v-model:value="executionHostStatus"
+              aria-label="按主机状态筛选"
+              :options="executionHostStatusOptions"
+              :getPopupContainer="getPopupContainer"
+            />
+          </div>
+          <a-menu
+            v-if="activeExecutionTarget"
+            :selectedKeys="[activeExecutionTarget.id]"
+            mode="inline"
+            aria-label="主机列表"
+            class="execution-host-list"
+            @select="({ key }) => selectedExecutionTargetId = key"
+          >
+            <a-menu-item v-for="target in visibleExecutionTargets" :key="target.id">
+              <a-space>
+                <a-badge :status="executionHostBadgeStatus(target.status)" :title="statusLabel(target.status)" />
+                <span class="execution-host-name">{{ executionHostLabel(target) }}</span>
+              </a-space>
+            </a-menu-item>
+          </a-menu>
+          <a-empty v-else description="没有符合条件的主机" />
+        </aside>
+        <section class="execution-results-panel" aria-labelledby="execution-check-list-title">
+          <h2 id="execution-check-list-title">检查项<template v-if="activeExecutionTarget"> · {{ activeExecutionTarget.target_name }}</template></h2>
+          <div v-if="activeExecutionTarget" class="toolbar">
+            <a-select
+              v-model:value="executionGroupFilter"
+              class="execution-group-filter"
+              aria-label="按巡检组筛选"
+              :options="executionGroupFilterOptions"
+              :getPopupContainer="getPopupContainer"
+            />
+            <a-select
+              v-model:value="activeResultStatus"
+              class="filter-select"
+              aria-label="按检查项结果筛选"
+              :options="activeResultStatusOptions"
+              :getPopupContainer="getPopupContainer"
+            />
+          </div>
+          <a-empty v-else description="没有可查看的主机" />
+          <a-alert v-if="activeTargetError" type="error" :message="activeTargetError" show-icon />
           <a-table
-            row-key="check_key"
+            v-if="activeExecutionTarget"
+            :key="activeExecutionTarget.id"
+            row-key="displayKey"
             size="small"
             :pagination="false"
             :columns="resultColumns"
-            :data-source="targetDisplayResults(target)"
+            :scroll="{ x: 1120 }"
+            :data-source="visibleExecutionChecks"
+            :locale="{ ...tableLocale, emptyText: activeResultStatus === 'all' && !executionGroupFilter ? '没有检查项' : '没有符合筛选条件的检查项' }"
             :expand-row-by-click="true"
             v-model:expandedRowKeys="expandedResultKeys"
             :row-expandable="(record) => resultRowExpandable(record)"
@@ -703,24 +899,39 @@
                 </a-tag>
                 <a-tag v-else-if="resultRowExpandable(record)" class="goss-detail-badge" @click.stop="toggleExpand(record)">详情</a-tag>
               </template>
+              <template v-else-if="column.key === 'group_name'">
+                <router-link v-if="canView && record.group_id > 0 && executionResultGroupName(record)"
+                  @click.stop
+                  :to="{ path: inspectionPath, query: { ...groupEditorContext(), group: String(record.group_id), check: record.name || undefined } }">
+                  {{ executionResultGroupName(record) }}
+                </router-link>
+                <span v-else>{{ executionResultGroupName(record) }}</span>
+                <a-tag v-if="record.binding_id" :title="executionMountById.get(record.binding_id)?.target_name">绑定 #{{ record.binding_id }}</a-tag>
+              </template>
               <template v-else-if="column.key === 'status'">
                 <a-tag :color="record.status === 'pass' ? 'green' : record.status === 'skipped' ? 'default' : 'red'">{{ record.status }}</a-tag>
               </template>
               <template v-else-if="column.key === 'severity'">
                 <a-tag :color="record.severity === 'warning' ? 'orange' : 'red'">{{ severityLabel(record.severity) }}</a-tag>
               </template>
+              <template v-else-if="column.key === 'actual_value' || column.key === 'expected_value'">
+                <div class="result-cell-value">{{ resultColumnValue(record, column.key) }}</div>
+              </template>
             </template>
           </a-table>
-        </a-collapse-panel>
-      </a-collapse>
-    </a-modal>
+        </section>
+      </div>
+    </section>
   </div>
 </template>
 
 <script setup>
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import EnabledSwitch from '@/components/EnabledSwitch.vue'
+import EnvironmentEditor from './EnvironmentEditor.vue'
+import RowOrderButtons from './RowOrderButtons.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { createPagination, tableLocale } from '@/util/tableStyle'
 import { message, Modal } from 'ant-design-vue'
 import { useKeepAliveRefreshLifecycle } from '@/util/keepAliveRefresh'
@@ -732,12 +943,14 @@ import {
   getProjectList,
 } from '@/api/assets/application'
 import {
+  authorizeInspectionBindingCredentials,
   batchDeleteInspectionGroups,
   batchDeleteInspectionTasks,
   getInspectionExecution,
   getInspectionExecutions,
   getInspectionGroup,
   getInspectionGroups,
+  getInspectionBindingCredentials,
   getInspectionTask,
   getInspectionTasks,
   runInspectionTask,
@@ -752,7 +965,26 @@ import { formatTimeWithTimezone } from '@/util/timezone'
 import { buildUserTimezoneRangePresets, buildUserTimezoneShowTime, toUtcQueryISOStringByUserTimezone } from '@/util/timezoneRange'
 import store from '@/store'
 
-const activeTab = ref('tasks')
+const inspectionPath = '/sys/inspection'
+const inspectionTabs = new Set(['tasks', 'schedules', 'groups', 'executions'])
+const route = useRoute()
+const router = useRouter()
+// Keep navigation in the URL so a cached view and a fresh load resolve the same screen.
+const activeTab = computed(() => inspectionTabs.has(route.query.tab) ? route.query.tab : 'tasks')
+const taskEditorRoute = computed(() => route.path === inspectionPath && activeTab.value === 'tasks' ? route.query.task : undefined)
+const hasTaskEditorRoute = computed(() => taskEditorRoute.value !== undefined)
+const executionDetailRoute = computed(() => route.path === inspectionPath && activeTab.value === 'executions' ? route.query.execution : undefined)
+const hasExecutionDetailRoute = computed(() => executionDetailRoute.value !== undefined)
+// Keep the source route active so opening a group does not reset task drafts or execution filters.
+const groupEditorRoute = computed(() => route.path === inspectionPath
+  && (['groups', 'tasks'].includes(activeTab.value) || hasExecutionDetailRoute.value) ? route.query.group : undefined)
+const hasGroupEditorRoute = computed(() => groupEditorRoute.value !== undefined)
+const executionGroupCheckRoute = computed(() => hasExecutionDetailRoute.value && hasGroupEditorRoute.value ? route.query.check : undefined)
+const groupEditorBackLabel = computed(() => {
+  if (hasExecutionDetailRoute.value) return '返回执行详情'
+  if (hasTaskEditorRoute.value) return '返回任务配置'
+  return activeTab.value === 'tasks' ? '返回任务列表' : '返回巡检组列表'
+})
 const groups = ref([])
 const tasks = ref([])
 // 列表已分页，下拉候选必须另外取全量，否则只能选到第一页的巡检组/任务。
@@ -763,9 +995,10 @@ async function ensureApplicationOptions() {
   try {
     const records = await fetchAll(getApplicationList)
     applicationOptions.value = records.map((item) => ({ label: item.name, value: item.id }))
-  } catch { applicationOptions.value = [] }
+  } catch (error) {
+    message.error(error?.message || '加载适用应用失败')
+  }
 }
-const taskOptions = ref([])
 const businessSystems = ref([])
 const businessEnvironments = ref([])
 const projects = ref([])
@@ -774,14 +1007,15 @@ const executions = ref([])
 const groupLoading = ref(false)
 const taskLoading = ref(false)
 const executionLoading = ref(false)
-const taskOptionsLoading = ref(false)
 const serviceTreeLoaded = ref(false)
 let serviceTreeRequest
 const canBrowseServiceTree = computed(() => checkPermission('assets:applications:view') && checkPermission('assets:service-tree:view'))
-const groupModalOpen = ref(false)
-const taskModalOpen = ref(false)
+const groupEditorOpen = ref(false)
+const taskEditorOpen = ref(false)
+const selectedTaskBindingKeys = ref([])
+const taskBindingSearch = ref('')
 const scheduleModalOpen = ref(false)
-const executionDrawerOpen = ref(false)
+const executionDetailError = ref('')
 const savingGroup = ref(false)
 const savingTask = ref(false)
 const savingSchedule = ref(false)
@@ -790,24 +1024,17 @@ const runningTaskIds = reactive(new Set())
 const togglingTaskId = ref(null)
 const canView = computed(() => checkPermission('inspection:view'))
 const canUpdateTask = computed(() => checkPermission('inspection:tasks:update'))
-const taskReadOnly = computed(() => !!taskForm.id && !canUpdateTask.value)
-const groupReadOnly = computed(() => !!groupForm.id && !canUpdateGroup.value)
-const scheduleReadOnly = computed(() => !!scheduleForm.id && !canUpdateTask.value)
-const savedTaskGroups = ref([])
+const canAuthorizeCredentials = computed(() => canView.value && canUpdateTask.value && checkPermission('inspection:credentials:authorize'))
+const meetsTaskCredentialPermission = (record) => !record.requires_credential_permission || canManageGroupCredentials.value
+const mayEditTask = (record) => canUpdateTask.value && meetsTaskCredentialPermission(record)
+const taskReadOnly = computed(() => !!taskForm.id && !mayEditTask(taskForm))
+const groupReadOnly = computed(() => !!groupForm.id && !canEditGroup(groupForm))
+const scheduleReadOnly = computed(() => !!scheduleForm.id && !mayEditTask(scheduleForm))
 // 任务行只有巡检组摘要；从标签进入也必须读取组详情，再按组权限选择模式。
 const canUpdateGroup = computed(() => checkPermission('inspection:groups:update'))
-const openingGroupFromTask = ref(-1)
-async function openGroupFromTask(group) {
-  if (!canView.value || !group?.id || openingGroupFromTask.value === group.id) return
-  openingGroupFromTask.value = group.id
-  try {
-    await openGroupModal(group)
-  } catch (error) {
-    message.error(error?.message || '巡检组详情加载失败')
-  } finally {
-    openingGroupFromTask.value = -1
-  }
-}
+const canManageGroupCredentials = computed(() => checkPermission('inspection:credentials:authorize'))
+const canEditGroup = (group) => canUpdateGroup.value
+  && (canManageGroupCredentials.value || !group.shared_env?.some((entry) => entry.credential === true))
 const cancelingExecutionId = ref(null)
 let executionPollTimer = null
 let localKey = 0
@@ -820,30 +1047,117 @@ const userTimezone = computed(() => store.state.user?.timezone || 'Asia/Shanghai
 const executionRangePresets = ref([])
 const executionRangeShowTime = buildUserTimezoneShowTime(userTimezone.value)
 
-const emptyGroupForm = () => ({ id: null, name: '', description: '', enabled: true, category: 'general', application: undefined, params: [], checks: [] })
+const emptyGroupForm = () => ({
+  id: null, name: '', description: '', enabled: true, category: 'general', application: undefined, params: [], shared_env: [], checks: [],
+})
 const emptyTaskForm = () => ({
-  groups: [],
+  requires_credential_permission: false,
   bindings: [],
-  param_values: {},
   id: null,
   name: '',
-  group: undefined,
-  logical_service: undefined,
+  project_id: undefined,
+  environment_id: undefined,
+  project_name: '',
+  environment_name: '',
   concurrency: 20,
   timeout_seconds: 60,
   enabled: true,
 })
-const emptyScheduleForm = () => ({ id: null, task: undefined, name: '', inspection_name: '', cron_expression: '' })
+const emptyScheduleForm = () => ({ id: null, task: undefined, name: '', inspection_name: '', cron_expression: '', requires_credential_permission: false })
 const groupForm = reactive(emptyGroupForm())
+const selectedGroupCheckKeys = ref([])
+const groupCheckSearch = ref('')
+const groupOrderLocked = computed(() => groupReadOnly.value || savingGroup.value || Boolean(groupCheckSearch.value.trim()))
+const bindingOrderLocked = computed(() => taskReadOnly.value || savingTask.value || Boolean(taskBindingSearch.value.trim()))
+const visibleGroupChecks = computed(() => {
+  const query = groupCheckSearch.value.trim().toLowerCase()
+  return groupForm.checks.map((item, index) => ({ item, index }))
+    .filter(({ item }) => !query || item.name.toLowerCase().includes(query))
+})
+const activeGroupCheckIndex = computed(() => groupForm.checks.findIndex((item) => item.localKey === selectedGroupCheckKeys.value[0]))
+const check = computed(() => groupForm.checks[activeGroupCheckIndex.value])
+// Only a search change moves the selection; renaming the item being edited must not unmount its form.
+watch(groupCheckSearch, () => {
+  if (!visibleGroupChecks.value.some(({ item }) => item.localKey === selectedGroupCheckKeys.value[0])) {
+    const first = visibleGroupChecks.value[0]?.item
+    selectedGroupCheckKeys.value = first ? [first.localKey] : []
+  }
+}, { flush: 'sync' })
 const taskForm = reactive(emptyTaskForm())
+const activeTaskBindingIndex = computed(() => taskForm.bindings.findIndex((row) => row.rowKey === selectedTaskBindingKeys.value[0]))
+const activeTaskBinding = computed(() => taskForm.bindings[activeTaskBindingIndex.value])
+const credentialBindingKey = computed(() => `${taskForm.id}/${activeTaskBinding.value?.binding_id}`)
+const credentialReview = ref(null)
+const credentialReferences = ref({})
+const credentialBusy = ref(false)
+const credentialOptions = computed(() => (credentialReview.value?.options || []).map(({ id, name }) => ({ value: id, label: name || `#${id}` })))
+const credentialReferencesComplete = computed(() => credentialReview.value?.slots.every((slot) =>
+  credentialOptions.value.some(({ value }) => value === credentialReferences.value[slot])))
+const credentialGrantStatus = computed(() => {
+  const { grant, slots, version, uncovered_inputs } = credentialReview.value
+  if (!slots.every((slot) => credentialOptions.value.some(({ value }) => value === grant.references[slot]))) return '凭据引用待配置'
+  if (grant.service_id) return uncovered_inputs ? '已授权，部分外部参数待确认' : '已授权'
+  return grant.version === version ? '已授权' : '版本授权待更新'
+})
+watch(credentialBindingKey, () => { credentialReview.value = null; credentialReferences.value = {} })
+
+function applyCredentialReview(review) {
+  credentialReview.value = review
+  credentialReferences.value = Object.fromEntries(review.slots.map((slot) => [slot, review.grant?.references[slot]]))
+}
+async function loadBindingCredentials() {
+  const bindingId = activeTaskBinding.value?.binding_id
+  if (!canAuthorizeCredentials.value || !bindingId || credentialBusy.value) return
+  const key = credentialBindingKey.value
+  credentialBusy.value = true
+  try {
+    const review = responseData(await getInspectionBindingCredentials(taskForm.id, bindingId))
+    if (key === credentialBindingKey.value) applyCredentialReview(review)
+  } catch (error) {
+    message.error(error?.message || '加载应用密码授权失败')
+  } finally { credentialBusy.value = false }
+}
+async function saveBindingCredentials(revoke) {
+  const bindingId = activeTaskBinding.value?.binding_id
+  const review = credentialReview.value
+  if (!canAuthorizeCredentials.value || !bindingId || credentialBusy.value || (!revoke && (!review || !credentialReferencesComplete.value))) return
+  const key = credentialBindingKey.value
+  credentialBusy.value = true
+  try {
+    const payload = revoke ? { references: {} } : {
+      version: review.version,
+      references: Object.fromEntries(review.slots.map((slot) => [slot, credentialReferences.value[slot]])),
+    }
+    const saved = responseData(await authorizeInspectionBindingCredentials(taskForm.id, bindingId, payload))
+    if (key === credentialBindingKey.value) {
+      if (revoke && review) applyCredentialReview({ ...review, grant: null })
+      else if (!revoke) applyCredentialReview(saved)
+    }
+    message.success(revoke ? '已撤销应用密码授权' : '已保存应用密码授权')
+  } catch (error) {
+    message.error(error?.message || '保存应用密码授权失败')
+  } finally { credentialBusy.value = false }
+}
+const visibleTaskBindings = computed(() => {
+  const query = taskBindingSearch.value.trim().toLowerCase()
+  return taskForm.bindings.map((row, index) => ({ row, index }))
+    .filter(({ row }) => !query || [row.groupName, row.targetName].some((name) => name?.toLowerCase().includes(query)))
+})
+watch(taskBindingSearch, () => {
+  if (!visibleTaskBindings.value.some(({ row }) => row.rowKey === selectedTaskBindingKeys.value[0])) {
+    const first = visibleTaskBindings.value[0]?.row
+    selectedTaskBindingKeys.value = first ? [first.rowKey] : []
+  }
+})
 const scheduleForm = reactive(emptyScheduleForm())
 
 const taskColumns = [
   { title: '任务名称', dataIndex: 'name', key: 'name', width: 180 },
-  { title: '巡检组', dataIndex: 'group_name', key: 'group_name', width: 160 },
-  { title: '目标', dataIndex: 'target_name', key: 'target', width: 200 },
+  { title: '项目名', key: 'project_name', width: 130, customRender: ({ record }) => record.project_name || '—' },
+  { title: '环境名', key: 'environment_name', width: 110, customRender: ({ record }) => record.environment_name || '—' },
+  { title: '巡检绑定', key: 'bindings', width: 320 },
   { title: '并发 / 超时', key: 'limits', customRender: ({ record }) => `${record.concurrency} / ${record.timeout_seconds}s`, width: 130 },
-  { title: '状态', key: 'enabled', width: 90 },
+  { title: '状态', key: 'enabled', width: 100 },
   { title: '操作', key: 'action', fixed: 'right', width: 170 },
 ]
 const scheduleColumns = [
@@ -857,6 +1171,8 @@ const scheduleColumns = [
 ]
 // 组导航：通用 + 各应用（应用类型组按适用应用归组）。
 const groupNavSelected = ref(['all-groups'])
+const groupNavSearch = ref('')
+const groupListSearch = ref('')
 const groupNavNode = computed(() => groupNavSelected.value?.[0] || 'all-groups')
 const groupNavTreeData = computed(() => {
   const apps = new Map()
@@ -871,14 +1187,22 @@ const groupNavTreeData = computed(() => {
       apps.set(group.application, app)
     }
   }
-  const applicationNodes = [...apps].map(([id, app]) => ({ key: `app-${id}`, title: `${app.name}（${app.count}）` }))
-  if (unassignedCount) applicationNodes.push({ key: 'app-unassigned', title: `未指定应用（${unassignedCount}）` })
+  const applicationNodes = [...apps].map(([id, app]) => ({ key: `app-${id}`, label: app.name, title: `${app.name}（${app.count}）` }))
+  if (unassignedCount) applicationNodes.push({ key: 'app-unassigned', label: '未指定应用', title: `未指定应用（${unassignedCount}）` })
   return [
     { key: 'all-groups', title: '全部组' },
-    { key: 'general', title: `通用（${generalCount}）` },
+    { key: 'general', label: '通用', title: `通用（${generalCount}）` },
     ...applicationNodes,
   ]
 })
+const visibleGroupNavNodes = computed(() => {
+  const query = groupNavSearch.value.trim().toLowerCase()
+  return groupNavTreeData.value.filter(({ key, label }) => key === 'all-groups' || !query || label?.toLowerCase().includes(query))
+})
+watch(visibleGroupNavNodes, (nodes) => {
+  if (!nodes.some(({ key }) => key === groupNavNode.value)) groupNavSelected.value = ['all-groups']
+})
+watch([groupNavNode, groupListSearch], () => { groupPagination.current = 1 })
 function groupNavIconType(key) {
   if (key === 'all-groups') return 'all'
   if (key === 'general') return 'system'
@@ -893,7 +1217,6 @@ function groupNavIcon(key) {
   return ['fas', 'desktop']
 }
 function handleGroupNodeSelect(keys, info) {
-  groupPagination.current = 1
   if (!keys.length) {
     groupNavSelected.value = [info?.node?.key ?? 'all-groups']
     return
@@ -901,13 +1224,15 @@ function handleGroupNodeSelect(keys, info) {
   groupNavSelected.value = keys
 }
 const visibleGroups = computed(() => {
-  if (groupNavNode.value === 'all-groups') return groups.value
-  if (groupNavNode.value === 'general') return groups.value.filter((group) => (group.category || 'general') === 'general')
-  if (groupNavNode.value === 'app-unassigned') {
-    return groups.value.filter((group) => (group.category || 'general') === 'application' && !group.application)
-  }
-  const applicationID = String(groupNavNode.value).slice(4)
-  return groups.value.filter((group) => String(group.application) === applicationID)
+  const node = groupNavNode.value
+  const query = groupListSearch.value.trim().toLowerCase()
+  return groups.value.filter((group) => {
+    if (query && !group.name.toLowerCase().includes(query)) return false
+    if (node === 'all-groups') return true
+    if (node === 'general') return (group.category || 'general') === 'general'
+    if (node === 'app-unassigned') return group.category === 'application' && !group.application
+    return group.category === 'application' && `app-${group.application}` === node
+  })
 })
 const groupColumns = [
   { title: '巡检组', dataIndex: 'name', key: 'name', width: 180 },
@@ -931,12 +1256,14 @@ const resultColumns = [
   { title: '巡检组', dataIndex: 'group_name', key: 'group_name', width: 130 },
   { title: '状态', key: 'status', width: 90 },
   { title: '级别', key: 'severity', width: 80 },
+  { title: '实际值', key: 'actual_value', width: 210 },
+  { title: '预期值', key: 'expected_value', width: 210 },
   { title: '消息', dataIndex: 'message', key: 'message' },
 ]
 
 const runningCount = computed(() => executions.value.filter((item) => ['pending', 'running'].includes(item.status)).length)
-const scheduledTasks = computed(() => taskOptions.value.filter((task) => task.cron_expression))
-const unscheduledTaskOptions = computed(() => taskOptions.value.filter((task) => !task.cron_expression))
+const scheduledTasks = computed(() => tasks.value.filter((task) => task.cron_expression))
+const unscheduledTaskOptions = computed(() => tasks.value.filter((task) => !task.cron_expression && mayEditTask(task)))
 // 巡检唯一执行器：OPA（Rego 策略执行器，采集 + 策略求值），固定在 Agent 端执行。
 const severityOptions = [
   { label: '严重', value: 'critical' },
@@ -974,6 +1301,8 @@ const triggerFilterOptions = [
 const executionTargetLabel = computed(
   () => selectedExecution.value?.service_snapshot?.target_type === 'host_group' ? '主机组' : '逻辑服务',
 )
+const executionMounts = computed(() => selectedExecution.value?.service_snapshot?.mounts || [])
+const executionMountById = computed(() => new Map(executionMounts.value.map((binding) => [binding.binding_id, binding])))
 // undefined 表示尚未选巡检组，此时两类目标输入都不展示。
 const groupTargetsHostGroup = computed(() => (groupForm.category || 'general') !== 'application')
 const availableVariables = computed(() => (groupTargetsHostGroup.value ? HOST_VARIABLES : DEPLOYMENT_VARIABLES))
@@ -984,172 +1313,78 @@ const groupCategoryOptions = [
   { label: '通用', value: 'general' },
   { label: '应用类型', value: 'application' },
 ]
-const groupById = (id) => (taskReadOnly.value ? savedTaskGroups.value : groupOptions.value).find((group) => group.id === id)
-// 巡检参数赋值：根据所选组的 params 声明生成编辑行（静态范围任务无参数）。
-const taskParamAssignments = reactive({})
 const paramAssignModes = [
   { label: '引用', value: 'ref' },
   { label: '固定值', value: 'value' },
 ]
-function syncTaskParamAssignments(savedValues) {
-  savedValues = savedValues || {}
-  const binding = (taskForm.bindings || [])[0]
-  const declarations = binding ? (groupById(binding.group_id)?.params || []) : []
-  // 以组声明为准：重建全部编辑行（已保存赋值优先，缺的给默认）
-  for (const key of Object.keys(taskParamAssignments)) {
-    delete taskParamAssignments[key]
+const instanceModeOptions = [
+  { label: '全部实例', value: 'all' },
+  { label: '任选一个实例（在线优先）', value: 'once' },
+]
+const isApplicationBinding = (binding) => binding.groupCategory === 'application'
+function taskParamAssignments(group) {
+  let saved = group?.param_values
+  if (typeof saved === 'string') {
+    try { saved = JSON.parse(saved) } catch { saved = {} }
   }
-  for (const param of declarations) {
-    const saved = savedValues[param.name]
-    taskParamAssignments[param.name] = {
-      mode: saved?.ref ? 'ref' : 'value',
-      refName: saved?.ref || param.name,
-      literal: saved?.value ?? param.default ?? '',
-      description: param.description || '',
-    }
-  }
-}
-// 把编辑行转成后端 param_values 形态；返回 null 表示校验失败。
-function buildParamValuesPayload() {
-  const result = {}
-  for (const [name, row] of Object.entries(taskParamAssignments)) {
-    if (row.mode === 'ref') {
-      if (!row.refName?.trim()) return null
-      result[name] = { ref: row.refName.trim() }
-    } else {
-      if (row.literal === '' || row.literal === null || row.literal === undefined) return null
-      result[name] = { value: String(row.literal) }
-    }
-  }
-  return result
-}
-// 巡检对象摘要：完全由左侧树选中节点推导（新建），或由已有绑定还原（编辑）。
-const taskTargetSummary = computed(() => {
-  const nameOf = (list, id) => list.value.find((item) => String(item.id) === String(id))?.name || `#${id}`
-  if (taskForm.bindings.length) {
-    const binding = taskForm.bindings[0]
-    const group = groupById(binding.group_id)
-    if (!group) return ''
-    const isApp = (group.category || 'general') === 'application'
-    const envName = (id) => (id ? nameOf(businessEnvironments, id) : '全部环境')
-    const modeText = binding.instance_mode === 'once' ? ' · 主实例（HA）' : ''
-    if (binding.mount_type === 'service') {
-      const service = services.value.find((item) => String(item.id) === String(binding.service_id))
-      if (!service) return ''
-      const system = businessSystems.value.find((item) => String(item.id) === String(service.business_system))
-      const base = `逻辑服务 ${service.name}（${system?.name || '?'} / ${nameOf(businessEnvironments, service.environment)}）`
-      return isApp ? `${base} 的部署实例${modeText}` : `${base} 包含的主机`
-    }
-    if (binding.mount_type === 'business' && binding.business_system_id) {
-      return `业务 ${nameOf(businessSystems, binding.business_system_id)} @ ${envName(binding.environment_id)} 的${isApp ? `部署实例${modeText}` : '主机'}`
-    }
-    if (binding.project_id) {
-      return `项目 ${nameOf(projects, binding.project_id)} 的全部实例主机`
-    }
-    return ''
-  }
-  return ''
-})
-// 任务导航树：项目 → 业务系统 → 环境 → 逻辑服务，业务按名称排序，
-// 环境按 order 排序且只显示真实存在服务的环境，
-// 逻辑服务为叶子节点。任务按挂载点归属到对应节点（可同时归属多个）。
-const taskNavSelected = ref(['all'])
-const taskNavNode = computed(() => taskNavSelected.value?.[0] || 'all')
-// 任务弹窗打开期间换巡检对象（下拉树选择或左侧树点击）→ 重新推导挂载绑定；
-// 巡检组未变时保留原 instance_mode，组变了则用默认值。
-watch(taskNavNode, () => {
-  if (!taskModalOpen.value || taskReadOnly.value) return
-  setTaskTargetSelectDisplay(taskNavNode.value === 'all' ? undefined : String(taskNavNode.value))
-  applyTaskTargetContext(contextFromKey(taskNavNode.value))
-})
-function applyTaskTargetContext(context, groupIdOverride) {
-  const id = groupIdOverride ?? taskForm.groups?.[0]
-  if (!id) return
-  const group = groupById(id)
-  // 应用组遇到项目/环境对象时自动适应：优先同项目同环境的第一个逻辑服务，其次同项目任意逻辑服务
-  if ((group?.category || 'general') === 'application' && !context.business_system_id && !context.service_id) {
-    const service = firstServiceInScope(context)
-    if (service) {
-      context = contextFromKey(`svc-${service.id}`)
-      taskTargetSelectKey.value = `svc-${service.id}`
-    } else {
-      taskForm.bindings = []
-      taskTargetSelectKey.value = undefined
-      message.warning('应用巡检组只能挂载业务系统或逻辑服务，且当前项目/环境下没有逻辑服务，请重新选择巡检对象')
-      return
-    }
-  }
-  const binding = defaultBinding(group, context)
-  const previous = taskForm.bindings[0]
-  if (previous && String(previous.group_id) === String(binding.group_id) && previous.instance_mode) {
-    binding.instance_mode = previous.instance_mode
-  }
-  taskForm.bindings = [binding]
-  setTaskTargetSelectDisplay(bindingTargetKey(binding))
-  syncTaskParamAssignments()
-}
-// 项目（优先指定环境）范围内第一个逻辑服务，供应用组自动适应巡检对象
-function firstServiceInScope(context) {
-  if (!context.project_id) return null
-  const systemIds = new Set(
-    businessSystems.value
-      .filter((system) => String(system.project) === String(context.project_id))
-      .map((system) => String(system.id)),
-  )
-  const inProject = services.value.filter((service) => systemIds.has(String(service.business_system)))
-  const sameEnv = context.environment_id
-    ? inProject.filter((service) => String(service.environment) === String(context.environment_id))
-    : []
-  return sameEnv[0] || inProject[0] || null
-}
-// 下拉树选项 = 左侧任务导航树去掉"全部任务"根节点（项目→业务→环境→逻辑服务）；
-// 每个节点额外带 pathTitle（项目->业务->环境->服务 完整路径），供输入框回显。
-const taskTargetTreeData = computed(() => {
-  // 与后端 validateMountBinding 对齐：应用巡检组只能挂业务/逻辑服务，
-  // 项目/环境节点禁用置灰；通用组全部可选。
-  const appGroup = selectedTaskGroupCategory.value === 'application'
-  const withPath = (nodes, parentPath) => (nodes || []).map((node) => {
-    const path = parentPath ? `${parentPath}->${node.title}` : String(node.title)
-    const generalOnly = appGroup && /^(proj|env)-/.test(String(node.key))
-    // TreeSelect 节点必须带 value（仅 key 会被判定为无效节点，选中回显为空）
+  return (group?.params || []).map((param) => {
+    const assignment = saved?.[param.name]
     return {
-      ...node,
-      value: node.key,
-      pathTitle: path,
-      disabled: generalOnly,
-      selectable: !generalOnly,
-      children: withPath(node.children, path),
+      ...param,
+      mode: assignment?.ref ? 'ref' : 'value',
+      refName: assignment?.ref || param.name,
+      literal: assignment?.value ?? param.default ?? '',
     }
   })
-  return withPath(taskNavTreeData.value[0]?.children, '')
-})
-const selectedTaskGroupCategory = computed(() => (groupById(taskForm.groups?.[0])?.category || 'general'))
-const taskTargetHint = computed(() => selectedTaskGroupCategory.value === 'application'
-  ? '应用巡检组仅支持挂载业务系统或逻辑服务（按部署实例解析）；通用组支持项目/环境/业务/逻辑服务。'
-  : '通用巡检组支持项目/环境/业务/逻辑服务（挂业务/服务按主机去重解析）。')
-const taskTargetSelectKey = ref()
-function setTaskTargetSelectDisplay(key) {
-  taskTargetSelectKey.value = key || undefined
 }
-// 绑定挂载点还原为树节点 key（服务→svc、业务/环境→env/biz、项目→proj）。
-function bindingTargetKey(binding) {
-  if (!binding) return undefined
-  if (binding.service_id) return `svc-${binding.service_id}`
-  if (binding.business_system_id) {
-    if (binding.environment_id) return `env-${binding.business_system_id}-${binding.environment_id}`
-    return `biz-${binding.business_system_id}`
+// 把编辑行转成后端 param_values 形态；返回 null 表示校验失败。
+function buildParamValuesPayload(binding) {
+  const entries = []
+  for (const param of binding.paramAssignments) {
+    if (param.mode === 'ref') {
+      if (!param.refName?.trim()) return null
+      entries.push([param.name, { ref: param.refName.trim() }])
+    } else if (param.literal !== '' && param.literal != null) {
+      entries.push([param.name, { value: String(param.literal) }])
+    } else if (param.required) {
+      return null
+    }
   }
-  if (binding.project_id) return `proj-${binding.project_id}`
-  return undefined
+  return Object.fromEntries(entries)
 }
-function handleTaskTargetSelect(value) {
-  setTaskTargetSelectDisplay(value)
-  applyTaskTargetContext(contextFromKey(value))
+// 列表导航止于环境；任务表单仍从完整资产树选择精确绑定。
+const taskNavSelected = ref(['all'])
+const taskNavExpanded = ref([])
+let taskNavInitialized = false
+const taskNavNode = computed(() => taskNavSelected.value?.[0] || 'all')
+function taskTargetTree(appGroup, applicationId) {
+  const { project_id: projectId, environment_id: environmentId } = taskForm
+  if (!projectId || !environmentId) return []
+  const serviceApps = new Map(services.value.map((service) => [`svc-${service.id}`, service.application]))
+  const withPath = (nodes, parentPath) => nodes.filter((node) => !appGroup || String(serviceApps.get(node.key)) === String(applicationId)).map((node) => {
+    const path = parentPath ? `${parentPath}->${node.title}` : node.title
+    return { ...node, value: node.key, pathTitle: path }
+  })
+  const project = taskAssetTree.value.find((item) => item.key === `proj-${projectId}`)
+  const nodes = (project?.children ?? []).flatMap((business) => {
+    const environment = business.children.find((item) => item.key === `env-${business.key.slice(4)}-${environmentId}`)
+    if (!environment) return []
+    const pathTitle = `${project.title}->${business.title}->${environment.title}`
+    const children = withPath(environment.children, pathTitle)
+    return appGroup && !children.length ? [] : [{ key: environment.key, value: environment.key, title: business.title, pathTitle, children }]
+  })
+  const value = `project-environment-${projectId}-${environmentId}`
+  const pathTitle = `${taskProjectOptions.value.find((item) => item.value === projectId)?.label} → ${taskEnvironmentOptions.value.find((item) => item.value === environmentId)?.label}`
+  return appGroup ? nodes : [{ key: value, value, title: '整个任务环境', pathTitle }, ...nodes]
 }
 // 图标与配色对齐 ServiceTree.vue（项目/业务/环境/服务 同映射同色），保证两棵树观感一致。
-// 树上选中的节点转成挂载上下文，新增任务时预填挂载点。
+// 导航节点用于预填任务范围；对象节点用于生成绑定范围。
 function contextFromKey(key) {
   key = String(key)
+  if (key.startsWith('project-environment-')) {
+    const [, , projectID, environmentID] = key.split('-')
+    return { project_id: Number(projectID), environment_id: Number(environmentID) }
+  }
   if (key.startsWith('svc-')) {
     const service = services.value.find((item) => `svc-${item.id}` === key)
     if (!service) return {}
@@ -1170,7 +1405,6 @@ function contextFromKey(key) {
   }
   return {}
 }
-const taskNavContext = computed(() => contextFromKey(taskNavNode.value))
 const taskNavIconType = (key) => {
   if (key === 'all') return 'all'
   if (String(key).startsWith('proj-')) return 'project'
@@ -1188,7 +1422,7 @@ const taskNavIcon = (key) => {
   if (type === 'deployment') return ['fas', 'box-archive']
   return ['fas', 'layer-group']
 }
-const taskNavTreeData = computed(() => {
+const taskAssetTree = computed(() => {
   const environmentsById = new Map(businessEnvironments.value.map((item) => [String(item.id), item]))
   const sortByName = (list) => [...list].sort((left, right) => String(left.name).localeCompare(String(right.name), 'zh-CN'))
   const environmentNodes = (businessId) => {
@@ -1215,61 +1449,57 @@ const taskNavTreeData = computed(() => {
     title: system.name,
     children: environmentNodes(system.id),
   })
-  const children = sortByName(projects.value).map((project) => ({
+  return sortByName(projects.value).map((project) => ({
     key: `proj-${project.id}`,
     title: project.name,
     children: sortByName(businessSystems.value.filter((system) => String(system.project) === String(project.id))).map(businessNode),
+  }))
+})
+const taskNavTreeData = computed(() => {
+  const children = taskAssetTree.value.map((project) => ({
+    key: project.key,
+    title: project.title,
+    children: projectEnvironments(Number(project.key.slice(5))).map(({ id, name }) => ({
+      key: `project-environment-${project.key.slice(5)}-${id}`, title: name, isLeaf: true,
+    })),
   }))
   return [
     { key: 'all', title: '全部任务', isLeaf: !canBrowseServiceTree.value || (serviceTreeLoaded.value && !children.length), children },
   ]
 })
-// 每个绑定挂载点对应的树节点路径（从深到浅），任务出现在其任一路径节点下。
-function taskNavPaths(record) {
-  const paths = []
-  for (const group of record.groups || []) {
-    const mountType = group.mount_type
-    if (mountType === 'project') {
-      paths.push([`proj-${group.project_id}`, 'all'])
-    } else if (mountType === 'environment') {
-      // 环境挂载没有业务维度，显示在项目节点下。
-      paths.push([`proj-${group.project_id}`, 'all'])
-    } else if (mountType === 'business') {
-      const business = businessSystems.value.find((item) => String(item.id) === String(group.business_system_id))
-      if (!business) { paths.push(['all']); continue }
-      const projectKey = `proj-${business.project ?? business.project_id}`
-      // 应用组覆盖该业务（×环境）下的具体逻辑服务：任务出现在每个被覆盖服务的节点上。
-      const covered = services.value.filter((service) =>
-        String(service.business_system) === String(group.business_system_id)
-        && (!group.environment_id || String(service.environment) === String(group.environment_id)))
-      for (const service of covered) {
-        paths.push([projectKey, `biz-${business.id}`, `env-${business.id}-${String(service.environment ?? 'unassigned')}`, `svc-${service.id}`, 'all'])
-      }
-      if (!covered.length) {
-        paths.push([projectKey, `biz-${business.id}`, 'all'])
-      }
-    } else if (mountType === 'service') {
-      const service = services.value.find((item) => String(item.id) === String(group.service_id))
-      const system = service && businessSystems.value.find((item) => String(item.id) === String(service.business_system))
-      if (!service || !system) { paths.push(['all']); continue }
-      paths.push([
-        `proj-${system.project ?? system.project_id}`,
-        `biz-${system.id}`,
-        `env-${system.id}-${String(service.environment ?? 'unassigned')}`,
-        `svc-${service.id}`,
-        'all',
-      ])
-    } else {
-      paths.push(['all'])
+function projectEnvironments(projectID) {
+  const systems = new Set(businessSystems.value.filter((item) => Number(item.project) === projectID).map((item) => Number(item.id)))
+  const ids = new Set(services.value.filter((item) => systems.has(Number(item.business_system))).map((item) => Number(item.environment)))
+  for (const task of tasks.value) if (task.project_id === projectID) ids.add(task.environment_id)
+  return businessEnvironments.value.filter((item) => ids.has(item.id)).sort((a, b) => (a.order || 0) - (b.order || 0))
+}
+function withSavedScopeOption(items, id, label) {
+  const options = items.map(({ id, name }) => ({ value: id, label: name }))
+  if (id && !options.some((option) => option.value === id)) options.push({ value: id, label: label || `#${id}` })
+  return options
+}
+const taskProjectOptions = computed(() => withSavedScopeOption(projects.value, taskForm.project_id, taskForm.project_name))
+const taskEnvironmentOptions = computed(() => withSavedScopeOption(projectEnvironments(taskForm.project_id), taskForm.environment_id, taskForm.environment_name))
+function changeTaskScope(projectID, environmentID) {
+  if (taskReadOnly.value || (taskForm.project_id === projectID && taskForm.environment_id === environmentID)) return
+  Object.assign(taskForm, { project_id: projectID, environment_id: environmentID, project_name: '', environment_name: '' })
+  for (const binding of taskForm.bindings) {
+    if (binding.targetKey && !findTaskTarget(taskTargetTreeFor(binding), binding.targetKey)) {
+      Object.assign(binding, { mount: undefined, targetKey: undefined, targetName: undefined })
     }
   }
-  if (!paths.length) paths.push(['all'])
-  return paths
 }
 const visibleTasks = computed(() => {
   if (taskNavNode.value === 'all') return tasks.value
-  return tasks.value.filter((record) => taskNavPaths(record).some((path) => path.includes(taskNavNode.value)))
+  const node = contextFromKey(taskNavNode.value)
+  return tasks.value.filter((record) => record.project_id === node.project_id
+    && (!node.environment_id || record.environment_id === node.environment_id))
 })
+watch(() => visibleTasks.value.length, (total) => {
+  taskPagination.total = total
+  taskPagination.current = Math.min(taskPagination.current, Math.max(1, Math.ceil(total / taskPagination.pageSize)))
+})
+watch(taskNavNode, () => { taskPagination.current = 1 })
 function handleTaskNodeSelect(keys, info) {
   // 再点已选中节点时 antd 会取消选中（v-model 已清空），这里回填点击节点的 key 保持选中
   if (!keys.length) {
@@ -1280,92 +1510,161 @@ function handleTaskNodeSelect(keys, info) {
 }
 const mountText = (group) => {
   if (!group) return ''
+  const mode = group.category === 'application' ? ` · ${group.instance_mode === 'once' ? '任选一个实例' : '全部实例'}` : ''
+  if (group.target_name) {
+    return group.target_name + mode
+  }
   const nameOf = (list, id) => list.value.find((item) => String(item.id) === String(id))?.name || `#${id}`
   if (group.mount_type === 'project') return `项目: ${nameOf(projects, group.project_id)}`
   if (group.mount_type === 'environment') return `环境: ${nameOf(projects, group.project_id)} / ${nameOf(businessEnvironments, group.environment_id)}`
   if (group.mount_type === 'business') {
     const env = group.environment_id ? `@${nameOf(businessEnvironments, group.environment_id)}` : ''
-    return `业务: ${nameOf(businessSystems, group.business_system_id)}${env} · ${group.instance_mode === 'once' ? '主实例' : '全部实例'}`
+    return `业务: ${nameOf(businessSystems, group.business_system_id)}${env}${mode}`
   }
   if (group.mount_type === 'service') {
     const service = services.value.find((item) => String(item.id) === String(group.service_id))
-    if (!service) return `逻辑服务（${group.service_id ?? '标识缺失，请重新保存任务'}）· ${group.instance_mode === 'once' ? '主实例' : '全部实例'}`
-    return `逻辑服务: ${service.name} · ${group.instance_mode === 'once' ? '主实例' : '全部实例'}`
+    if (!service) return `逻辑服务（${group.service_id ?? '标识缺失，请重新保存任务'}）${mode}`
+    return `逻辑服务: ${service.name}${mode}`
   }
   return ''
 }
-function defaultBinding(group, context = taskNavContext.value) {
-  // 挂载点由树节点决定，与组类型无关：
-  //   服务节点 → 该服务；业务/环境节点 → 业务×环境；项目节点 → 项目。
-  // 组类型只影响解析粒度（应用组按部署实例展开变量），instance_mode 仅应用组有。
-  const isApp = (group.category || 'general') === 'application'
-  const mode = isApp ? 'all' : undefined
+function taskBindingBreakdown(bindings) {
+  const applications = bindings.filter((binding) => binding.category === 'application').length
+  return [
+    bindings.length > applications ? `通用 ${bindings.length - applications}` : '',
+    applications ? `应用 ${applications}` : '',
+  ].filter(Boolean).join(' · ')
+}
+function taskBindingTargetText(record) {
+  const group = record.groups?.[0]
+  return (group?.target_name ? mountText(group) : record.target_name || mountText(group)) || '—'
+}
+function taskMountFromKey(key) {
+  const context = contextFromKey(key)
   if (context.service_id) {
-    return { group_id: group.id, mount_type: 'service', service_id: context.service_id, instance_mode: mode }
+    return { mount_type: 'service', service_id: context.service_id }
   }
   if (context.business_system_id) {
-    return { group_id: group.id, mount_type: 'business', business_system_id: context.business_system_id, environment_id: context.environment_id, instance_mode: mode }
+    return { mount_type: 'business', business_system_id: context.business_system_id, environment_id: context.environment_id || undefined }
   }
-  return { group_id: group.id, mount_type: 'project', project_id: context.project_id ?? projects.value[0]?.id, environment_id: undefined }
+  if (context.project_id && context.environment_id) return { mount_type: 'environment', project_id: context.project_id, environment_id: context.environment_id }
+  return undefined
 }
-// 当前生效的巡检对象上下文：优先取下拉树选择，其次左侧树节点
-const activeTargetContext = computed(() => contextFromKey(taskTargetSelectKey.value || taskNavNode.value))
-const taskGroupSelectOptions = computed(() => {
-  if (taskReadOnly.value) return savedTaskGroups.value.map(g => ({ value: g.id, label: g.name }))
-  const context = activeTargetContext.value
-  // 目标为逻辑服务时，应用类型巡检组只保留与该服务所属应用一致的：
-  // 组的"适用应用"(group.application) 必须等于服务的所属应用(service.application)。
-  const targetService = context.service_id
-    ? services.value.find((item) => String(item.id) === String(context.service_id))
-    : null
-  // 项目/环境挂载只允许通用组（与后端 validateMountBinding 对齐）
-  const appEligible = !!(context.business_system_id || context.service_id)
-  const pick = (category) => groupOptions.value
-    .filter((group) => (group.category || 'general') === category)
-    .filter((group) => (
-      category !== 'application' || !targetService
-      || String(group.application ?? '') === String(targetService.application ?? '')
-    ))
-    .map((group) => ({ label: group.name, value: group.id }))
-  const options = []
-  if (pick('general').length) options.push({ label: '通用巡检组', options: pick('general') })
-  if (appEligible && pick('application').length) options.push({ label: '应用类型巡检组', options: pick('application') })
-  return options.length ? options : groupOptions.value.map((group) => ({ label: group.name, value: group.id }))
-})
-// 切换巡检对象后，已选巡检组可能不再出现在候选里（如应用组遇项目/环境对象、应用不匹配）：
-// 自动切换到第一个可用组并重新推导挂载，而不是清空让用户重选。
-watch(taskGroupSelectOptions, (options) => {
-  if (!taskModalOpen.value || taskReadOnly.value) return
-  const current = taskForm.groups?.[0]
-  if (current && !options.some((option) => option.value === current || option.options?.some((child) => child.value === current))) {
-    const first = options[0]?.value ?? options[0]?.options?.[0]?.value
-    if (first) {
-      taskForm.groups = [first]
-      applyTaskTargetContext(activeTargetContext.value, first)
-    } else {
-      taskForm.groups = []
-      taskForm.bindings = []
-    }
+function savedTaskMount(group) {
+  switch (group?.mount_type) {
+    case 'service': return group.service_id ? { mount_type: 'service', service_id: group.service_id } : undefined
+    case 'business': return group.business_system_id
+      ? { mount_type: 'business', business_system_id: group.business_system_id, environment_id: group.environment_id || undefined } : undefined
+    case 'environment': return group.project_id && group.environment_id
+      ? { mount_type: 'environment', project_id: group.project_id, environment_id: group.environment_id } : undefined
   }
-})
-function handleTaskGroupsChange(value) {  // 单组模型：选择即替换，绑定数组至多一项。
-  // a-select 单选 change 的参数是标量（多选才是数组），v-model 已把标量写入
-  // taskForm.groups，这里统一规范回数组，后续 length/下标访问才成立。
-  const id = Array.isArray(value) ? value[0] : value
-  taskForm.groups = id ? [id] : []
-  if (!id) {
-    taskForm.bindings = []
-    return
+}
+function savedTaskTargetKey(group) {
+  if (group.service_id) return `svc-${group.service_id}`
+  if (group.business_system_id) {
+    return group.environment_id ? `env-${group.business_system_id}-${group.environment_id}` : `biz-${group.business_system_id}`
   }
-  const existing = (taskForm.bindings || []).find((binding) => binding.group_id === id)
-  if (existing) {
-    taskForm.bindings = [existing]
-    setTaskTargetSelectDisplay(bindingTargetKey(existing))
-    syncTaskParamAssignments()
-    return
+  if (group.mount_type === 'environment') return `project-environment-${group.project_id}-${group.environment_id}`
+  return undefined
+}
+function makeTaskBinding(group, targetName) {
+  return {
+    rowKey: group?.binding_id ? `saved-${group.binding_id}` : `local-${++localKey}`,
+    binding_id: group?.binding_id,
+    group_id: group?.id,
+    groupName: group?.name,
+    groupCategory: group?.category || 'general',
+    groupApplicationId: group?.application_id,
+    mount: savedTaskMount(group),
+    targetKey: group && (savedTaskTargetKey(group) || (targetName ? 'saved-target' : undefined)),
+    targetName,
+    instance_mode: group?.instance_mode || 'all',
+    paramAssignments: taskParamAssignments(group),
   }
-  // 换成新组：以当前巡检对象重新推导挂载；应用组遇项目/环境对象会自动适应（见 applyTaskTargetContext）
-  applyTaskTargetContext(activeTargetContext.value, id)
+}
+const groupedTaskBindingOptions = computed(() => groupCategoryOptions.map(({ value, label }) => ({
+  label: `${label}巡检组`,
+  options: groupOptions.value.filter((group) => (group.category || 'general') === value
+    && (canManageGroupCredentials.value || !group.shared_env?.some((entry) => entry.credential)))
+    .map((group) => ({ value: group.id, label: group.name })),
+})).filter(({ options }) => options.length))
+function taskBindingGroupOptions(binding) {
+  const selected = binding.group_id ? [{ value: binding.group_id, label: binding.groupName }] : []
+  if (taskReadOnly.value) return selected
+  return groupOptions.value.some((group) => group.id === binding.group_id)
+    ? groupedTaskBindingOptions.value : [...selected, ...groupedTaskBindingOptions.value]
+}
+const generalTaskTargetTree = computed(() => taskTargetTree(false))
+const applicationTaskTargetTrees = computed(() => new Map(
+  [...new Set(taskForm.bindings.filter(isApplicationBinding).map((row) => row.groupApplicationId))]
+    .map((id) => [id, taskTargetTree(true, id)]),
+))
+const taskTargetTreeFor = (binding) => isApplicationBinding(binding)
+  ? (applicationTaskTargetTrees.value.get(binding.groupApplicationId) || []) : generalTaskTargetTree.value
+function findTaskTarget(nodes, key) {
+  for (const node of nodes) {
+    if (node.value === key) return node
+    const child = findTaskTarget(node.children || [], key)
+    if (child) return child
+  }
+}
+function taskBindingTreeData(binding) {
+  const tree = taskReadOnly.value || !canBrowseServiceTree.value ? []
+    : taskTargetTreeFor(binding)
+  if (!binding.targetKey || findTaskTarget(tree, binding.targetKey)) return tree
+  // 查看时不需要资产查询权限。若挂载点不在候选树中，仍回显已保存的目标。
+  const title = binding.targetName || mountText(binding.mount) || '静态范围（存量）'
+  return [...tree, { value: binding.targetKey, title, pathTitle: title, selectable: false, disabled: true }]
+}
+function changeTaskBindingGroup(binding, id) {
+  if (taskReadOnly.value || id === binding.group_id) return
+  const group = groupOptions.value.find((item) => item.id === id)
+  if (!group) return
+  binding.group_id = group.id
+  binding.groupName = group.name
+  binding.groupCategory = group.category || 'general'
+  binding.groupApplicationId = group.application
+  binding.instance_mode = 'all'
+  binding.paramAssignments = taskParamAssignments(group)
+  const selected = binding.targetKey && findTaskTarget(taskTargetTreeFor(binding), binding.targetKey)
+  if (binding.targetKey && !selected && canBrowseServiceTree.value) {
+    Object.assign(binding, { mount: undefined, targetKey: undefined, targetName: undefined })
+  }
+}
+function changeTaskBindingTarget(binding, key) {
+  if (taskReadOnly.value || !canBrowseServiceTree.value) return
+  const tree = taskTargetTreeFor(binding)
+  const node = findTaskTarget(tree, key)
+  if (!node || node.disabled) return
+  Object.assign(binding, { targetKey: key, mount: taskMountFromKey(key), targetName: node.pathTitle })
+}
+function addTaskBinding() {
+  if (taskReadOnly.value) return
+  const binding = makeTaskBinding()
+  taskForm.bindings.push(binding)
+  revealTaskBinding(binding)
+}
+function revealTaskBinding(binding) {
+  if (!visibleTaskBindings.value.some(({ row }) => row.rowKey === binding.rowKey)) taskBindingSearch.value = ''
+  selectedTaskBindingKeys.value = [binding.rowKey]
+}
+function confirmRemoveTaskBinding(binding, index) {
+  if (taskReadOnly.value || taskForm.bindings.length < 2) return
+  openDeleteConfirm({
+    title: '删除巡检绑定',
+    summary: '该绑定将从当前任务表单移除，保存后生效。',
+    items: [`绑定 ${index + 1}：${[binding.groupName, binding.targetName].filter(Boolean).join(' · ') || '未配置'}`],
+    onConfirm: async () => {
+      if (taskForm.bindings.length < 2) return
+      taskForm.bindings = taskForm.bindings.filter((row) => row.rowKey !== binding.rowKey)
+      if (selectedTaskBindingKeys.value[0] === binding.rowKey) {
+        const next = taskBindingSearch.value.trim()
+          ? visibleTaskBindings.value[0]?.row
+          : taskForm.bindings[Math.min(index, taskForm.bindings.length - 1)]
+        selectedTaskBindingKeys.value = next ? [next.rowKey] : []
+      }
+    },
+  })
 }
 const severityLabel = (severity) => severity === 'warning' ? '警告' : '严重'
 const statusLabel = (status) => ({ pending: '等待中', running: '执行中', success: '成功', failed: '失败', canceled: '已取消', skipped: '已跳过' }[status] || status)
@@ -1377,6 +1676,7 @@ const rawTargetResults = (target) => (Array.isArray(target.raw_result?.checks) ?
     // Agent 回传的 key 在计划级错误下可能重复，补上下标保证表格 row-key 唯一。
     check_key: `${check.key || 'check'}#${index}`,
     check_type: check.type,
+    binding_id: check.binding_id,
     name: check.name,
     status: check.status,
     severity: check.severity || 'critical',
@@ -1402,16 +1702,89 @@ const targetDisplayResults = (target) => {
     const normalizedDetails = details.map((detail, detailIndex) => ({ ...detail, detail_key: `${row.check_key || 'check'}-${index}-${detailIndex}` }))
     return {
       ...row,
+      // 相同检查项可来自不同绑定或目标，展开键不能直接复用检查项 key。
+      displayKey: `${target.id}/${row.binding_id || 0}/${row.check_key || 'check'}/${index}`,
       actual_value: actual ?? row.actual_value,
       goss_details: normalizedDetails,
     }
   })
 }
+const resultStatusOptions = [
+  { value: 'all', label: '全部检查结果' },
+  { value: 'pass', label: '成功' },
+  { value: 'fail', label: '失败（不通过）' },
+  { value: 'error', label: '执行错误' },
+  { value: 'skipped', label: '已跳过' },
+]
+const executionHostStatusOptions = [
+  { value: 'all', label: '全部主机状态' },
+  ...statusFilterOptions,
+  { value: 'skipped', label: '已跳过' },
+]
+const executionHostBadgeStatus = (status) => ({ success: 'success', failed: 'error', running: 'processing' }[status] || 'default')
+function executionHostLabel({ target_name: name, host_ip_snapshot: ip }) {
+  return name && ip && name !== ip ? `${name}(${ip})` : name || ip
+}
+const executionHostStatus = ref('all')
+const executionHostSearch = ref('')
+const resultStatusFilter = ref('all')
+const successHostsOnly = computed(() => executionHostStatus.value === 'success')
+const activeResultStatusOptions = computed(() => successHostsOnly.value
+  ? resultStatusOptions.filter(({ value }) => value === 'pass')
+  : resultStatusOptions)
+const activeResultStatus = computed({
+  get: () => successHostsOnly.value ? 'pass' : resultStatusFilter.value,
+  set: (status) => { if (!successHostsOnly.value) resultStatusFilter.value = status },
+})
+watch(successHostsOnly, (enabled) => {
+  if (enabled) resultStatusFilter.value = 'all'
+})
+const executionGroupFilter = ref('')
+const executionResultGroupName = (row) => row.group_name || executionMountById.value.get(row.binding_id)?.group_name
+const visibleExecutionTargets = computed(() => {
+  const status = executionHostStatus.value
+  const query = executionHostSearch.value.trim().toLowerCase()
+  return (selectedExecution.value?.targets ?? []).filter((target) =>
+    (status === 'all' || target.status === status)
+    && (!query || [target.target_name, target.host_ip_snapshot].some((value) => value?.toLowerCase().includes(query))))
+})
+const selectedExecutionTargetId = ref(null)
+const activeExecutionTarget = computed(() => visibleExecutionTargets.value.find((target) => target.id === selectedExecutionTargetId.value)
+  ?? visibleExecutionTargets.value[0])
+const activeExecutionChecks = computed(() => activeExecutionTarget.value ? targetDisplayResults(activeExecutionTarget.value) : [])
+const executionGroupFilterOptions = computed(() => {
+  const target = activeExecutionTarget.value
+  const hostID = target?.host_id_snapshot ?? target?.host
+  const snapshots = selectedExecution.value?.target_snapshot
+  const snapshot = hostID > 0 && Array.isArray(snapshots)
+    ? snapshots.find((item) => item.host_id === hostID)
+    : undefined
+  // Pending or offline hosts can have binding assignments without result rows.
+  const bindingIDs = Array.isArray(snapshot?.binding_ids) ? snapshot.binding_ids : []
+  const names = new Set([
+    ...bindingIDs.map((id) => executionMountById.value.get(id)?.group_name),
+    ...activeExecutionChecks.value.map(executionResultGroupName),
+  ].filter(Boolean))
+  return [
+    { value: '', label: '全部巡检组' },
+    ...Array.from(names, (name) => ({ value: name, label: name })),
+  ]
+})
+watch(executionGroupFilterOptions, (options) => {
+  if (!options.some(({ value }) => value === executionGroupFilter.value)) executionGroupFilter.value = ''
+})
+const visibleExecutionChecks = computed(() => {
+  const status = activeResultStatus.value
+  const group = executionGroupFilter.value
+  return activeExecutionChecks.value.filter((row) =>
+    (status === 'all' || row.status === status) && (!group || executionResultGroupName(row) === group))
+})
 const targetErrorMessage = (target) => target.error_message || rawTargetResults(target).find((check) => check.status === 'error')?.message || ''
+const activeTargetError = computed(() => activeExecutionTarget.value ? targetErrorMessage(activeExecutionTarget.value) : '')
 // 检查项行展开状态（受控）：点击"明细 N 条"标签也能展开/收起
 const expandedResultKeys = ref([])
 function toggleExpand(record) {
-  const key = record.check_key
+  const key = record.displayKey
   expandedResultKeys.value = expandedResultKeys.value.includes(key)
     ? expandedResultKeys.value.filter((item) => item !== key)
     : [...expandedResultKeys.value, key]
@@ -1422,6 +1795,23 @@ function resultRowExpandable(record) {
     || (record.expected_value != null && record.expected_value !== 'null')
     || (record.actual_value != null && record.actual_value !== 'null')
 }
+function resultColumnValue(record, key) {
+  const field = key === 'actual_value' ? 'actual' : 'expected'
+  const details = record.goss_details || []
+  if (details.length) {
+    const lines = details.slice(0, 2).map((detail) => {
+      const value = detail[field]
+      const text = formatResultColumnValue(value)
+      return details.length > 1 ? `${detail.title || gossPropertyLabel(detail.property) || '断言'}：${text}` : text
+    })
+    if (details.length > 2) lines.push(`另有 ${details.length - 2} 条，展开查看`)
+    return lines.join('\n')
+  }
+  // OPA stores policy and collection metadata on the parent row, not assertion values.
+  if (record.expected_value?.query === 'data.baseline.assertions' || Array.isArray(record.actual_value?.details)) return '—'
+  return formatResultColumnValue(record[key] === 'null' ? null : record[key])
+}
+const formatResultColumnValue = (value) => value == null ? '—' : value === '' ? '""' : formatValue(value)
 // ---- goss 明细的语义化展示（词表未覆盖时回退原文，纯显示层转换） ----
 const gossResourceTypeLabels = {
   Port: '端口', Command: '命令', Process: '进程', File: '文件',
@@ -1526,14 +1916,15 @@ async function loadGroups() {
 async function loadTasks() {
   taskLoading.value = true
   try {
-    const data = responseData(await getInspectionTasks({ page: taskPagination.current, page_size: taskPagination.pageSize }))
-    tasks.value = data.results || []
-    applyPagination(taskPagination, data)
+    // Share the complete list with schedules and execution filters; scope it before local pagination.
+    tasks.value = await fetchAll(getInspectionTasks)
   } finally { taskLoading.value = false }
 }
-function loadNavigationBranch(node) {
-  if (node.key !== 'all' || !canBrowseServiceTree.value) return Promise.resolve()
-  return loadServiceTree()
+async function initializeTaskNavigation() {
+  if (taskNavInitialized || !canBrowseServiceTree.value) return
+  await loadServiceTree()
+  taskNavExpanded.value = ['all', ...taskAssetTree.value.map((project) => project.key)]
+  taskNavInitialized = true
 }
 function loadServiceTree() {
   if (serviceTreeLoaded.value) return Promise.resolve()
@@ -1551,14 +1942,6 @@ function loadServiceTree() {
     serviceTreeLoaded.value = true
   }).finally(() => { serviceTreeRequest = undefined })
   return serviceTreeRequest
-}
-async function loadScheduleTasks() {
-  taskOptionsLoading.value = true
-  try {
-    taskOptions.value = await fetchAll(getInspectionTasks)
-  } finally {
-    taskOptionsLoading.value = false
-  }
 }
 function buildExecutionParams() {
   const params = {
@@ -1590,7 +1973,6 @@ function handleGroupTableChange(pagination) {
 function handleTaskTableChange(pagination) {
   taskPagination.current = pagination.current
   taskPagination.pageSize = pagination.pageSize
-  loadTasks()
 }
 function handleExecutionTableChange(pagination) {
   executionPagination.current = pagination.current
@@ -1607,6 +1989,7 @@ function handleExecutionRangeOpenChange(open) {
 
 function defaultOpaConfig() {
   return {
+    environment: [],
     input_commands: [],
     input_files: [],
     run_user: '',
@@ -1622,25 +2005,55 @@ function addCheck() {
     enabled: true,
     order: groupForm.checks.length,
   })
+  groupCheckSearch.value = ''
+  selectedGroupCheckKeys.value = [localKey]
+}
+function revealGroupCheck(item) {
+  if (!visibleGroupChecks.value.some((entry) => entry.item.localKey === item.localKey)) groupCheckSearch.value = ''
+  selectedGroupCheckKeys.value = [item.localKey]
+}
+function moveInspectionRow(rows, index, offset, locked) {
+  const target = index + offset
+  if (locked || index < 0 || index >= rows.length || target < 0 || target >= rows.length) return
+  const [item] = rows.splice(index, 1)
+  rows.splice(target, 0, item)
 }
 function confirmRemoveCheck(check, index) {
   openDeleteConfirm({
     title: '删除检查项',
     summary: '该检查项将从当前巡检组中移除。',
     items: [check.name?.trim() || `检查项 ${index + 1}`],
-    onConfirm: async () => { groupForm.checks.splice(index, 1) },
+    onConfirm: async () => {
+      const currentIndex = groupForm.checks.findIndex((item) => item.localKey === check.localKey)
+      if (currentIndex < 0) return
+      groupForm.checks.splice(currentIndex, 1)
+      if (selectedGroupCheckKeys.value[0] === check.localKey) {
+        const next = visibleGroupChecks.value.find(({ index }) => index >= currentIndex)?.item ?? visibleGroupChecks.value.at(-1)?.item
+        selectedGroupCheckKeys.value = next ? [next.localKey] : []
+      }
+    },
   })
 }
 function addParam() {
   groupForm.params.push({ name: '', description: '', required: false, default: '' })
 }
-async function openGroupModal(record) {
-  if (record ? !canView.value : !checkPermission('inspection:groups:create')) return
-  if (record) record = responseData(await getInspectionGroup(record.id))
-  if (!record || canUpdateGroup.value) await ensureApplicationOptions()
+async function loadGroupEditor(groupKey, checkName, isCurrent) {
+  const creating = groupKey === 'new'
+  if (!creating && (typeof groupKey !== 'string' || !/^[1-9]\d*$/.test(groupKey))) {
+    throw new Error('巡检组地址无效')
+  }
+  if (creating ? !checkPermission('inspection:groups:create') : !canView.value) {
+    throw new Error('没有权限打开此巡检组配置')
+  }
+  const record = creating ? null : responseData(await getInspectionGroup(groupKey))
+  if (!isCurrent()) return
+  if (record && String(record.id) !== groupKey) throw new Error('巡检组不存在')
+  if (!record || canEditGroup(record)) await ensureApplicationOptions()
+  if (!isCurrent()) return
   Object.assign(groupForm, emptyGroupForm(), record ? JSON.parse(JSON.stringify(record)) : {})
-  // 存量数据 params/checks 可能为 null（建组时未填），归一化成数组避免后续遍历崩掉。
+  // 未配置的列表可能为 null，归一化成数组后供编辑器使用。
   groupForm.params = Array.isArray(groupForm.params) ? groupForm.params : []
+  groupForm.shared_env = Array.isArray(groupForm.shared_env) ? groupForm.shared_env : []
   groupForm.checks = Array.isArray(groupForm.checks) ? groupForm.checks : []
   groupForm.checks = (groupForm.checks || []).map((check) => ({
     ...check,
@@ -1649,51 +2062,104 @@ async function openGroupModal(record) {
     config: {
       ...defaultOpaConfig(),
       ...(check.config || {}),
-      input_commands: (check.config && Array.isArray(check.config.input_commands)) ? check.config.input_commands : [],
+      environment: Array.isArray(check.config?.environment) ? check.config.environment : [],
+      input_commands: Array.isArray(check.config?.input_commands)
+        ? check.config.input_commands.map(({ key, exec, parse }) => ({ key, exec, parse }))
+        : [],
       input_files: (check.config && Array.isArray(check.config.input_files)) ? check.config.input_files : [],
       policy: check.config?.policy || '',
       run_user: check.config?.run_user || '',
     },
   }))
+  groupCheckSearch.value = ''
+  let selected = groupForm.checks[0]
+  if (!creating && checkName !== undefined) {
+    selected = undefined
+    if (typeof checkName === 'string') {
+      selected = groupForm.checks.find((check) => check.name === checkName)
+      if (!selected) {
+        // Application results prefix the saved check name with the deployment instance.
+        const matches = groupForm.checks.filter((check) => checkName.endsWith(` · ${check.name}`))
+        if (matches.length === 1) selected = matches[0]
+      }
+    }
+    if (!selected) message.warning('未找到对应检查项，请从列表选择')
+  }
+  selectedGroupCheckKeys.value = selected ? [selected.localKey] : []
   if (!groupReadOnly.value && !groupForm.checks.length) addCheck()
-  groupModalOpen.value = true
+  groupEditorOpen.value = true
 }
-async function openTaskModal(record) {
+async function navigateInspection(query, replace = false) {
+  try {
+    await router[replace ? 'replace' : 'push']({ path: inspectionPath, query })
+  } catch (error) {
+    message.error(error?.message || '切换巡检页面失败')
+  }
+}
+const changeTab = (tab) => navigateInspection({ tab })
+function groupEditorContext() {
+  if (hasExecutionDetailRoute.value) return { tab: 'executions', execution: executionDetailRoute.value }
+  return activeTab.value === 'tasks'
+    ? { tab: 'tasks', ...(hasTaskEditorRoute.value ? { task: taskEditorRoute.value } : {}) }
+    : { tab: 'groups' }
+}
+function openGroupEditor(record) {
+  if (record ? !canView.value || !record.id : !checkPermission('inspection:groups:create')) return
+  return navigateInspection({ ...groupEditorContext(), group: record ? String(record.id) : 'new' })
+}
+function closeGroupEditor(replace = false) {
+  return navigateInspection(groupEditorContext(), replace)
+}
+function openTaskEditor(record) {
   if (record ? !canView.value : !checkPermission('inspection:tasks:create')) return
-  if (record) record = responseData(await getInspectionTask(record.id))
-  savedTaskGroups.value = record?.groups || []
-  if (!record || canUpdateTask.value) {
-    groupOptions.value = await fetchAll(getInspectionGroups)
-    await loadServiceTree()
+  return navigateInspection({ tab: 'tasks', task: record ? String(record.id) : 'new' })
+}
+async function loadTaskEditor(taskKey, isCurrent) {
+  const creating = taskKey === 'new'
+  try {
+    if (!creating && (typeof taskKey !== 'string' || !/^[1-9]\d*$/.test(taskKey))) {
+      throw new Error('巡检任务地址无效')
+    }
+    if (creating ? !checkPermission('inspection:tasks:create') : !canView.value) {
+      throw new Error('没有权限打开此巡检任务配置')
+    }
+    const record = creating ? null : responseData(await getInspectionTask(taskKey))
+    if (!isCurrent()) return
+    if (!creating && String(record.id) !== taskKey) throw new Error('巡检任务不存在')
+    if (!record || mayEditTask(record)) {
+      const [availableGroups] = await Promise.all([
+        fetchAll(getInspectionGroups),
+        canBrowseServiceTree.value ? loadServiceTree() : undefined,
+      ])
+      if (!isCurrent()) return
+      groupOptions.value = availableGroups
+    }
+    const form = emptyTaskForm()
+    if (record) {
+      for (const field of ['id', 'name', 'concurrency', 'timeout_seconds', 'enabled', 'project_id', 'environment_id', 'project_name', 'environment_name', 'requires_credential_permission']) {
+        form[field] = record[field] ?? form[field]
+      }
+    }
+    const saved = record?.groups?.length ? record.groups : record?.group ? [{ id: record.group, name: record.group_name }] : []
+    if (saved.some((group) => group.params != null && !Array.isArray(group.params))) {
+      throw new Error('巡检任务的绑定参数格式无效，无法打开表单')
+    }
+    form.bindings = saved.length
+      ? saved.map((group) => makeTaskBinding(group, group.target_name || (saved.length === 1 ? record.target_name : undefined)))
+      : [makeTaskBinding()]
+    if (!record) {
+      const { project_id, environment_id } = contextFromKey(taskNavNode.value)
+      Object.assign(form, { project_id, environment_id })
+    }
+    Object.assign(taskForm, form)
+    taskBindingSearch.value = ''
+    selectedTaskBindingKeys.value = [form.bindings[0].rowKey]
+    taskEditorOpen.value = true
+  } catch (error) {
+    if (!isCurrent()) return
+    message.error(error?.message || '加载巡检任务配置失败')
+    await navigateInspection(hasGroupEditorRoute.value ? { tab: 'groups', group: groupEditorRoute.value } : { tab: 'tasks' }, true)
   }
-  Object.assign(taskForm, emptyTaskForm(), record ? JSON.parse(JSON.stringify(record)) : {})
-  // 编辑时把组对象（含挂载点）转成本地绑定配置；兼容仅返回单组 group 的旧数据。
-  taskForm.groups = (record?.groups?.length ? record.groups.map((group) => group.id) : (record?.group ? [record.group] : []))
-  taskForm.bindings = (record?.groups?.length
-    ? record.groups.map((group) => ({
-        group_id: group.id,
-        mount_type: group.mount_type,
-        project_id: group.project_id ?? undefined,
-        environment_id: group.environment_id ?? undefined,
-        business_system_id: group.business_system_id ?? undefined,
-        service_id: group.service_id ?? undefined,
-        instance_mode: group.instance_mode || ((group.mount_type === 'business' || group.mount_type === 'service') ? 'all' : undefined),
-        param_values: group.param_values ?? undefined,
-      }))
-    : [])
-  // 编辑：还原已保存的参数赋值（组声明为骨架，已保存值优先）
-  const savedGroup = (record?.groups || [])[0]
-  let savedValues = {}
-  if (savedGroup?.param_values) {
-    try {
-      savedValues = typeof savedGroup.param_values === 'string' ? JSON.parse(savedGroup.param_values) : savedGroup.param_values
-    } catch { savedValues = {} }
-  }
-  syncTaskParamAssignments(savedValues)
-  // 下拉树回显当前绑定挂载点对应的节点（层级路径）
-  setTaskTargetSelectDisplay(bindingTargetKey(taskForm.bindings[0]))
-  // 新建时若树上有选中节点，选组后即按树上下文生成挂载（handleTaskGroupsChange 处理）。
-  taskModalOpen.value = true
 }
 async function openScheduleModal(record) {
   if (!canView.value) return
@@ -1704,18 +2170,37 @@ async function openScheduleModal(record) {
     name: record.name,
     inspection_name: record.inspection_name,
     cron_expression: record.cron_expression || '',
+    requires_credential_permission: record.requires_credential_permission === true,
   })
   scheduleModalOpen.value = true
 }
 async function openCreateScheduleModal() {
   if (!canUpdateTask.value) return
-  await loadScheduleTasks()
+  await loadTasks()
   Object.assign(scheduleForm, emptyScheduleForm())
   scheduleModalOpen.value = true
 }
+function serializeEnvironment(entries, sharedNames) {
+  const names = new Set()
+  return entries.map((entry, index) => {
+    const name = entry.name?.trim() || ''
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`第 ${index + 1} 个变量名称无效`)
+    if (names.has(name)) throw new Error(`变量名称重复：${name}`)
+    names.add(name)
+    if (sharedNames && entry.shared === true) {
+      if (!sharedNames.has(name)) throw new Error(`未定义组共享变量：${name}`)
+      return { name, shared: true }
+    }
+    if (!sharedNames && entry.credential === true) return { name, credential: true }
+    if (typeof entry.value !== 'string' || entry.value.includes('\0')) throw new Error(`变量 ${name} 的固定值无效`)
+    return { name, value: entry.value }
+  })
+}
 async function submitGroup() {
-  if (groupReadOnly.value || !checkPermission('inspection:groups:' + (groupForm.id ? 'update' : 'create'))) return
-  if (!groupForm.name.trim() || !groupForm.checks.length || groupForm.checks.some((check) => !check.name.trim())) {
+  if (!groupEditorOpen.value || savingGroup.value || groupReadOnly.value || !checkPermission('inspection:groups:' + (groupForm.id ? 'update' : 'create'))) return
+  const unnamed = groupForm.checks.find((check) => !check.name.trim())
+  if (!groupForm.name.trim() || !groupForm.checks.length || unnamed) {
+    if (unnamed) revealGroupCheck(unnamed)
     message.warning('请完整填写巡检组和检查项')
     return
   }
@@ -1731,6 +2216,7 @@ async function submitGroup() {
   })
   const duplicated = Object.keys(nameCounts).filter((name) => nameCounts[name] > 1)
   if (duplicated.length) {
+    revealGroupCheck(groupForm.checks.find((item) => duplicated.includes(item.name.trim())))
     message.warning(`同一巡检组内检查项名称不能重复: ${duplicated.join('、')}`)
     return
   }
@@ -1740,46 +2226,72 @@ async function submitGroup() {
     message.warning(`检查参数 ${conflict.name} 与内置变量重名，请换个名字`)
     return
   }
+  const payload = JSON.parse(JSON.stringify(groupForm))
+  try {
+    payload.shared_env = serializeEnvironment(payload.shared_env)
+  } catch (error) {
+    message.warning(`组共享环境变量：${error.message}`)
+    return
+  }
+  const sharedNames = new Set(payload.shared_env.map(({ name }) => name))
+  for (const [index, check] of payload.checks.entries()) {
+    delete check.localKey; delete check.id; check.order = index
+    try {
+      check.config.environment = serializeEnvironment(check.config.environment, sharedNames)
+    } catch (error) {
+      revealGroupCheck(groupForm.checks[index])
+      message.warning(`检查项「${check.name}」环境变量：${error.message}`)
+      return
+    }
+  }
+  const submittedRoute = route.fullPath
   savingGroup.value = true
   try {
-    const payload = JSON.parse(JSON.stringify(groupForm))
-    payload.checks.forEach((check, index) => {
-      delete check.localKey; delete check.id; check.order = index
-    })
     await saveInspectionGroup(payload)
-    groupModalOpen.value = false
     message.success('巡检组已保存')
-    await Promise.all([loadGroups(), loadScheduleTasks()])
+    if (route.fullPath === submittedRoute) await closeGroupEditor()
+    await Promise.all([loadGroups(), loadTasks()])
   } catch (error) {
-    // 保留弹窗，让用户能直接改掉被后端拒绝的内容。
     message.error(error?.message || '巡检组保存失败')
   } finally { savingGroup.value = false }
 }
 async function submitTask() {
-  if (taskReadOnly.value || !checkPermission('inspection:tasks:' + (taskForm.id ? 'update' : 'create'))) return
-  const hasTarget = !!taskTargetSummary.value
-  if (!taskForm.name.trim() || !taskForm.groups?.length || !hasTarget) {
-    message.warning('请完整填写任务信息，并在左侧树选择巡检对象')
-    return
-  }
-  const paramValues = buildParamValuesPayload()
-  if (paramValues === null) {
-    message.warning('巡检参数赋值不完整：引用需填变量名，固定值不能为空')
-    return
+  if (!taskEditorOpen.value || savingTask.value || taskReadOnly.value || !checkPermission('inspection:tasks:' + (taskForm.id ? 'update' : 'create'))) return
+  if (!taskForm.name.trim() || !taskForm.bindings.length) return message.warning('请填写任务名称和至少一项巡检绑定')
+  if (!taskForm.project_id || !taskForm.environment_id) return message.warning('请选择任务所属的项目和环境')
+  const bindings = []
+  for (const [index, binding] of taskForm.bindings.entries()) {
+    if (!binding.group_id || !binding.mount) {
+      revealTaskBinding(binding)
+      return message.warning(`绑定 ${index + 1}：请选择巡检组和巡检对象`)
+    }
+    const paramValues = buildParamValuesPayload(binding)
+    if (paramValues === null) {
+      revealTaskBinding(binding)
+      return message.warning(`绑定 ${index + 1}：巡检参数赋值不完整`)
+    }
+    bindings.push({
+      ...(binding.binding_id ? { binding_id: binding.binding_id } : {}),
+      group_id: binding.group_id,
+      ...binding.mount,
+      instance_mode: isApplicationBinding(binding) ? binding.instance_mode : undefined,
+      param_values: paramValues,
+    })
   }
   savingTask.value = true
+  const taskKey = taskEditorRoute.value
   try {
-    const payload = { ...taskForm, group: taskForm.groups[0], bindings: (taskForm.bindings || []).map((binding) => ({ ...binding, param_values: paramValues || {} })) }
-    await saveInspectionTask(payload)
-    taskModalOpen.value = false
+    const { id, name, concurrency, timeout_seconds, enabled, project_id, environment_id } = taskForm
+    await saveInspectionTask({ ...(id ? { id } : {}), name: name.trim(), concurrency, timeout_seconds, enabled, project_id, environment_id, bindings })
     message.success('巡检任务已保存')
-    await Promise.all([loadTasks(), loadScheduleTasks()])
+    if (taskKey === taskEditorRoute.value) await changeTab('tasks')
+    await loadTasks()
   } catch (error) {
     message.error(error?.message || '巡检任务保存失败')
   } finally { savingTask.value = false }
 }
 async function submitSchedule() {
-  if (!canUpdateTask.value) return
+  if (!canUpdateTask.value || scheduleReadOnly.value) return
   if (!scheduleForm.id && !scheduleForm.task) {
     message.warning('请选择巡检任务')
     return
@@ -1801,44 +2313,47 @@ async function submitSchedule() {
     })
     scheduleModalOpen.value = false
     message.success('定时计划已保存')
-    await Promise.all([loadTasks(), loadScheduleTasks()])
+    await loadTasks()
   } catch (error) {
     message.error(error?.message || '定时计划保存失败')
   } finally { savingSchedule.value = false }
 }
 async function toggleTaskEnabled(record, checked) {
-  if (!canUpdateTask.value) return
+  if (!mayEditTask(record)) return
   togglingTaskId.value = record.id
   try {
     await saveInspectionTask({ id: record.id, enabled: checked })
     message.success(checked ? '巡检任务已启用' : '巡检任务已停用')
-    await Promise.all([loadTasks(), loadScheduleTasks()])
+    await loadTasks()
   } catch (error) {
     message.error(error?.message || '状态切换失败')
     // 失败后重拉，避免开关停在与后端不一致的位置。
-    await loadScheduleTasks()
+    await loadTasks()
   } finally { togglingTaskId.value = null }
 }
 async function runTask(record) {
+  if (!mayRunTask(record)) return message.warning('没有运行该巡检任务的权限')
   runningTaskIds.add(record.id)
   try {
     await runInspectionTask(record.id)
     message.success('巡检任务已提交')
-    activeTab.value = 'executions'
     executionPagination.current = 1
-    await loadExecutions()
-    startExecutionPolling()
+    await changeTab('executions')
   } catch (error) {
     message.error(error?.message || '巡检任务提交失败')
   } finally { runningTaskIds.delete(record.id) }
 }
 // 批量运行：逐个提交选中任务，部分失败不影响其余任务
 const canRunTask = checkPermission('inspection:tasks:run')
+const mayRunTask = (record) => canRunTask && meetsTaskCredentialPermission(record)
 const taskSelectedRowKeys = ref([])
 const batchRunningTasks = ref(false)
 function confirmRunSelectedTasks() {
   const ids = [...taskSelectedRowKeys.value]
   if (!ids.length) return
+  if (!ids.every((id) => tasks.value.some((record) => record.id === id && mayRunTask(record)))) {
+    return message.warning('所选任务包含无权运行的巡检任务，请重新选择')
+  }
   Modal.confirm({
     title: '批量运行巡检任务',
     content: `确定运行选中的 ${ids.length} 个巡检任务吗？`,
@@ -1859,23 +2374,16 @@ function confirmRunSelectedTasks() {
           message.success(`已提交 ${ids.length} 个巡检任务`)
         }
         taskSelectedRowKeys.value = []
-        activeTab.value = 'executions'
         executionPagination.current = 1
-        await loadExecutions()
-        startExecutionPolling()
+        await changeTab('executions')
       } finally {
         batchRunningTasks.value = false
       }
     },
   })
 }
-async function openExecution(record) {
-  try {
-    selectedExecution.value = responseData(await getInspectionExecution(record.id))
-    executionDrawerOpen.value = true
-  } catch (error) {
-    message.error(error?.message || '获取执行详情失败')
-  }
+function openExecution(record) {
+  return navigateInspection({ tab: 'executions', execution: String(record.id) })
 }
 function cancelExecution(record) {
   Modal.confirm({
@@ -1905,7 +2413,7 @@ function confirmDeleteGroup(record) {
     onConfirm: async () => {
       try {
         await batchDeleteInspectionGroups([record.id])
-        await Promise.all([loadGroups(), loadScheduleTasks()])
+        await Promise.all([loadGroups(), loadTasks()])
       } catch (error) {
         message.error(error?.message || '巡检组删除失败')
       }
@@ -1920,7 +2428,7 @@ function confirmDeleteTask(record) {
     onConfirm: async () => {
       try {
         await batchDeleteInspectionTasks([record.id])
-        await Promise.all([loadTasks(), loadScheduleTasks()])
+        await loadTasks()
       } catch (error) {
         message.error(error?.message || '巡检任务删除失败')
       }
@@ -1936,21 +2444,85 @@ function confirmClearSchedule(record) {
       try {
         await saveInspectionTask({ id: record.id, inspection_name: '', cron_expression: '' })
         message.success('定时计划已取消')
-        await Promise.all([loadTasks(), loadScheduleTasks()])
+        await loadTasks()
       } catch (error) {
         message.error(error?.message || '定时计划取消失败')
       }
     },
   })
 }
-function handleTabChange(key) {
-  if (key === 'executions') loadExecutions()
-  if (key === 'executions' || key === 'schedules') loadScheduleTasks()
-}
+watch([groupEditorRoute, executionGroupCheckRoute], async ([groupKey, checkName], _, onCleanup) => {
+  groupEditorOpen.value = false
+  if (groupKey === undefined) return
+  let current = true
+  onCleanup(() => { current = false })
+  const isCurrent = () => current && groupEditorRoute.value === groupKey && executionGroupCheckRoute.value === checkName
+  try {
+    await loadGroupEditor(groupKey, checkName, isCurrent)
+  } catch (error) {
+    if (!isCurrent()) return
+    message.error(error?.message || '加载巡检组配置失败')
+    await closeGroupEditor(true)
+  }
+}, { immediate: true })
+
+watch(taskEditorRoute, (taskKey, _, onCleanup) => {
+  taskEditorOpen.value = false
+  if (taskKey === undefined) return
+  let current = true
+  onCleanup(() => { current = false })
+  return loadTaskEditor(taskKey, () => current && taskEditorRoute.value === taskKey)
+}, { immediate: true })
+
+watch(executionDetailRoute, async (executionKey, _, onCleanup) => {
+  selectedExecution.value = null
+  executionDetailError.value = ''
+  resultStatusFilter.value = 'all'
+  executionGroupFilter.value = ''
+  executionHostStatus.value = 'all'
+  executionHostSearch.value = ''
+  selectedExecutionTargetId.value = null
+  expandedResultKeys.value = []
+  if (executionKey === undefined) return
+
+  // A cached workspace may switch records or leave the page before the detail request finishes.
+  let current = true
+  onCleanup(() => { current = false })
+  const isCurrent = () => current && executionDetailRoute.value === executionKey
+  try {
+    if (typeof executionKey !== 'string' || !/^[1-9]\d*$/.test(executionKey)) {
+      throw new Error('巡检执行详情地址无效')
+    }
+    if (!canView.value) throw new Error('没有权限查看巡检执行详情')
+    const detail = responseData(await getInspectionExecution(executionKey))
+    if (!isCurrent()) return
+    if (String(detail.id) !== executionKey) throw new Error('巡检执行记录不存在')
+    selectedExecution.value = detail
+  } catch (error) {
+    if (isCurrent()) executionDetailError.value = error?.message || '获取执行详情失败'
+  }
+}, { immediate: true })
+
+const visibleInspectionTab = computed(() => route.path === inspectionPath && !hasTaskEditorRoute.value && !hasExecutionDetailRoute.value && !hasGroupEditorRoute.value ? activeTab.value : undefined)
+watch(visibleInspectionTab, async (tab) => {
+  if (tab !== 'executions') stopExecutionPolling()
+  try {
+    if (tab === 'tasks') await initializeTaskNavigation()
+    if (tab === 'schedules') await loadTasks()
+    if (tab === 'executions') {
+      await Promise.all([loadTasks(), loadExecutions()])
+      if (visibleInspectionTab.value === tab && executions.value.some((item) => ['pending', 'running'].includes(item.status))) {
+        startExecutionPolling()
+      }
+    }
+  } catch (error) {
+    message.error(error?.message || '加载巡检列表失败')
+  }
+}, { immediate: true })
 function startExecutionPolling() {
   if (executionPollTimer) return
   executionPollTimer = window.setInterval(async () => {
-    if (activeTab.value !== 'executions') return
+    if (visibleInspectionTab.value !== 'executions') return
     await loadExecutions()
     if (!executions.value.some((item) => ['pending', 'running'].includes(item.status))) stopExecutionPolling()
   }, 3000)
@@ -1964,15 +2536,15 @@ onMounted(async () => {
   executionRangePresets.value = buildUserTimezoneRangePresets(userTimezone.value)
   await Promise.all([
     loadGroups(),
-    loadTasks(),
-    loadExecutions(),
+    ...(['schedules', 'executions'].includes(visibleInspectionTab.value) ? [] : [loadTasks()]),
+    ...(activeTab.value === 'executions' ? [] : [loadExecutions()]),
   ])
 })
 onBeforeUnmount(stopExecutionPolling)
 // 本页被 keep-alive 缓存，切 tab 只会触发 onDeactivated；必须主动停轮询，否则会在后台一直请求。
 // 切回时若还有未完成的执行记录，重新恢复轮询。
 useKeepAliveRefreshLifecycle(() => {
-  if (executions.value.some((item) => ['pending', 'running'].includes(item.status))) {
+  if (visibleInspectionTab.value === 'executions' && executions.value.some((item) => ['pending', 'running'].includes(item.status))) {
     startExecutionPolling()
   }
 }, stopExecutionPolling)
@@ -1993,6 +2565,8 @@ useKeepAliveRefreshLifecycle(() => {
 .summary-strip span { color: #66727d; font-size: 12px; }
 .workspace-tabs { margin-top: 18px; padding: 0 20px 20px; background: #fff; border: 1px solid #e1e6ea; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+.group-nav-search { margin-bottom: 8px; }
+.group-list-search { width: 240px; max-width: 100%; }
 
 /* The click wave inserts another child, so :only-child cannot keep this icon flush. */
 .task-edit-button :deep(.svg-inline--fa) {
@@ -2014,18 +2588,68 @@ useKeepAliveRefreshLifecycle(() => {
 .variable-note { margin-top: 8px; color: #66727d; font-size: 12px; }
 .schedule-next { color: #66727d; font-size: 12px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.input-grid { display: grid; grid-template-columns: minmax(150px, 200px) 1fr minmax(110px, 150px) auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.input-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 150px) auto; gap: 8px; align-items: center; margin-bottom: 12px; }
+.input-grid-value { grid-column: 1 / -1; }
 .check-heading, .check-editor-head { display: flex; align-items: center; justify-content: space-between; }
 .check-heading { margin: 4px 0 12px; font-weight: 600; }
 .check-editor { margin-bottom: 12px; padding: 14px 16px 2px; border-left: 3px solid #126e82; background: #f6f8fa; }
+.task-editor-settings, .task-binding-panel { padding: 16px; border: 1px solid #e1e6ea; background: #fff; }
+.group-editor-form { margin-top: 18px; padding: 16px; border: 1px solid #e1e6ea; background: #fff; }
+.group-check-heading { flex-wrap: wrap; gap: 8px; }
+.inspection-list-search { margin: 8px 0; }
+.group-check-detail { min-width: 0; }
+.task-editor-settings { display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: 16px; margin: 18px 0; }
+.task-editor-settings :deep(.ant-form-item) { margin-bottom: 0; }
+.task-editor-bindings { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(0, 2fr); gap: 16px; align-items: start; }
+.task-binding-panel { min-width: 0; }
+.task-binding-panel h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.task-binding-detail .check-editor-head { gap: 12px; margin-bottom: 16px; }
+.task-binding-list { max-height: 30rem; overflow: auto; }
+.task-binding-list :deep(.ant-menu-item) { height: auto; min-height: 52px; padding-block: 6px; line-height: 1.5; }
+.task-binding-list :deep(.ant-menu-title-content) { min-width: 0; }
+.task-binding-list strong, .task-binding-target { display: block; overflow: hidden; text-overflow: ellipsis; }
+.inspection-list-row { display: flex; align-items: center; gap: 8px; }
+.inspection-list-label { flex: 1; min-width: 0; }
+.group-check-status {
+  margin-inline-start: 4px;
+  padding-inline: 4px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: #fff1f0;
+  color: #a8071a;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.group-check-status-enabled { background: #f6ffed; color: #135200; }
+.task-binding-target { font-size: 12px; }
 .target-results { margin-top: 18px; }
+.execution-summary { padding: 16px; border: 1px solid #e1e6ea; background: #fff; }
+.execution-results-layout { display: grid; grid-template-columns: minmax(0, 240px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.execution-results-panel { min-width: 0; padding: 16px; border: 1px solid #e1e6ea; background: #fff; }
+.execution-results-panel h2 { margin: 0 0 12px; font-size: 16px; overflow-wrap: anywhere; }
+.execution-host-filters { display: grid; gap: 8px; margin-bottom: 12px; }
+.execution-group-filter { width: 260px; max-width: 100%; }
+.execution-host-list { max-height: 30rem; overflow: auto; }
+.execution-host-list :deep(.ant-menu-item) { height: auto; min-height: 40px; padding-block: 8px; line-height: 1.5; }
+.execution-host-list :deep(.ant-menu-title-content) { white-space: normal; }
+.execution-host-name { overflow-wrap: anywhere; }
+.result-cell-value { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5.5em; overflow: auto; }
 pre { max-width: 240px; margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 @media (max-width: 760px) {
+  .input-grid { grid-template-columns: minmax(0, 1fr); }
+  .input-grid > button { justify-self: start; }
   .inspection-page { padding: 12px; }
+  .execution-results-layout { grid-template-columns: minmax(0, 1fr); }
+  .execution-host-list { max-height: 13rem; }
   .page-header { align-items: flex-start; flex-direction: column; }
   .summary-strip { width: 100%; }
   .summary-strip div { flex: 1; min-width: 0; padding: 8px; }
   .form-grid { grid-template-columns: 1fr; gap: 0; }
+}
+@media (max-width: 980px) {
+  .task-editor-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .task-editor-bindings { grid-template-columns: minmax(0, 1fr); }
+  .task-binding-list { max-height: 13rem; }
 }
 .service-tree-node {
   display: flex;
@@ -2049,13 +2673,10 @@ pre { max-width: 240px; margin: 0; white-space: pre-wrap; word-break: break-word
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.task-group-tag--clickable {
-  cursor: pointer;
-}
-.task-group-tag--clickable:hover {
-  opacity: 0.8;
-  text-decoration: underline;
-}
+.task-binding-summary { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 2px; min-width: 0; }
+.task-binding-summary-line { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-binding-summary-note { color: #66727d; font-size: 12px; }
+.task-binding-actions { flex-shrink: 0; }
 .goss-detail-badge {
   margin-left: 6px;
   cursor: pointer;

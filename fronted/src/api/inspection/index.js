@@ -28,6 +28,10 @@ export function getInspectionTasks(params) {
 
 export const getInspectionTask = (id) => requestUtil.get(`${taskPrefix}${id}/`)
 
+const bindingCredentialsPath = (taskId, bindingId) => `${taskPrefix}${taskId}/bindings/${bindingId}/credentials/`
+export const getInspectionBindingCredentials = (taskId, bindingId) => requestUtil.get(bindingCredentialsPath(taskId, bindingId))
+export const authorizeInspectionBindingCredentials = (taskId, bindingId, data) => requestUtil.post(bindingCredentialsPath(taskId, bindingId), data)
+
 export function saveInspectionTask(data) {
   return data.id
     ? requestUtil.patch(`${taskPrefix}${data.id}/`, data)

@@ -168,6 +168,8 @@ func TestActionPermissionsReachHandlersWithoutAdmin(t *testing.T) {
 		{http.MethodGet, "/monitor/log-targets/invalid/main-config-diff/", []string{"monitor:view", "monitor:log_collect:view"}},
 		{http.MethodPost, "/monitor/log-targets/invalid/apply-main-config/", []string{"monitor:view", "monitor:log_collect:view", "monitor:log_collect:execute"}},
 		{http.MethodPost, "/monitor/log-datastreams/cleanup/", []string{"monitor:view", "monitor:logs:delete"}},
+		{http.MethodGet, "/sys/inspection/tasks/invalid/bindings/invalid/credentials/", []string{"inspection:view", "inspection:tasks:update", "inspection:credentials:authorize"}},
+		{http.MethodPost, "/sys/inspection/tasks/invalid/bindings/invalid/credentials/", []string{"inspection:view", "inspection:tasks:update", "inspection:credentials:authorize"}},
 	}
 
 	for _, test := range tests {

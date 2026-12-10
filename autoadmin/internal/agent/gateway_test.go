@@ -10,8 +10,36 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/test/bufconn"
 )
+
+type credentialPeerStream struct {
+	pb.AgentChannel_SessionServer
+	ctx context.Context
+}
+
+func (stream credentialPeerStream) Context() context.Context { return stream.ctx }
+
+func TestReadySessionGenerationAcceptsSharedPeerButRejectsReplacement(t *testing.T) {
+	gateway := NewGateway(nil, nil)
+	sharedPeer := credentialPeerStream{
+		ctx: peer.NewContext(context.Background(), &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1025}}),
+	}
+	gateway.sessions["redis"] = &session{ready: true, generation: 5, stream: sharedPeer}
+	gateway.sessions["other"] = &session{ready: true, generation: 4, stream: sharedPeer}
+	if got := gateway.ReadySessionGeneration("other"); got != 4 {
+		t.Fatalf("instance sharing the peer did not retain its own session: %d", got)
+	}
+	generation := gateway.ReadySessionGeneration("redis")
+	if generation != 5 {
+		t.Fatalf("redis generation = %d, want 5", generation)
+	}
+	gateway.sessions["redis"] = &session{ready: true, generation: 6}
+	if _, err := gateway.ExecuteOnSession(context.Background(), "redis", generation, &pb.AutomationExecuteRequest{}); err != ErrAgentOffline {
+		t.Fatalf("credential request reached a replacement session: %v", err)
+	}
+}
 
 func TestGatewayExecuteRoundTrip(t *testing.T) {
 	const token = "test-token"

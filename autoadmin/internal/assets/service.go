@@ -423,8 +423,8 @@ func credential(row db.AssetsCredential) Credential {
 	}
 	return Credential{ID: row.ID, CreateTime: timestamp(row.CreateTime), UpdateTime: timestamp(row.UpdateTime), Remark: stringValue(row.Remark), Name: stringValue(row.Name), Password: password, PrivateKey: privateKey, AuthType: row.AuthType, Username: row.Username, Port: row.Port}
 }
-func (s *Service) ListCredentials(ctx context.Context, search string, page pagination.Page) ([]Credential, int64, error) {
-	rows, count, err := s.repository.ListCredentials(ctx, search, page)
+func (s *Service) ListCredentials(ctx context.Context, search string, page pagination.Page, includeApplication bool) ([]Credential, int64, error) {
+	rows, count, err := s.repository.ListCredentials(ctx, search, page, includeApplication)
 	result := make([]Credential, 0, len(rows))
 	for _, row := range rows {
 		result = append(result, credential(row))
@@ -436,6 +436,20 @@ func (s *Service) GetCredential(ctx context.Context, id int64) (Credential, erro
 	return credential(row), translate(err)
 }
 func (s *Service) credentialParams(input CredentialInput, current *db.AssetsCredential) (sql.NullString, sql.NullString, error) {
+	if input.AuthType == credentialAuthApplicationPassword {
+		if current != nil && (input.Password == nil || *input.Password == secretMask) {
+			if !current.Password.Valid || current.Password.String == "" {
+				return sql.NullString{}, sql.NullString{}, ErrInvalid
+			}
+			return current.Password, sql.NullString{}, nil
+		}
+		if input.Password == nil || *input.Password == "" || *input.Password == secretMask ||
+			len(*input.Password) > 300 || strings.ContainsRune(*input.Password, 0) {
+			return sql.NullString{}, sql.NullString{}, ErrInvalid
+		}
+		encrypted, err := s.encryptor.encryptPlaintext(*input.Password)
+		return sql.NullString{String: encrypted, Valid: err == nil}, sql.NullString{}, err
+	}
 	password := nullString(input.Password)
 	privateKey := nullString(input.PrivateKey)
 	if current != nil {
@@ -455,8 +469,19 @@ func (s *Service) credentialParams(input CredentialInput, current *db.AssetsCred
 	}
 	return password, privateKey, nil
 }
+
+const credentialAuthApplicationPassword = 3
+
+func isSSHCredential(authType int32) bool {
+	return authType == 1 || authType == 2
+}
+
 func validateCredential(input CredentialInput) bool {
-	return strings.TrimSpace(input.Username) != "" && (input.AuthType == 1 || input.AuthType == 2) && input.Port > 0 && input.Port <= 65535 && (input.PrivateKey == nil || len(*input.PrivateKey) <= 8192)
+	if input.AuthType == credentialAuthApplicationPassword {
+		return input.Name != nil && strings.TrimSpace(*input.Name) != "" &&
+			input.Username == "" && input.Port == 0 && (input.PrivateKey == nil || *input.PrivateKey == "")
+	}
+	return strings.TrimSpace(input.Username) != "" && isSSHCredential(input.AuthType) && input.Port > 0 && input.Port <= 65535 && (input.PrivateKey == nil || len(*input.PrivateKey) <= 8192)
 }
 func (s *Service) newCredentialParams(input CredentialInput) (db.CreateCredentialParams, error) {
 	if !validateCredential(input) {
@@ -496,6 +521,9 @@ func (s *Service) UpdateCredential(ctx context.Context, id int64, input Credenti
 	}
 	if input.AuthType == 0 {
 		input.AuthType = current.AuthType
+	}
+	if (input.AuthType == credentialAuthApplicationPassword) != (current.AuthType == credentialAuthApplicationPassword) {
+		return Credential{}, ErrInvalid
 	}
 	if input.Remark == nil {
 		input.Remark = stringValue(current.Remark)

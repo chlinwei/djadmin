@@ -30,8 +30,8 @@ var facadeAdapterTypes = map[string]bool{
 	// PG 产物里没有结构体的单 pattern 查询，由适配层补回。
 	"CountApplicationsParams": true, "CountBaselinesParams": true,
 	"CountBusinessEnvironmentsParams": true,
-	"CountCredentialsParams": true, "CountHostGroupsParams": true,
-	"CountInspectionGroupsParams": true, "CountInspectionTasksParams": true,
+	"CountHostGroupsParams":           true,
+	"CountInspectionGroupsParams":     true, "CountInspectionTasksParams": true,
 	"CountInventoriesParams": true, "CountProjectsParams": true,
 	// automation 的主机选项计数：同上（只有 pattern 一个入参）
 	"CountAutomationHostOptionsParams": true,

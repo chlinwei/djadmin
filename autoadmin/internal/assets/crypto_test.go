@@ -13,6 +13,46 @@ import (
 	db "autoadmin/internal/platform/database/generated"
 )
 
+func TestApplicationPasswordCredentialEncryptsAndPreservesItsMask(t *testing.T) {
+	encryptor, err := newSecretEncryptor("", "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{encryptor: encryptor}
+	name, password := "middleware", encryptedPrefix+"literal-password"
+	input := CredentialInput{Name: &name, AuthType: credentialAuthApplicationPassword, Password: &password}
+	insert, err := service.newCredentialParams(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear, err := encryptor.Decrypt(insert.Password.String)
+	if err != nil || clear != password || insert.Password.String == password || insert.PrivateKey.Valid || insert.Username != "" || insert.Port != 0 {
+		t.Fatal("application password was not encrypted and stored without SSH fields")
+	}
+	row := db.AssetsCredential{Password: insert.Password, AuthType: insert.AuthType}
+	masked := credential(row).Password
+	if masked == nil || *masked != secretMask {
+		t.Fatal("credential response did not mask application password")
+	}
+	input.Password = masked
+	retained, _, err := service.credentialParams(input, &row)
+	if err != nil || retained != insert.Password {
+		t.Fatal("editing with the mask did not retain the existing application password")
+	}
+	for _, invalid := range []CredentialInput{
+		input,
+		{Name: &name, AuthType: credentialAuthApplicationPassword},
+		{Name: &name, AuthType: credentialAuthApplicationPassword, Password: &password, Username: "ssh"},
+	} {
+		if _, err = service.newCredentialParams(invalid); err != ErrInvalid {
+			t.Fatalf("invalid application credential accepted: %v", err)
+		}
+	}
+	if isSSHCredential(credentialAuthApplicationPassword) {
+		t.Fatal("application credentials must not be accepted by SSH")
+	}
+}
+
 func TestEncryptProducesFernetCompatibleToken(t *testing.T) {
 	encryptor, err := newSecretEncryptor("", "django-secret")
 	if err != nil {

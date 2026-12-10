@@ -108,7 +108,7 @@ func (h *Handler) BatchCreateCredentials(c *gin.Context) {
 		}
 		if value := cell(row, "auth_type"); value != "" {
 			authType, parseErr := strconv.ParseInt(value, 10, 32)
-			if parseErr != nil {
+			if parseErr != nil || !isSSHCredential(int32(authType)) {
 				failRow(rows[rowNumber], apperror.New(400, "auth_type 必须是 1(密码) 或 2(SSH Key)"))
 				return
 			}

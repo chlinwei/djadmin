@@ -4,10 +4,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	"autoadmin/internal/api/middleware"
 	"autoadmin/internal/api/response"
+	"autoadmin/internal/identity"
 	db "autoadmin/internal/platform/database/generated"
 	"autoadmin/internal/shared/apperror"
 	"autoadmin/internal/shared/opapolicy"
@@ -25,13 +28,14 @@ type paramInput struct {
 }
 
 type groupInput struct {
-	Name        *string       `json:"name"`
-	Description *string       `json:"description"`
-	Enabled     *bool         `json:"enabled"`
-	Category    *string       `json:"category"`
-	Application *int64        `json:"application"`
-	Params      *[]paramInput `json:"params"`
-	Checks      *[]checkInput `json:"checks"`
+	Name        *string                   `json:"name"`
+	Description *string                   `json:"description"`
+	Enabled     *bool                     `json:"enabled"`
+	Category    *string                   `json:"category"`
+	Application *int64                    `json:"application"`
+	Params      *[]paramInput             `json:"params"`
+	Checks      *[]checkInput             `json:"checks"`
+	SharedEnv   *[]sharedEnvironmentEntry `json:"shared_env"`
 }
 
 type checkInput struct {
@@ -74,6 +78,16 @@ func (handler *Handler) SaveGroup(context *gin.Context) {
 	}
 	defer transaction.Rollback()
 	queries := db.New(transaction)
+	sharedJSON := json.RawMessage("[]")
+	if input.SharedEnv != nil {
+		sharedJSON = jsonBytes(*input.SharedEnv)
+	}
+	claims, _ := identity.ClaimsFromContext(context)
+	if input.SharedEnv != nil && groupDeclaresCredentials(*input.SharedEnv) && !middleware.HasPermission(claims, CredentialAuthorizePermission) {
+		response.Error(context, apperror.ErrPermissionDenied)
+		return
+	}
+	var storedChecks []db.ListInspectionChecksByGroupRow
 	if id == 0 {
 		if input.Name == nil || strings.TrimSpace(*input.Name) == "" {
 			response.BusinessError(context, 400, "巡检组名称不能为空", nil)
@@ -94,9 +108,13 @@ func (handler *Handler) SaveGroup(context *gin.Context) {
 		if input.Params != nil {
 			params = jsonBytes(*input.Params)
 		}
+		if err := validateGroupEnvironment(sharedJSON, input.Checks, nil); err != nil {
+			response.BusinessError(context, 400, err.Error(), nil)
+			return
+		}
 		id, err = queries.CreateInspectionGroup(context, db.CreateInspectionGroupParams{
 			CreateTime: now, UpdateTime: now, Name: strings.TrimSpace(*input.Name), Description: description,
-			Enabled: enabled, Category: category, ApplicationID: nullableIDParam(input.Application), Params: params,
+			Enabled: enabled, Category: category, ApplicationID: nullableIDParam(input.Application), Params: params, SharedEnv: sharedJSON,
 		})
 		if err != nil {
 			// 组名是唯一键：重名在这里回业务文案（translate 未覆盖该域，沿用原文案）。
@@ -114,6 +132,18 @@ func (handler *Handler) SaveGroup(context *gin.Context) {
 		if scanErr != nil {
 			response.Error(context, scanErr)
 			return
+		}
+		if !middleware.HasPermission(claims, CredentialAuthorizePermission) {
+			// Check the locked current state so a PATCH cannot bypass the guard by removing the declaration.
+			var stored []sharedEnvironmentEntry
+			if err := json.Unmarshal(current.SharedEnv, &stored); err != nil {
+				response.Error(context, err)
+				return
+			}
+			if groupDeclaresCredentials(stored) {
+				response.Error(context, apperror.ErrPermissionDenied)
+				return
+			}
 		}
 		name, description, enabled, category := current.Name, current.Description, current.Enabled, current.Category
 		application, params := current.ApplicationID, current.Params
@@ -135,6 +165,19 @@ func (handler *Handler) SaveGroup(context *gin.Context) {
 		if input.Params != nil {
 			params = jsonBytes(*input.Params)
 		}
+		if input.SharedEnv == nil {
+			sharedJSON = current.SharedEnv
+		} else if input.Checks == nil {
+			storedChecks, err = queries.ListInspectionChecksByGroup(context, id)
+			if err != nil {
+				response.Error(context, err)
+				return
+			}
+		}
+		if err := validateGroupEnvironment(sharedJSON, input.Checks, storedChecks); err != nil {
+			response.BusinessError(context, 400, err.Error(), nil)
+			return
+		}
 		// 编辑：提交了分类或应用标签就按"编辑后的分类"校验必选（分类未提交则用合并后的值）。
 		if input.Category != nil || input.Application != nil {
 			if message, valid := handler.validateGroupApplication(context, input.Application, category); !valid {
@@ -144,7 +187,7 @@ func (handler *Handler) SaveGroup(context *gin.Context) {
 		}
 		if _, err = queries.UpdateInspectionGroup(context, db.UpdateInspectionGroupParams{
 			Name: name, Description: description, Enabled: enabled, Category: category,
-			ApplicationID: application, Params: params, UpdateTime: now, ID: id,
+			ApplicationID: application, Params: params, SharedEnv: sharedJSON, UpdateTime: now, ID: id,
 		}); err != nil {
 			response.Error(context, err)
 			return
@@ -195,20 +238,24 @@ func (handler *Handler) SaveGroup(context *gin.Context) {
 // deleteGroupByID 复用原单删逻辑：被任务引用的组拒绝删除；组内 checks 由应用层级联删除
 // （Django 在 ORM 层 CASCADE，物理外键为 NO ACTION）。不存在时返回 sql.ErrNoRows。
 func (handler *Handler) deleteGroupByID(context *gin.Context, id int64) error {
-	queries := db.New(handler.db)
-	count, err := queries.CountInspectionTasksByGroup(context, id)
-	if err != nil {
-		return err
-	}
-	if count > 0 {
-		return apperror.New(apperror.CodeInvalidArgument, "巡检组已被任务使用，不能删除")
-	}
 	transaction, err := handler.db.BeginTx(context, nil)
 	if err != nil {
 		return err
 	}
 	defer transaction.Rollback()
 	txQueries := db.New(transaction)
+	// Share the group lock with task validation so a secondary binding cannot
+	// be inserted between the reference check and deletion.
+	if _, err = txQueries.GetInspectionGroupForUpdate(context, id); err != nil {
+		return err
+	}
+	count, err := txQueries.CountInspectionTasksByGroup(context, id)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		return apperror.New(apperror.CodeInvalidArgument, "巡检组已被任务使用，不能删除")
+	}
 	if err = txQueries.DeleteInspectionChecksByGroup(context, id); err != nil {
 		return err
 	}
@@ -286,7 +333,36 @@ func validateParamDeclarations(category *string, params *[]paramInput) string {
 
 // 巡检唯一执行器：OPA（Rego 策略），固定在 Agent 端执行。
 func validateCheck(check checkInput) string {
-	return opapolicy.Validate(check.Config)
+	return opapolicy.ValidateInspection(check.Config)
+}
+
+func validateGroupEnvironment(raw json.RawMessage, checks *[]checkInput, stored []db.ListInspectionChecksByGroupRow) error {
+	shared, err := decodeSharedEnvironment(raw)
+	if err != nil {
+		return err
+	}
+
+	if checks != nil {
+		for _, check := range *checks {
+			if _, err := renderCheckEnvironment(check.Config, shared); err != nil {
+				return fmt.Errorf("检查项 %s：%w", check.Name, err)
+			}
+		}
+	}
+	for _, row := range stored {
+		var config map[string]any
+		if err := json.Unmarshal(row.Config, &config); err != nil {
+			return fmt.Errorf("检查项 %s 配置无效: %w", row.Name, err)
+		}
+		if _, err := renderCheckEnvironment(config, shared); err != nil {
+			return fmt.Errorf("检查项 %s：%w", row.Name, err)
+		}
+	}
+	return nil
+}
+
+func groupDeclaresCredentials(entries []sharedEnvironmentEntry) bool {
+	return slices.ContainsFunc(entries, func(entry sharedEnvironmentEntry) bool { return entry.Credential })
 }
 
 func containsApplicationVariable(value any) bool {

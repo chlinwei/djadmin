@@ -54,7 +54,8 @@ func canceledApplicationBaselineResult(job protocol.Job, started time.Time, err 
 }
 
 var applicationCheckCapabilities = map[string]struct{}{
-	"opa:v1": {},
+	"opa:v1":          {},
+	"opa:command-env": {},
 }
 
 func (e *Executor) checkApplicationPlanForState(ctx context.Context, params map[string]any, applicationRunning bool) []applicationCheckResult {

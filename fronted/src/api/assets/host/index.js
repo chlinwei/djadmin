@@ -101,7 +101,7 @@ export function getHostGroupTree(params = {}) {
 }
 
 export function getCredentialOptionList(params) {
-    return requestUtil.get('assets/credentials/', params)
+    return requestUtil.get('assets/credentials/', { ...params, usage: 'ssh' })
 }
 
 export function installAgents(payload) {

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"os/user"
 	"strings"
 	"testing"
 )
@@ -55,6 +56,30 @@ assertions contains assertion if {
 }
 
 // ---- opaParsedOutput：三种 parse 语义 ----
+
+func TestOpaCollectCommandEnvironmentIsIsolated(t *testing.T) {
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DJADMIN_OPA_TEST_VALUE", "from user")
+	t.Setenv("DJADMIN_OPA_TEST_KEEP", "keep user environment")
+	input := map[string]any{}
+	const override = "a b;$\nnext line\n"
+	commands := []any{
+		map[string]any{
+			"key": "first", "exec": `printf '%s|%s' "$DJADMIN_OPA_TEST_VALUE" "$DJADMIN_OPA_TEST_KEEP"`,
+			"env": map[string]any{"DJADMIN_OPA_TEST_VALUE": override},
+		},
+		map[string]any{"key": "second", "exec": `printf '%s' "$DJADMIN_OPA_TEST_VALUE"`},
+	}
+	if _, err = opaCollect(context.Background(), t.TempDir(), input, commands, nil, current.Username); err != nil {
+		t.Fatal(err)
+	}
+	if first, second := input["first"].(map[string]any)["raw"], input["second"].(map[string]any)["raw"]; first != override+"|keep user environment" || second != "from user" {
+		t.Fatalf("unexpected command outputs: first=%q second=%q", first, second)
+	}
+}
 
 func TestOpaParsedOutput(t *testing.T) {
 	raw := opaParsedOutput("command", "hello\n", 0, "raw")

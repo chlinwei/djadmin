@@ -195,6 +195,24 @@ func (q *Queries) CountInspectionGroups(ctx context.Context, arg CountInspection
 	return count, err
 }
 
+const countInspectionProjectEnvironment = `-- name: CountInspectionProjectEnvironment :one
+SELECT COUNT(*) FROM assets_project p
+JOIN assets_business_environment e ON e.id = ?
+WHERE p.id = ?
+`
+
+type CountInspectionProjectEnvironmentParams struct {
+	EnvironmentID int64 `json:"environment_id"`
+	ProjectID     int64 `json:"project_id"`
+}
+
+func (q *Queries) CountInspectionProjectEnvironment(ctx context.Context, arg CountInspectionProjectEnvironmentParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countInspectionProjectEnvironment, arg.EnvironmentID, arg.ProjectID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countInspectionTargetOutcomes = `-- name: CountInspectionTargetOutcomes :one
 SELECT COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed,
        COUNT(CASE WHEN status = 'success' THEN 1 END) AS success,
@@ -227,7 +245,10 @@ func (q *Queries) CountInspectionTargetOutcomes(ctx context.Context, executionID
 const countInspectionTasks = `-- name: CountInspectionTasks :one
 SELECT COUNT(*) FROM inspection_task t
 JOIN inspection_group g ON g.id = t.group_id
-WHERE (t.name LIKE ? OR g.name LIKE ? OR ? IS NULL)
+WHERE (t.name LIKE ? OR ? IS NULL OR EXISTS (
+    SELECT 1 FROM inspection_task_group tg JOIN inspection_group sg ON sg.id = tg.group_id
+    WHERE tg.task_id = t.id AND sg.name LIKE ?
+))
 `
 
 type CountInspectionTasksParams struct {
@@ -242,7 +263,11 @@ func (q *Queries) CountInspectionTasks(ctx context.Context, arg CountInspectionT
 }
 
 const countInspectionTasksByGroup = `-- name: CountInspectionTasksByGroup :one
-SELECT COUNT(*) FROM inspection_task WHERE group_id = ?
+SELECT COUNT(*) FROM inspection_group g
+JOIN inspection_task t ON (t.group_id = g.id OR EXISTS (
+    SELECT 1 FROM inspection_task_group tg WHERE tg.task_id = t.id AND tg.group_id = g.id
+))
+WHERE g.id = ?
 `
 
 func (q *Queries) CountInspectionTasksByGroup(ctx context.Context, groupID int64) (int64, error) {
@@ -273,7 +298,7 @@ func (q *Queries) CountInspectionTasksByNameInGroup(ctx context.Context, arg Cou
 const countInspectionWarningResults = `-- name: CountInspectionWarningResults :one
 SELECT COUNT(*) FROM inspection_result r
 JOIN inspection_target_execution t ON t.id = r.target_id
-WHERE t.execution_id = ? AND r.severity = 'warning' AND r.status NOT IN ('pass', 'skipped')
+WHERE t.execution_id = ? AND r.severity = 'warning' AND r.status = 'fail'
 `
 
 func (q *Queries) CountInspectionWarningResults(ctx context.Context, executionID int64) (int64, error) {
@@ -356,9 +381,9 @@ func (q *Queries) CreateInspectionExecution(ctx context.Context, arg CreateInspe
 }
 
 const createInspectionGroup = `-- name: CreateInspectionGroup :execlastid
-INSERT INTO inspection_group(name, description, enabled, category, application_id, params, create_time, update_time)
+INSERT INTO inspection_group(name, description, enabled, category, application_id, params, shared_env, create_time, update_time)
 VALUES (?, ?, ?, ?, ?,
-        ?, ?, ?)
+        ?, ?, ?, ?)
 `
 
 type CreateInspectionGroupParams struct {
@@ -368,6 +393,7 @@ type CreateInspectionGroupParams struct {
 	Category      string          `json:"category"`
 	ApplicationID sql.NullInt64   `json:"application_id"`
 	Params        json.RawMessage `json:"params"`
+	SharedEnv     json.RawMessage `json:"shared_env"`
 	CreateTime    time.Time       `json:"create_time"`
 	UpdateTime    time.Time       `json:"update_time"`
 }
@@ -380,6 +406,7 @@ func (q *Queries) CreateInspectionGroup(ctx context.Context, arg CreateInspectio
 		arg.Category,
 		arg.ApplicationID,
 		arg.Params,
+		arg.SharedEnv,
 		arg.CreateTime,
 		arg.UpdateTime,
 	)
@@ -390,10 +417,10 @@ func (q *Queries) CreateInspectionGroup(ctx context.Context, arg CreateInspectio
 }
 
 const createInspectionResult = `-- name: CreateInspectionResult :exec
-INSERT INTO inspection_result(target_id, check_key, check_type, name, status, severity, group_id, group_name,
+INSERT INTO inspection_result(target_id, check_key, check_type, name, status, severity, group_id, group_name, binding_id,
                               expected_value, actual_value, message, create_time, update_time)
 VALUES (?, ?, ?, ?, ?,
-        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
         ?, ?, ?, ?)
 `
 
@@ -406,6 +433,7 @@ type CreateInspectionResultParams struct {
 	Severity      string          `json:"severity"`
 	GroupID       sql.NullInt64   `json:"group_id"`
 	GroupName     string          `json:"group_name"`
+	BindingID     sql.NullInt64   `json:"binding_id"`
 	ExpectedValue json.RawMessage `json:"expected_value"`
 	ActualValue   json.RawMessage `json:"actual_value"`
 	Message       string          `json:"message"`
@@ -425,6 +453,7 @@ func (q *Queries) CreateInspectionResult(ctx context.Context, arg CreateInspecti
 		arg.Severity,
 		arg.GroupID,
 		arg.GroupName,
+		arg.BindingID,
 		arg.ExpectedValue,
 		arg.ActualValue,
 		arg.Message,
@@ -475,10 +504,10 @@ func (q *Queries) CreateInspectionTargetExecution(ctx context.Context, arg Creat
 
 const createInspectionTask = `-- name: CreateInspectionTask :execlastid
 INSERT INTO inspection_task(name, inspection_name, group_id, concurrency, timeout_seconds, cron_expression,
-                           next_run_time, last_run_time, enabled, create_time, update_time)
+                           next_run_time, last_run_time, enabled, create_time, update_time, project_id, environment_id)
 VALUES (?, ?, ?, ?,
         ?, ?, ?, NULL,
-        ?, ?, ?)
+        ?, ?, ?, ?, ?)
 `
 
 type CreateInspectionTaskParams struct {
@@ -492,6 +521,8 @@ type CreateInspectionTaskParams struct {
 	Enabled        bool         `json:"enabled"`
 	CreateTime     time.Time    `json:"create_time"`
 	UpdateTime     time.Time    `json:"update_time"`
+	ProjectID      int64        `json:"project_id"`
+	EnvironmentID  int64        `json:"environment_id"`
 }
 
 func (q *Queries) CreateInspectionTask(ctx context.Context, arg CreateInspectionTaskParams) (int64, error) {
@@ -506,6 +537,8 @@ func (q *Queries) CreateInspectionTask(ctx context.Context, arg CreateInspection
 		arg.Enabled,
 		arg.CreateTime,
 		arg.UpdateTime,
+		arg.ProjectID,
+		arg.EnvironmentID,
 	)
 	if err != nil {
 		return 0, err
@@ -515,10 +548,10 @@ func (q *Queries) CreateInspectionTask(ctx context.Context, arg CreateInspection
 
 const createInspectionTaskGroup = `-- name: CreateInspectionTaskGroup :exec
 INSERT INTO inspection_task_group(task_id, group_id, mount_type, project_id, environment_id, business_system_id,
-                                  service_id, instance_mode, param_values)
+                                  service_id, instance_mode, param_values, binding_order)
 VALUES (?, ?, ?, ?,
         ?, ?, ?,
-        ?, ?)
+        ?, ?, ?)
 `
 
 type CreateInspectionTaskGroupParams struct {
@@ -531,6 +564,7 @@ type CreateInspectionTaskGroupParams struct {
 	ServiceID        sql.NullInt64   `json:"service_id"`
 	InstanceMode     sql.NullString  `json:"instance_mode"`
 	ParamValues      json.RawMessage `json:"param_values"`
+	BindingOrder     int32           `json:"binding_order"`
 }
 
 func (q *Queries) CreateInspectionTaskGroup(ctx context.Context, arg CreateInspectionTaskGroupParams) error {
@@ -544,6 +578,7 @@ func (q *Queries) CreateInspectionTaskGroup(ctx context.Context, arg CreateInspe
 		arg.ServiceID,
 		arg.InstanceMode,
 		arg.ParamValues,
+		arg.BindingOrder,
 	)
 	return err
 }
@@ -594,6 +629,20 @@ func (q *Queries) DeleteFinishedInspectionTargetExecutions(ctx context.Context, 
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const deleteInspectionBinding = `-- name: DeleteInspectionBinding :exec
+DELETE FROM inspection_task_group WHERE task_id = ? AND id = ?
+`
+
+type DeleteInspectionBindingParams struct {
+	TaskID    int64 `json:"task_id"`
+	BindingID int64 `json:"binding_id"`
+}
+
+func (q *Queries) DeleteInspectionBinding(ctx context.Context, arg DeleteInspectionBindingParams) error {
+	_, err := q.db.ExecContext(ctx, deleteInspectionBinding, arg.TaskID, arg.BindingID)
+	return err
 }
 
 const deleteInspectionChecksByGroup = `-- name: DeleteInspectionChecksByGroup :exec
@@ -734,6 +783,23 @@ func (q *Queries) GetBusinessEnvironmentNameByID(ctx context.Context, id int64) 
 	return name, err
 }
 
+const getInspectionBindingCredentialGrant = `-- name: GetInspectionBindingCredentialGrant :one
+SELECT COALESCE(credential_grant, '{}') AS credential_grant FROM inspection_task_group
+WHERE task_id = ? AND id = ?
+`
+
+type GetInspectionBindingCredentialGrantParams struct {
+	TaskID    int64 `json:"task_id"`
+	BindingID int64 `json:"binding_id"`
+}
+
+func (q *Queries) GetInspectionBindingCredentialGrant(ctx context.Context, arg GetInspectionBindingCredentialGrantParams) (json.RawMessage, error) {
+	row := q.db.QueryRowContext(ctx, getInspectionBindingCredentialGrant, arg.TaskID, arg.BindingID)
+	var credential_grant json.RawMessage
+	err := row.Scan(&credential_grant)
+	return credential_grant, err
+}
+
 const getInspectionExecutionForUpdate = `-- name: GetInspectionExecutionForUpdate :one
 SELECT status, summary FROM inspection_execution WHERE id = ? FOR UPDATE
 `
@@ -800,7 +866,7 @@ func (q *Queries) GetInspectionExecutionTyped(ctx context.Context, id int64) (Ge
 
 const getInspectionGroup = `-- name: GetInspectionGroup :one
 SELECT g.id, g.name, g.description, g.enabled, g.category, COALESCE(g.params,'[]') AS params,
-       g.application_id AS ` + "`" + `application` + "`" + `, COALESCE(a.name,'') AS application_name,
+       g.shared_env, g.application_id AS ` + "`" + `application` + "`" + `, COALESCE(a.name,'') AS application_name,
        g.create_time, g.update_time
 FROM inspection_group g
 LEFT JOIN assets_application a ON a.id = g.application_id
@@ -814,6 +880,7 @@ type GetInspectionGroupRow struct {
 	Enabled         bool            `json:"enabled"`
 	Category        string          `json:"category"`
 	Params          json.RawMessage `json:"params"`
+	SharedEnv       json.RawMessage `json:"shared_env"`
 	Application     sql.NullInt64   `json:"application"`
 	ApplicationName string          `json:"application_name"`
 	CreateTime      time.Time       `json:"create_time"`
@@ -830,6 +897,7 @@ func (q *Queries) GetInspectionGroup(ctx context.Context, id int64) (GetInspecti
 		&i.Enabled,
 		&i.Category,
 		&i.Params,
+		&i.SharedEnv,
 		&i.Application,
 		&i.ApplicationName,
 		&i.CreateTime,
@@ -839,7 +907,7 @@ func (q *Queries) GetInspectionGroup(ctx context.Context, id int64) (GetInspecti
 }
 
 const getInspectionGroupForUpdate = `-- name: GetInspectionGroupForUpdate :one
-SELECT name, description, enabled, category, application_id, params
+SELECT name, description, enabled, category, application_id, params, shared_env
 FROM inspection_group WHERE id = ? FOR UPDATE
 `
 
@@ -850,6 +918,7 @@ type GetInspectionGroupForUpdateRow struct {
 	Category      string          `json:"category"`
 	ApplicationID sql.NullInt64   `json:"application_id"`
 	Params        json.RawMessage `json:"params"`
+	SharedEnv     json.RawMessage `json:"shared_env"`
 }
 
 func (q *Queries) GetInspectionGroupForUpdate(ctx context.Context, id int64) (GetInspectionGroupForUpdateRow, error) {
@@ -862,27 +931,49 @@ func (q *Queries) GetInspectionGroupForUpdate(ctx context.Context, id int64) (Ge
 		&i.Category,
 		&i.ApplicationID,
 		&i.Params,
+		&i.SharedEnv,
 	)
 	return i, err
 }
 
 const getInspectionGroupRunMeta = `-- name: GetInspectionGroupRunMeta :one
-SELECT g.enabled, g.category,
+SELECT g.enabled, g.category, g.application_id, COALESCE(g.params,'[]') AS params, g.shared_env,
        (SELECT COUNT(*) FROM inspection_check c WHERE c.group_id = g.id AND c.enabled = TRUE) AS enabled_check_count
-FROM inspection_group g WHERE g.id = ?
+FROM inspection_group g WHERE g.id = ? FOR UPDATE
 `
 
 type GetInspectionGroupRunMetaRow struct {
-	Enabled           bool   `json:"enabled"`
-	Category          string `json:"category"`
-	EnabledCheckCount int64  `json:"enabled_check_count"`
+	Enabled           bool            `json:"enabled"`
+	Category          string          `json:"category"`
+	ApplicationID     sql.NullInt64   `json:"application_id"`
+	Params            json.RawMessage `json:"params"`
+	SharedEnv         json.RawMessage `json:"shared_env"`
+	EnabledCheckCount int64           `json:"enabled_check_count"`
 }
 
 func (q *Queries) GetInspectionGroupRunMeta(ctx context.Context, id int64) (GetInspectionGroupRunMetaRow, error) {
 	row := q.db.QueryRowContext(ctx, getInspectionGroupRunMeta, id)
 	var i GetInspectionGroupRunMetaRow
-	err := row.Scan(&i.Enabled, &i.Category, &i.EnabledCheckCount)
+	err := row.Scan(
+		&i.Enabled,
+		&i.Category,
+		&i.ApplicationID,
+		&i.Params,
+		&i.SharedEnv,
+		&i.EnabledCheckCount,
+	)
 	return i, err
+}
+
+const getInspectionServiceApplication = `-- name: GetInspectionServiceApplication :one
+SELECT application_id FROM assets_application_service WHERE id = ?
+`
+
+func (q *Queries) GetInspectionServiceApplication(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, getInspectionServiceApplication, id)
+	var application_id int64
+	err := row.Scan(&application_id)
+	return application_id, err
 }
 
 const getInspectionServiceBusinessChain = `-- name: GetInspectionServiceBusinessChain :one
@@ -927,34 +1018,46 @@ func (q *Queries) GetInspectionServiceBusinessChain(ctx context.Context, service
 
 const getInspectionTask = `-- name: GetInspectionTask :one
 SELECT t.id, t.name, t.inspection_name, t.group_id AS ` + "`" + `group` + "`" + `, g.name AS group_name,
-       (SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT('id', tg2.group_id, 'name', g2.name, 'category', g2.category,
-              'mount_type', tg2.mount_type, 'project_id', tg2.project_id, 'environment_id', tg2.environment_id,
+       t.project_id, t.environment_id, COALESCE(tp.name,'') AS project_name, COALESCE(te.name,'') AS environment_name,
+       (SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT('id', tg2.group_id, 'binding_id', tg2.id, 'name', g2.name, 'category', g2.category, 'application_id', g2.application_id,
+              'binding_order', tg2.binding_order, 'mount_type', tg2.mount_type, 'project_id', tg2.project_id, 'environment_id', tg2.environment_id,
               'business_system_id', tg2.business_system_id, 'instance_mode', tg2.instance_mode,
-              'service_id', tg2.service_id, 'params', COALESCE(g2.params,'[]'), 'param_values', COALESCE(tg2.param_values,'{}'))), JSON_ARRAY())
+              'service_id', tg2.service_id, 'project_name', bp.name, 'business_system_name', bs.name,
+              'environment_name', be.name, 'shared_env', g2.shared_env, 'params', COALESCE(g2.params,'[]'), 'param_values', COALESCE(tg2.param_values,'{}'))), JSON_ARRAY())
         FROM inspection_task_group tg2 JOIN inspection_group g2 ON g2.id = tg2.group_id
+        LEFT JOIN assets_application_service svc ON svc.id = tg2.service_id
+        LEFT JOIN assets_business_system bs ON bs.id = COALESCE(svc.business_system_id, tg2.business_system_id)
+        LEFT JOIN assets_project bp ON bp.id = COALESCE(bs.project_id, tg2.project_id)
+        LEFT JOIN assets_business_environment be ON be.id = CASE WHEN tg2.mount_type = 'service' THEN svc.environment_id ELSE tg2.environment_id END
         WHERE tg2.task_id = t.id) AS ` + "`" + `groups` + "`" + `,
        t.concurrency, t.timeout_seconds, t.cron_expression, t.next_run_time,
        t.last_run_time, t.enabled, t.create_time, t.update_time
 FROM inspection_task t
 JOIN inspection_group g ON g.id = t.group_id
+LEFT JOIN assets_project tp ON tp.id = t.project_id
+LEFT JOIN assets_business_environment te ON te.id = t.environment_id
 WHERE t.id = ?
 `
 
 type GetInspectionTaskRow struct {
-	ID             int64        `json:"id"`
-	Name           string       `json:"name"`
-	InspectionName string       `json:"inspection_name"`
-	Group          int64        `json:"group"`
-	GroupName      string       `json:"group_name"`
-	Groups         interface{}  `json:"groups"`
-	Concurrency    uint32       `json:"concurrency"`
-	TimeoutSeconds uint32       `json:"timeout_seconds"`
-	CronExpression string       `json:"cron_expression"`
-	NextRunTime    sql.NullTime `json:"next_run_time"`
-	LastRunTime    sql.NullTime `json:"last_run_time"`
-	Enabled        bool         `json:"enabled"`
-	CreateTime     time.Time    `json:"create_time"`
-	UpdateTime     time.Time    `json:"update_time"`
+	ID              int64        `json:"id"`
+	Name            string       `json:"name"`
+	InspectionName  string       `json:"inspection_name"`
+	Group           int64        `json:"group"`
+	GroupName       string       `json:"group_name"`
+	ProjectID       int64        `json:"project_id"`
+	EnvironmentID   int64        `json:"environment_id"`
+	ProjectName     string       `json:"project_name"`
+	EnvironmentName string       `json:"environment_name"`
+	Groups          interface{}  `json:"groups"`
+	Concurrency     uint32       `json:"concurrency"`
+	TimeoutSeconds  uint32       `json:"timeout_seconds"`
+	CronExpression  string       `json:"cron_expression"`
+	NextRunTime     sql.NullTime `json:"next_run_time"`
+	LastRunTime     sql.NullTime `json:"last_run_time"`
+	Enabled         bool         `json:"enabled"`
+	CreateTime      time.Time    `json:"create_time"`
+	UpdateTime      time.Time    `json:"update_time"`
 }
 
 func (q *Queries) GetInspectionTask(ctx context.Context, id int64) (GetInspectionTaskRow, error) {
@@ -966,6 +1069,10 @@ func (q *Queries) GetInspectionTask(ctx context.Context, id int64) (GetInspectio
 		&i.InspectionName,
 		&i.Group,
 		&i.GroupName,
+		&i.ProjectID,
+		&i.EnvironmentID,
+		&i.ProjectName,
+		&i.EnvironmentName,
 		&i.Groups,
 		&i.Concurrency,
 		&i.TimeoutSeconds,
@@ -980,7 +1087,7 @@ func (q *Queries) GetInspectionTask(ctx context.Context, id int64) (GetInspectio
 }
 
 const getInspectionTaskRunState = `-- name: GetInspectionTaskRunState :one
-SELECT id, name, concurrency, timeout_seconds, enabled FROM inspection_task WHERE id = ?
+SELECT id, name, concurrency, timeout_seconds, enabled, project_id, environment_id FROM inspection_task WHERE id = ?
 `
 
 type GetInspectionTaskRunStateRow struct {
@@ -989,6 +1096,8 @@ type GetInspectionTaskRunStateRow struct {
 	Concurrency    uint32 `json:"concurrency"`
 	TimeoutSeconds uint32 `json:"timeout_seconds"`
 	Enabled        bool   `json:"enabled"`
+	ProjectID      int64  `json:"project_id"`
+	EnvironmentID  int64  `json:"environment_id"`
 }
 
 func (q *Queries) GetInspectionTaskRunState(ctx context.Context, id int64) (GetInspectionTaskRunStateRow, error) {
@@ -1000,13 +1109,15 @@ func (q *Queries) GetInspectionTaskRunState(ctx context.Context, id int64) (GetI
 		&i.Concurrency,
 		&i.TimeoutSeconds,
 		&i.Enabled,
+		&i.ProjectID,
+		&i.EnvironmentID,
 	)
 	return i, err
 }
 
 const getInspectionTaskState = `-- name: GetInspectionTaskState :one
-SELECT name, inspection_name, group_id, concurrency, timeout_seconds, cron_expression, enabled
-FROM inspection_task WHERE id = ?
+SELECT name, inspection_name, group_id, concurrency, timeout_seconds, cron_expression, enabled, project_id, environment_id
+FROM inspection_task WHERE id = ? FOR UPDATE
 `
 
 type GetInspectionTaskStateRow struct {
@@ -1017,6 +1128,8 @@ type GetInspectionTaskStateRow struct {
 	TimeoutSeconds uint32 `json:"timeout_seconds"`
 	CronExpression string `json:"cron_expression"`
 	Enabled        bool   `json:"enabled"`
+	ProjectID      int64  `json:"project_id"`
+	EnvironmentID  int64  `json:"environment_id"`
 }
 
 func (q *Queries) GetInspectionTaskState(ctx context.Context, id int64) (GetInspectionTaskStateRow, error) {
@@ -1030,6 +1143,8 @@ func (q *Queries) GetInspectionTaskState(ctx context.Context, id int64) (GetInsp
 		&i.TimeoutSeconds,
 		&i.CronExpression,
 		&i.Enabled,
+		&i.ProjectID,
+		&i.EnvironmentID,
 	)
 	return i, err
 }
@@ -1259,6 +1374,38 @@ func (q *Queries) ListHostGroupTreeNodes(ctx context.Context) ([]ListHostGroupTr
 	return items, nil
 }
 
+const listInspectionApplicationPasswordOptions = `-- name: ListInspectionApplicationPasswordOptions :many
+SELECT id, COALESCE(name, '') AS name FROM assets_credential WHERE auth_type = 3 ORDER BY name, id
+`
+
+type ListInspectionApplicationPasswordOptionsRow struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+func (q *Queries) ListInspectionApplicationPasswordOptions(ctx context.Context) ([]ListInspectionApplicationPasswordOptionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listInspectionApplicationPasswordOptions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListInspectionApplicationPasswordOptionsRow{}
+	for rows.Next() {
+		var i ListInspectionApplicationPasswordOptionsRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listInspectionChecksByGroup = `-- name: ListInspectionChecksByGroup :many
 SELECT id, name, config, severity, enabled, ` + "`" + `order` + "`" + `
 FROM inspection_check WHERE group_id = ? ORDER BY ` + "`" + `order` + "`" + `, id
@@ -1290,6 +1437,41 @@ func (q *Queries) ListInspectionChecksByGroup(ctx context.Context, groupID int64
 			&i.Enabled,
 			&i.Order,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listInspectionCredentialReviewChecks = `-- name: ListInspectionCredentialReviewChecks :many
+SELECT id, name, config FROM inspection_check
+WHERE group_id = ? AND enabled = TRUE
+ORDER BY ` + "`" + `order` + "`" + `, id
+`
+
+type ListInspectionCredentialReviewChecksRow struct {
+	ID     int64           `json:"id"`
+	Name   string          `json:"name"`
+	Config json.RawMessage `json:"config"`
+}
+
+func (q *Queries) ListInspectionCredentialReviewChecks(ctx context.Context, groupID int64) ([]ListInspectionCredentialReviewChecksRow, error) {
+	rows, err := q.db.QueryContext(ctx, listInspectionCredentialReviewChecks, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListInspectionCredentialReviewChecksRow{}
+	for rows.Next() {
+		var i ListInspectionCredentialReviewChecksRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.Config); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1392,7 +1574,7 @@ func (q *Queries) ListInspectionExecutions(ctx context.Context, arg ListInspecti
 
 const listInspectionGroups = `-- name: ListInspectionGroups :many
 SELECT g.id, g.name, g.description, g.enabled, g.category, COALESCE(g.params,'[]') AS params,
-       g.application_id AS ` + "`" + `application` + "`" + `, COALESCE(a.name,'') AS application_name,
+       g.shared_env, g.application_id AS ` + "`" + `application` + "`" + `, COALESCE(a.name,'') AS application_name,
        g.create_time, g.update_time
 FROM inspection_group g
 LEFT JOIN assets_application a ON a.id = g.application_id
@@ -1414,6 +1596,7 @@ type ListInspectionGroupsRow struct {
 	Enabled         bool            `json:"enabled"`
 	Category        string          `json:"category"`
 	Params          json.RawMessage `json:"params"`
+	SharedEnv       json.RawMessage `json:"shared_env"`
 	Application     sql.NullInt64   `json:"application"`
 	ApplicationName string          `json:"application_name"`
 	CreateTime      time.Time       `json:"create_time"`
@@ -1442,6 +1625,7 @@ func (q *Queries) ListInspectionGroups(ctx context.Context, arg ListInspectionGr
 			&i.Enabled,
 			&i.Category,
 			&i.Params,
+			&i.SharedEnv,
 			&i.Application,
 			&i.ApplicationName,
 			&i.CreateTime,
@@ -1462,6 +1646,7 @@ func (q *Queries) ListInspectionGroups(ctx context.Context, arg ListInspectionGr
 
 const listInspectionResultsByExecution = `-- name: ListInspectionResultsByExecution :many
 SELECT r.id, r.target_id, r.check_key, r.check_type, r.name, r.status, r.severity, r.group_id, r.group_name,
+       r.binding_id,
        COALESCE(r.expected_value, 'null') AS expected_value,
        COALESCE(r.actual_value, 'null') AS actual_value, r.message
 FROM inspection_result r
@@ -1480,6 +1665,7 @@ type ListInspectionResultsByExecutionRow struct {
 	Severity      string          `json:"severity"`
 	GroupID       sql.NullInt64   `json:"group_id"`
 	GroupName     string          `json:"group_name"`
+	BindingID     sql.NullInt64   `json:"binding_id"`
 	ExpectedValue json.RawMessage `json:"expected_value"`
 	ActualValue   json.RawMessage `json:"actual_value"`
 	Message       string          `json:"message"`
@@ -1504,6 +1690,7 @@ func (q *Queries) ListInspectionResultsByExecution(ctx context.Context, executio
 			&i.Severity,
 			&i.GroupID,
 			&i.GroupName,
+			&i.BindingID,
 			&i.ExpectedValue,
 			&i.ActualValue,
 			&i.Message,
@@ -1523,6 +1710,7 @@ func (q *Queries) ListInspectionResultsByExecution(ctx context.Context, executio
 
 const listInspectionResultsByTarget = `-- name: ListInspectionResultsByTarget :many
 SELECT id, check_key, check_type, name, status, severity, group_id, group_name,
+       binding_id,
        COALESCE(expected_value, 'null') AS expected_value,
        COALESCE(actual_value, 'null') AS actual_value, message
 FROM inspection_result WHERE target_id = ? ORDER BY id
@@ -1537,6 +1725,7 @@ type ListInspectionResultsByTargetRow struct {
 	Severity      string          `json:"severity"`
 	GroupID       sql.NullInt64   `json:"group_id"`
 	GroupName     string          `json:"group_name"`
+	BindingID     sql.NullInt64   `json:"binding_id"`
 	ExpectedValue json.RawMessage `json:"expected_value"`
 	ActualValue   json.RawMessage `json:"actual_value"`
 	Message       string          `json:"message"`
@@ -1561,6 +1750,7 @@ func (q *Queries) ListInspectionResultsByTarget(ctx context.Context, targetID in
 			&i.Severity,
 			&i.GroupID,
 			&i.GroupName,
+			&i.BindingID,
 			&i.ExpectedValue,
 			&i.ActualValue,
 			&i.Message,
@@ -1641,18 +1831,20 @@ func (q *Queries) ListInspectionTargetExecutions(ctx context.Context, executionI
 }
 
 const listInspectionTaskBindings = `-- name: ListInspectionTaskBindings :many
-SELECT tg.group_id, g.name AS group_name, g.category, g.enabled, COALESCE(g.params,'[]') AS params,
-       tg.mount_type, tg.project_id, tg.environment_id, tg.business_system_id, tg.instance_mode, tg.service_id, tg.param_values
+SELECT tg.id AS binding_id, tg.group_id, g.name AS group_name, g.category, g.application_id, g.enabled, COALESCE(g.params,'[]') AS params,
+       tg.mount_type, tg.project_id, tg.environment_id, tg.business_system_id, tg.instance_mode, tg.service_id, tg.param_values, g.shared_env
 FROM inspection_task_group tg
 JOIN inspection_group g ON g.id = tg.group_id
 WHERE tg.task_id = ?
-ORDER BY tg.id
+ORDER BY tg.binding_order, tg.id
 `
 
 type ListInspectionTaskBindingsRow struct {
+	BindingID        int64           `json:"binding_id"`
 	GroupID          int64           `json:"group_id"`
 	GroupName        string          `json:"group_name"`
 	Category         string          `json:"category"`
+	ApplicationID    sql.NullInt64   `json:"application_id"`
 	Enabled          bool            `json:"enabled"`
 	Params           json.RawMessage `json:"params"`
 	MountType        string          `json:"mount_type"`
@@ -1662,6 +1854,7 @@ type ListInspectionTaskBindingsRow struct {
 	InstanceMode     sql.NullString  `json:"instance_mode"`
 	ServiceID        sql.NullInt64   `json:"service_id"`
 	ParamValues      json.RawMessage `json:"param_values"`
+	SharedEnv        json.RawMessage `json:"shared_env"`
 }
 
 func (q *Queries) ListInspectionTaskBindings(ctx context.Context, taskID int64) ([]ListInspectionTaskBindingsRow, error) {
@@ -1674,9 +1867,11 @@ func (q *Queries) ListInspectionTaskBindings(ctx context.Context, taskID int64) 
 	for rows.Next() {
 		var i ListInspectionTaskBindingsRow
 		if err := rows.Scan(
+			&i.BindingID,
 			&i.GroupID,
 			&i.GroupName,
 			&i.Category,
+			&i.ApplicationID,
 			&i.Enabled,
 			&i.Params,
 			&i.MountType,
@@ -1686,6 +1881,7 @@ func (q *Queries) ListInspectionTaskBindings(ctx context.Context, taskID int64) 
 			&i.InstanceMode,
 			&i.ServiceID,
 			&i.ParamValues,
+			&i.SharedEnv,
 		); err != nil {
 			return nil, err
 		}
@@ -1701,7 +1897,7 @@ func (q *Queries) ListInspectionTaskBindings(ctx context.Context, taskID int64) 
 }
 
 const listInspectionTaskGroupIDs = `-- name: ListInspectionTaskGroupIDs :many
-SELECT group_id FROM inspection_task_group WHERE task_id = ? ORDER BY id
+SELECT group_id FROM inspection_task_group WHERE task_id = ? ORDER BY binding_order, id
 `
 
 func (q *Queries) ListInspectionTaskGroupIDs(ctx context.Context, taskID int64) ([]int64, error) {
@@ -1729,17 +1925,28 @@ func (q *Queries) ListInspectionTaskGroupIDs(ctx context.Context, taskID int64) 
 
 const listInspectionTasksTyped = `-- name: ListInspectionTasksTyped :many
 SELECT t.id, t.name, t.inspection_name, t.group_id AS ` + "`" + `group` + "`" + `, g.name AS group_name,
-       (SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT('id', tg2.group_id, 'name', g2.name, 'category', g2.category,
-              'mount_type', tg2.mount_type, 'project_id', tg2.project_id, 'environment_id', tg2.environment_id,
+       t.project_id, t.environment_id, COALESCE(tp.name,'') AS project_name, COALESCE(te.name,'') AS environment_name,
+       (SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT('id', tg2.group_id, 'binding_id', tg2.id, 'name', g2.name, 'category', g2.category, 'application_id', g2.application_id,
+              'binding_order', tg2.binding_order, 'mount_type', tg2.mount_type, 'project_id', tg2.project_id, 'environment_id', tg2.environment_id,
               'business_system_id', tg2.business_system_id, 'instance_mode', tg2.instance_mode,
-              'service_id', tg2.service_id, 'params', COALESCE(g2.params,'[]'), 'param_values', COALESCE(tg2.param_values,'{}'))), JSON_ARRAY())
+              'service_id', tg2.service_id, 'project_name', bp.name, 'business_system_name', bs.name,
+              'environment_name', be.name, 'shared_env', g2.shared_env, 'params', COALESCE(g2.params,'[]'), 'param_values', COALESCE(tg2.param_values,'{}'))), JSON_ARRAY())
         FROM inspection_task_group tg2 JOIN inspection_group g2 ON g2.id = tg2.group_id
+        LEFT JOIN assets_application_service svc ON svc.id = tg2.service_id
+        LEFT JOIN assets_business_system bs ON bs.id = COALESCE(svc.business_system_id, tg2.business_system_id)
+        LEFT JOIN assets_project bp ON bp.id = COALESCE(bs.project_id, tg2.project_id)
+        LEFT JOIN assets_business_environment be ON be.id = CASE WHEN tg2.mount_type = 'service' THEN svc.environment_id ELSE tg2.environment_id END
         WHERE tg2.task_id = t.id) AS ` + "`" + `groups` + "`" + `,
        t.concurrency, t.timeout_seconds, t.cron_expression, t.next_run_time,
        t.last_run_time, t.enabled, t.create_time, t.update_time
 FROM inspection_task t
 JOIN inspection_group g ON g.id = t.group_id
-WHERE (t.name LIKE ? OR g.name LIKE ? OR ? IS NULL)
+LEFT JOIN assets_project tp ON tp.id = t.project_id
+LEFT JOIN assets_business_environment te ON te.id = t.environment_id
+WHERE (t.name LIKE ? OR ? IS NULL OR EXISTS (
+    SELECT 1 FROM inspection_task_group tg JOIN inspection_group sg ON sg.id = tg.group_id
+    WHERE tg.task_id = t.id AND sg.name LIKE ?
+))
 ORDER BY t.id DESC
 LIMIT ? OFFSET ?
 `
@@ -1751,20 +1958,24 @@ type ListInspectionTasksTypedParams struct {
 }
 
 type ListInspectionTasksTypedRow struct {
-	ID             int64        `json:"id"`
-	Name           string       `json:"name"`
-	InspectionName string       `json:"inspection_name"`
-	Group          int64        `json:"group"`
-	GroupName      string       `json:"group_name"`
-	Groups         interface{}  `json:"groups"`
-	Concurrency    uint32       `json:"concurrency"`
-	TimeoutSeconds uint32       `json:"timeout_seconds"`
-	CronExpression string       `json:"cron_expression"`
-	NextRunTime    sql.NullTime `json:"next_run_time"`
-	LastRunTime    sql.NullTime `json:"last_run_time"`
-	Enabled        bool         `json:"enabled"`
-	CreateTime     time.Time    `json:"create_time"`
-	UpdateTime     time.Time    `json:"update_time"`
+	ID              int64        `json:"id"`
+	Name            string       `json:"name"`
+	InspectionName  string       `json:"inspection_name"`
+	Group           int64        `json:"group"`
+	GroupName       string       `json:"group_name"`
+	ProjectID       int64        `json:"project_id"`
+	EnvironmentID   int64        `json:"environment_id"`
+	ProjectName     string       `json:"project_name"`
+	EnvironmentName string       `json:"environment_name"`
+	Groups          interface{}  `json:"groups"`
+	Concurrency     uint32       `json:"concurrency"`
+	TimeoutSeconds  uint32       `json:"timeout_seconds"`
+	CronExpression  string       `json:"cron_expression"`
+	NextRunTime     sql.NullTime `json:"next_run_time"`
+	LastRunTime     sql.NullTime `json:"last_run_time"`
+	Enabled         bool         `json:"enabled"`
+	CreateTime      time.Time    `json:"create_time"`
+	UpdateTime      time.Time    `json:"update_time"`
 }
 
 func (q *Queries) ListInspectionTasksTyped(ctx context.Context, arg ListInspectionTasksTypedParams) ([]ListInspectionTasksTypedRow, error) {
@@ -1788,6 +1999,10 @@ func (q *Queries) ListInspectionTasksTyped(ctx context.Context, arg ListInspecti
 			&i.InspectionName,
 			&i.Group,
 			&i.GroupName,
+			&i.ProjectID,
+			&i.EnvironmentID,
+			&i.ProjectName,
+			&i.EnvironmentName,
 			&i.Groups,
 			&i.Concurrency,
 			&i.TimeoutSeconds,
@@ -1814,7 +2029,7 @@ func (q *Queries) ListInspectionTasksTyped(ctx context.Context, arg ListInspecti
 const listMountBusinessInstances = `-- name: ListMountBusinessInstances :many
 SELECT d.id AS deployment_id, d.host_id, h.id AS host_id2, COALESCE(h.instance_name,'') AS host_name,
        COALESCE(h.ip,'') AS ip, h.agent_online,
-       s.id AS service_id, s.name AS service_name, COALESCE(d.instance_name,'') AS instance_name,
+       s.id AS service_id, s.application_id, s.name AS service_name, COALESCE(d.instance_name,'') AS instance_name,
        t.app_home, t.run_user, t.work_directory, v.version, s.macro_values, t.macro_definitions
 FROM assets_application_service s
 JOIN assets_application_service_deployment l ON l.service_id = s.id AND l.enabled = TRUE
@@ -1840,6 +2055,7 @@ type ListMountBusinessInstancesRow struct {
 	Ip               string          `json:"ip"`
 	AgentOnline      bool            `json:"agent_online"`
 	ServiceID        int64           `json:"service_id"`
+	ApplicationID    int64           `json:"application_id"`
 	ServiceName      string          `json:"service_name"`
 	InstanceName     string          `json:"instance_name"`
 	AppHome          string          `json:"app_home"`
@@ -1868,6 +2084,7 @@ func (q *Queries) ListMountBusinessInstances(ctx context.Context, arg ListMountB
 			&i.Ip,
 			&i.AgentOnline,
 			&i.ServiceID,
+			&i.ApplicationID,
 			&i.ServiceName,
 			&i.InstanceName,
 			&i.AppHome,
@@ -1995,7 +2212,7 @@ func (q *Queries) ListMountProjectHosts(ctx context.Context, projectID sql.NullI
 const listMountServiceInstances = `-- name: ListMountServiceInstances :many
 SELECT d.id AS deployment_id, d.host_id, h.id AS host_id2, COALESCE(h.instance_name,'') AS host_name,
        COALESCE(h.ip,'') AS ip, h.agent_online,
-       s.id AS service_id, s.name AS service_name, COALESCE(d.instance_name,'') AS instance_name,
+       s.id AS service_id, s.application_id, s.name AS service_name, COALESCE(d.instance_name,'') AS instance_name,
        t.app_home, t.run_user, t.work_directory, v.version, s.macro_values, t.macro_definitions
 FROM assets_application_service s
 JOIN assets_application_service_deployment l ON l.service_id = s.id AND l.enabled = TRUE
@@ -2015,6 +2232,7 @@ type ListMountServiceInstancesRow struct {
 	Ip               string          `json:"ip"`
 	AgentOnline      bool            `json:"agent_online"`
 	ServiceID        int64           `json:"service_id"`
+	ApplicationID    int64           `json:"application_id"`
 	ServiceName      string          `json:"service_name"`
 	InstanceName     string          `json:"instance_name"`
 	AppHome          string          `json:"app_home"`
@@ -2043,6 +2261,7 @@ func (q *Queries) ListMountServiceInstances(ctx context.Context, serviceID int64
 			&i.Ip,
 			&i.AgentOnline,
 			&i.ServiceID,
+			&i.ApplicationID,
 			&i.ServiceName,
 			&i.InstanceName,
 			&i.AppHome,
@@ -2098,6 +2317,23 @@ func (q *Queries) ListRecoverableInspectionDispatches(ctx context.Context) ([]Li
 	return items, nil
 }
 
+const lockInspectionBindingCredentialGrant = `-- name: LockInspectionBindingCredentialGrant :one
+SELECT COALESCE(credential_grant, '{}') AS credential_grant FROM inspection_task_group
+WHERE task_id = ? AND id = ? FOR UPDATE
+`
+
+type LockInspectionBindingCredentialGrantParams struct {
+	TaskID    int64 `json:"task_id"`
+	BindingID int64 `json:"binding_id"`
+}
+
+func (q *Queries) LockInspectionBindingCredentialGrant(ctx context.Context, arg LockInspectionBindingCredentialGrantParams) (json.RawMessage, error) {
+	row := q.db.QueryRowContext(ctx, lockInspectionBindingCredentialGrant, arg.TaskID, arg.BindingID)
+	var credential_grant json.RawMessage
+	err := row.Scan(&credential_grant)
+	return credential_grant, err
+}
+
 const markInspectionExecutionRunning = `-- name: MarkInspectionExecutionRunning :execrows
 UPDATE inspection_execution
 SET status = 'running', start_time = ?, update_time = ?
@@ -2142,6 +2378,25 @@ UPDATE inspection_execution SET status = 'pending' WHERE id = ? AND status = 'ru
 func (q *Queries) ResetInspectionDispatch(ctx context.Context, id int64) error {
 	_, err := q.db.ExecContext(ctx, resetInspectionDispatch, id)
 	return err
+}
+
+const setInspectionBindingCredentialGrant = `-- name: SetInspectionBindingCredentialGrant :execrows
+UPDATE inspection_task_group SET credential_grant = ?
+WHERE task_id = ? AND id = ?
+`
+
+type SetInspectionBindingCredentialGrantParams struct {
+	CredentialGrant json.RawMessage `json:"credential_grant"`
+	TaskID          int64           `json:"task_id"`
+	BindingID       int64           `json:"binding_id"`
+}
+
+func (q *Queries) SetInspectionBindingCredentialGrant(ctx context.Context, arg SetInspectionBindingCredentialGrantParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setInspectionBindingCredentialGrant, arg.CredentialGrant, arg.TaskID, arg.BindingID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const skipInspectionTarget = `-- name: SkipInspectionTarget :exec
@@ -2198,10 +2453,34 @@ func (q *Queries) TouchInspectionTaskLastRun(ctx context.Context, arg TouchInspe
 	return err
 }
 
+const updateInspectionBindingSettings = `-- name: UpdateInspectionBindingSettings :exec
+UPDATE inspection_task_group SET binding_order = ?, instance_mode = ?,
+    param_values = ? WHERE task_id = ? AND id = ?
+`
+
+type UpdateInspectionBindingSettingsParams struct {
+	BindingOrder int32           `json:"binding_order"`
+	InstanceMode sql.NullString  `json:"instance_mode"`
+	ParamValues  json.RawMessage `json:"param_values"`
+	TaskID       int64           `json:"task_id"`
+	BindingID    int64           `json:"binding_id"`
+}
+
+func (q *Queries) UpdateInspectionBindingSettings(ctx context.Context, arg UpdateInspectionBindingSettingsParams) error {
+	_, err := q.db.ExecContext(ctx, updateInspectionBindingSettings,
+		arg.BindingOrder,
+		arg.InstanceMode,
+		arg.ParamValues,
+		arg.TaskID,
+		arg.BindingID,
+	)
+	return err
+}
+
 const updateInspectionGroup = `-- name: UpdateInspectionGroup :execrows
 UPDATE inspection_group
 SET name = ?, description = ?, enabled = ?,
-    category = ?, application_id = ?, params = ?,
+    category = ?, application_id = ?, params = ?, shared_env = ?,
     update_time = ?
 WHERE id = ?
 `
@@ -2213,6 +2492,7 @@ type UpdateInspectionGroupParams struct {
 	Category      string          `json:"category"`
 	ApplicationID sql.NullInt64   `json:"application_id"`
 	Params        json.RawMessage `json:"params"`
+	SharedEnv     json.RawMessage `json:"shared_env"`
 	UpdateTime    time.Time       `json:"update_time"`
 	ID            int64           `json:"id"`
 }
@@ -2225,6 +2505,7 @@ func (q *Queries) UpdateInspectionGroup(ctx context.Context, arg UpdateInspectio
 		arg.Category,
 		arg.ApplicationID,
 		arg.Params,
+		arg.SharedEnv,
 		arg.UpdateTime,
 		arg.ID,
 	)
@@ -2239,7 +2520,8 @@ UPDATE inspection_task
 SET name = ?, inspection_name = ?, group_id = ?,
     concurrency = ?, timeout_seconds = ?,
     cron_expression = ?, next_run_time = ?,
-    enabled = ?, update_time = ?
+    enabled = ?, update_time = ?,
+    project_id = ?, environment_id = ?
 WHERE id = ?
 `
 
@@ -2253,6 +2535,8 @@ type UpdateInspectionTaskParams struct {
 	NextRunTime    sql.NullTime `json:"next_run_time"`
 	Enabled        bool         `json:"enabled"`
 	UpdateTime     time.Time    `json:"update_time"`
+	ProjectID      int64        `json:"project_id"`
+	EnvironmentID  int64        `json:"environment_id"`
 	ID             int64        `json:"id"`
 }
 
@@ -2267,6 +2551,8 @@ func (q *Queries) UpdateInspectionTask(ctx context.Context, arg UpdateInspection
 		arg.NextRunTime,
 		arg.Enabled,
 		arg.UpdateTime,
+		arg.ProjectID,
+		arg.EnvironmentID,
 		arg.ID,
 	)
 	if err != nil {

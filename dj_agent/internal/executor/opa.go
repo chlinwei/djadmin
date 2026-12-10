@@ -38,6 +38,21 @@ var opaReservedInputKeys = map[string]bool{"host": true, "vars": true}
 
 // opaInputRefPattern 匹配策略里对 input.<key> 的引用（取首段 key）。
 var opaInputRefPattern = regexp.MustCompile(`input\.([A-Za-z_][A-Za-z0-9_]*)`)
+var opaEnvNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// Receive overrides after the target user's login shell, without putting values in argv or a script.
+const opaEnvironmentLauncher = `
+entries=()
+for ((i = 0; i < $2; i++)); do
+	if ! IFS= read -r -d '' entry; then
+		printf '%s\n' 'Incomplete command environment' >&2
+		exit 1
+	fi
+	entries+=("$entry")
+done
+export "${entries[@]}" || exit 1
+exec /bin/sh "$1" </dev/null
+`
 
 // opaMissingInputKeys 返回策略引用了但采集列表里没有的 input key（剥离注释后扫描）。
 func opaMissingInputKeys(policy string, collected map[string]bool) []string {
@@ -227,9 +242,38 @@ func opaCollect(ctx context.Context, workDir string, input map[string]any, comma
 			return scriptErr
 		}
 		var stdout, stderr strings.Builder
-		// root 直接执行，非 root 走 su -l 登录 shell（与 goss 相同的环境语义）；
-		// su -c 只携带纯脚本路径，不含任何用户命令字符，两层引号问题不复存在。
-		command := opaRunUserCommand(ctx, "/bin/sh "+scriptPath, runUser)
+		commandText := "/bin/sh " + scriptPath
+		var environment strings.Builder
+		if rawEnv, exists := item["env"]; exists {
+			env, ok := rawEnv.(map[string]any)
+			if !ok {
+				return fmt.Errorf("采集 %q 的 env 必须是对象", key)
+			}
+			if len(env) != 0 {
+				for name, rawValue := range env {
+					value, ok := rawValue.(string)
+					if !opaEnvNamePattern.MatchString(name) || !ok || strings.ContainsRune(value, 0) {
+						return fmt.Errorf("采集 %q 的环境变量名称或值无效", key)
+					}
+					environment.WriteString(name + "=" + value + "\x00")
+				}
+				if os.Geteuid() != 0 {
+					target, lookupErr := user.Lookup(runUser)
+					if lookupErr != nil || target.Uid != strconv.Itoa(os.Geteuid()) {
+						return fmt.Errorf("采集 %q 要求 Agent 以 root 或目标用户 %q 运行", key, runUser)
+					}
+				}
+				launcher, launchErr := writeCommandScript(key, opaEnvironmentLauncher)
+				if launchErr != nil {
+					return launchErr
+				}
+				commandText = fmt.Sprintf("/usr/bin/env -u BASH_ENV /bin/bash %s %s %d", launcher, scriptPath, len(env))
+			}
+		}
+		command := opaRunUserCommand(ctx, commandText, runUser)
+		if environment.Len() > 0 {
+			command.Stdin = strings.NewReader(environment.String())
+		}
 		command.Stdout = &stdout
 		command.Stderr = &stderr
 		runErr := command.Run()
@@ -345,7 +389,7 @@ func opaParsedOutput(source, output string, exitCode int, parse string) map[stri
 }
 
 // opaRunUserCommand 执行采集脚本命令：root 直接执行，非 root 走 su -l 登录 shell。
-// commandText 是 "/bin/sh /path/collect-N.sh" 形式的纯脚本调用（无用户命令字符）。
+// commandText 只包含 Agent 生成的脚本调用，不包含用户命令或配置值。
 func opaRunUserCommand(ctx context.Context, commandText, runUser string) *exec.Cmd {
 	target, err := user.Lookup(runUser)
 	if err == nil {

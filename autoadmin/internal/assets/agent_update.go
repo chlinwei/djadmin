@@ -99,6 +99,10 @@ func (handler *Handler) AgentInstall(context *gin.Context) {
 			response.BusinessError(context, 400, "SSH 凭证不存在", nil)
 			return
 		}
+		if !isSSHCredential(row.AuthType) {
+			response.BusinessError(context, 400, "Agent 安装只支持 SSH 凭证", nil)
+			return
+		}
 		credential = row
 	}
 

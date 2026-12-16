@@ -17,6 +17,25 @@ vi.mock('@/api/assets/credential', () => ({
 const dialog = { props: ['open', 'item_id', 'readOnly'], emits: ['update:open'], template: '<div />' }
 
 describe('凭证列表入口', () => {
+  it('应用密码的用户名显示不适用，SSH 用户名仅在有值时显示图标', async () => {
+    getCredentailList.mockResolvedValueOnce({
+      data: { code: 200, data: { results: [
+        { id: 1, name: '应用密码', auth_type: 3, password: '******', username: '' },
+        { id: 2, name: 'SSH', auth_type: 1, password: '******', username: 'root' },
+        { id: 3, name: 'SSH 无用户', auth_type: 1, password: '******', username: '' },
+      ], count: 3 } },
+    })
+    const wrapper = mount(CredentialPage, {
+      global: { plugins: [Antd], directives: { permission: () => {} }, stubs: { Dialog: dialog, FontAwesomeIcon: true } },
+    })
+    try {
+      await flushPromises()
+      const usernameCells = wrapper.findAll('tbody tr.ant-table-row').map(row => row.findAll('td')[2])
+      expect(usernameCells.map(cell => cell.text())).toEqual(['不适用', 'root', '-'])
+      expect(usernameCells.map(cell => cell.find('font-awesome-icon-stub').exists())).toEqual([false, true, false])
+    } finally { wrapper.unmount() }
+  })
+
   it('首个请求使用路由关键词；新搜索回到第一页并保留分页大小和排序', async () => {
     getCredentailList.mockClear()
     const wrapper = mount(CredentialPage, {

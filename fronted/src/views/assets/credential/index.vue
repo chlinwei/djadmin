@@ -73,10 +73,11 @@
                         </span>
                     </template>
                     <template v-else-if="column.key === 'username'">
-                        <span>
-                        <FontAwesomeIcon v-if="record.password || record.private_key" :icon="['fas', 'fa-user']" />&nbsp; 
-                        {{ record.username }}
+                        <span v-if="record.auth_type === 3">不适用</span>
+                        <span v-else-if="record.username">
+                            <FontAwesomeIcon :icon="['fas', 'fa-user']" />&nbsp;{{ record.username }}
                         </span>
+                        <span v-else>-</span>
                     </template>
                     <template v-else-if="column.key === 'auth_type'">
                         <span> <FontAwesomeIcon v-if="record.password || record.private_key" :icon="['fas', 'fa-lock']" />&nbsp; {{ AUTH_TYPE_MAP[record.auth_type] }}</span>

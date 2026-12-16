@@ -53,6 +53,8 @@ Vue 3.5.13 存在 [Teleport 热更新缺陷 #12816](https://github.com/vuejs/cor
 应区分路由缓存名不匹配、弹层锚点生命周期冲突和 Vue 热更新缺陷，不能仅凭 `__vnode` 或
 `insertBefore` 错误归因于 `KeepAlive` 或 `getPopupContainer`。
 
+`util/popupContainer.js` 的 `resolvePopupContainerByContext` 在 Modal 内默认将下拉弹层挂载到 `.ant-modal-content` 而非 `.ant-modal-wrap`：`.ant-modal-wrap` 下 `.ant-modal` 是 `Transition` 的直接子节点，若将 `a-select` 的 `Teleport` 容器追加为 `.ant-modal` 的相邻兄弟，`destroyOnClose` 关闭卸载时子组件会移除该容器，导致 Vue `patch` 预先取到的插入锚点失效并抛出 `insertBefore` 异常（完整复盘见 [BUG_MODAL_SELECT_INSERTBEFORE.md](../plans/BUG_MODAL_SELECT_INSERTBEFORE.md)）。
+
 ## 与虚拟滚动（rc-virtual-list）的冲突（2026-09-21）
 
 被 KeepAlive 缓存的页面里，ant-design-vue 4.2.6 的虚拟滚动组件（`a-tree` / `a-select` /

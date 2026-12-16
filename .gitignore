@@ -15,6 +15,9 @@ dj_agent/bin/dj-agent
 
 autoadmin/bin/
 autoadmin/bin/autoadmin
+autoadmin-mcp/bin/
+autoadmin-mcp/autoadmin-mcp
+autoadmin-mcp/djadmin-mcp
 # 监控安装包缓存
 autoadmin/media/monitor_packages/
 /autoadmin/vmalert/

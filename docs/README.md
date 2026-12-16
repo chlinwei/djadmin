@@ -52,6 +52,7 @@ flowchart LR
 - [项目与进程边界](overview/PROJECT_CONTEXT.md)、[开发与 API 约定](architecture/CONVENTIONS.md)、[SQL 设计](architecture/SQL_DESIGN.md)。
 - 构建与运行：[后端](../autoadmin/README.md)、[前端](../fronted/README.md)、[Agent](../dj_agent/README.md)。
 - 部署：[后端](../autoadmin/deploy/README.md)、[Agent](../dj_agent/deploy/README.md)。
+- AI 工具：[autoadmin MCP 只读适配服务](architecture/AUTOADMIN_MCP.md)。
 
 **维护要求：** 功能变更必须同步模块说明和流程图；不将未上线设计、旧实现说明或临时修复记录混入模块手册。
 仓库保留的计划与历史仅用于追溯，不随系统阅读目录发布。

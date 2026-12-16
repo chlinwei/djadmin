@@ -5,6 +5,7 @@ import { canViewLinuxLogin, linuxLoginPath } from '@/util/linuxLoginPermissions'
 import { canViewHostAuditEvents, hostAuditArchiveRoute, hostAuditEventsRoute, ruleAuditEventsRoute } from '@/views/security/linux-audit/eventRoute'
 import { serviceTreeAbnormalRoute } from '@/views/assets/service-tree/navigation'
 import { canViewAbnormalInstances } from '@/views/assets/service-tree/configPermissions'
+import { checkPermission } from '@/directives/permission/permission'
 // 菜单动态入口不包含测试文件，避免组件测试及 Vitest 被打入生产懒加载包。
 export const modules = import.meta.glob(["../views/**", "!../views/**/*.{spec,test}.{js,ts}"]);
 
@@ -284,6 +285,16 @@ export const staticRouterMap = [
                 name: '环境管理',
                 component: () => import('../views/assets/environments/index.vue'),
                 alias: ['/assets/environments/index'],
+            },
+            {
+                path: '/assets/applications/:applicationId([1-9]\\d*)/deployment-templates',
+                name: '部署模板管理',
+                component: () => import('../views/assets/application/components/TemplateManager.vue'),
+                props: (route) => ({ applicationId: Number(route.params.applicationId) }),
+                beforeEnter: () => {
+                    if (!getToken()) return { path: '/login' }
+                    return checkPermission('assets:applications:view') || { path: '/index' }
+                },
             },
             {
                 path: '/assets/credentials',

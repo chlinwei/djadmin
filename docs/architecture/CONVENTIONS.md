@@ -250,7 +250,7 @@ HTTP 状态沿用项目约定；未知内部错误记录服务端日志，响应
 | [项目列表](../../fronted/src/views/assets/projects/index.vue) | 行内启停 |
 | [环境列表](../../fronted/src/views/assets/environments/index.vue) | 行内启停 |
 | [应用工作区](../../fronted/src/views/assets/application/components/ApplicationWorkspace.vue) | 项目、应用及自定义模型行内启停；内置模型只读 |
-| [部署模板管理](../../fronted/src/views/assets/application/components/TemplateManagerDialog.vue) | 行内启停，通知上层刷新 |
+| [部署模板管理](../../fronted/src/views/assets/application/components/TemplateManager.vue) | 行内启停，更新当前行 |
 | [版本管理](../../fronted/src/views/assets/application/components/VersionDialog.vue) | 行内启停，通知上层刷新 |
 | [服务树节点](../../fronted/src/views/assets/service-tree/ServiceTreeNodeContent.vue) | 业务系统、逻辑服务启停，保持导航与运行状态分离 |
 | [交互类型管理](../../fronted/src/views/assets/service-tree/ServiceDependencyTypes.vue) | 列表行内启停、表单草稿 |

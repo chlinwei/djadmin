@@ -5,6 +5,7 @@ import store from '@/store'
 import permission from '@/directives/permission/index.js'
 
 vi.mock('@/api/assets/application', () => ({
+  getApplicationById: vi.fn(async () => ({ data: { data: { id: 1, name: 'Tomcat' } } })),
   getApplicationDeploymentTemplateList: vi.fn(() => Promise.resolve({
     data: { data: { results: [
       { id: 2, name: 'tomcat-systemd', application: 1, application_name: 'Tomcat', control_type: 'systemd', run_user: 'app', app_home: '/srv/tomcat', enabled: true, service_count: 0 },
@@ -29,7 +30,7 @@ vi.mock('@/util/deleteConfirm', () => ({
 
 import * as applicationApi from '@/api/assets/application'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
-import TemplateManagerDialog from './TemplateManagerDialog.vue'
+import TemplateManager from './TemplateManager.vue'
 import TemplateDialog from './TemplateDialog.vue'
 
 const TemplateDialogStub = {
@@ -38,9 +39,9 @@ const TemplateDialogStub = {
   template: '<div class="template-dialog-stub" />',
 }
 
-function mountDialog(props = {}, component = TemplateManagerDialog, stubs = {}) {
-  return mount(component, {
-    props: { open: false, application: { id: 1, name: 'Tomcat' }, ...props },
+function mountPage(stubs = {}) {
+  return mount(TemplateManager, {
+    props: { applicationId: 1 },
     attachTo: document.body,
     global: {
       plugins: [Antd],
@@ -56,10 +57,10 @@ function mountDialog(props = {}, component = TemplateManagerDialog, stubs = {}) 
   })
 }
 
-describe('TemplateManagerDialog', () => {
+describe('TemplateManager', () => {
   it('saves the first template with an empty macro value through real modal portals and refreshes the empty list', async () => {
-    applicationApi.getApplicationDeploymentTemplateList.mockResolvedValueOnce({ data: { data: { results: [] } } })
-    const wrapper = mountDialog({ open: true }, TemplateManagerDialog, { TemplateDialog: false })
+    applicationApi.getApplicationDeploymentTemplateList.mockResolvedValueOnce({ data: { data: { results: [], count: 0 } } })
+    const wrapper = mountPage({ TemplateDialog: false })
     try {
       await flushPromises()
       expect(wrapper.vm.templates).toEqual([])
@@ -75,7 +76,7 @@ describe('TemplateManagerDialog', () => {
       expect(applicationApi.saveApplicationDeploymentTemplate).toHaveBeenCalledWith(
         expect.objectContaining({
           application: 1, name: 'tomcat-systemd',
-          macro_definitions: [{ name: 'LOG_DIR', value: '', description: '' }],
+          macro_definitions: [{ name: 'LOG_DIR', value: '', description: '', per_instance: false }],
         }),
       )
       expect(wrapper.vm.templateDialogOpen).toBe(false)
@@ -92,8 +93,8 @@ describe('TemplateManagerDialog', () => {
     }
   })
 
-  it('keeps the editor outside the list portal and closes it when the manager closes', async () => {
-    const wrapper = mountDialog({ open: true }, TemplateManagerDialog, { TemplateDialog: false })
+  it('keeps the same editor instance while refreshing the list', async () => {
+    const wrapper = mountPage({ TemplateDialog: false })
     try {
       await flushPromises()
       wrapper.vm.openCreate()
@@ -108,32 +109,28 @@ describe('TemplateManagerDialog', () => {
       await flushPromises()
       expect(wrapper.findComponent(TemplateDialog).vm.$.uid).toBe(uid)
       expect(wrapper.vm.templateDialogOpen).toBe(true)
-      await wrapper.setProps({ open: false })
-      await flushPromises()
-      expect(wrapper.vm.templateDialogOpen).toBe(false)
-      expect(wrapper.findComponent(TemplateDialog).props('open')).toBe(false)
     } finally {
       wrapper.unmount()
     }
   })
 
-  it('updates an open portal after list refresh and template HMR', async () => {
-    const hmrId = 'template-manager-portal-regression'
-    const component = { ...TemplateManagerDialog, __hmrId: hmrId }
-    const hmr = globalThis.__VUE_HMR_RUNTIME__
-    hmr.createRecord(hmrId, component)
-    const wrapper = mountDialog({ open: true }, component)
+  it('searches after typing, resets the page and clears the filter immediately', async () => {
+    const wrapper = mountPage()
     try {
       await flushPromises()
-      await wrapper.vm.handleTemplateSaved()
+      await wrapper.vm.changePage({ current: 2, pageSize: 20 })
+      vi.useFakeTimers()
+      const input = wrapper.get('.ant-input-search input')
+      await input.setValue('systemd')
+      await vi.advanceTimersByTimeAsync(349)
+      expect(applicationApi.getApplicationDeploymentTemplateList).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, search: '' }))
+      await vi.advanceTimersByTimeAsync(1)
+      expect(applicationApi.getApplicationDeploymentTemplateList).toHaveBeenLastCalledWith(expect.objectContaining({ application: 1, page: 1, search: 'systemd' }))
+      await input.setValue('')
       await flushPromises()
-      hmr.rerender(hmrId, function (...args) { return TemplateManagerDialog.render.apply(this, args) })
-      await flushPromises()
-      await wrapper.setProps({ application: { id: 1, name: 'Updated application' } })
-      await flushPromises()
-      expect(document.body.textContent).toContain('Updated application - 部署模板管理')
-      expect(document.body.textContent).toContain('tomcat-systemd')
+      expect(applicationApi.getApplicationDeploymentTemplateList).toHaveBeenLastCalledWith(expect.objectContaining({ application: 1, page: 1, search: '' }))
     } finally {
+      vi.useRealTimers()
       wrapper.unmount()
     }
   })
@@ -154,7 +151,7 @@ describe('TemplateManagerDialog', () => {
   it('仅应用查看权限显示可点击的查看按钮、顶部提示，且不显示写操作', async () => {
     store.state.role_codes = ['readonly']
     store.state.perms = ['assets:applications:view']
-    const wrapper = mountDialog({ open: true })
+    const wrapper = mountPage()
     await flushPromises()
 
     const view = document.body.querySelector('[data-view-template]')
@@ -171,7 +168,8 @@ describe('TemplateManagerDialog', () => {
     expect(document.body.querySelector('.ant-tooltip-inner')?.textContent).toBe('查看')
     expect([...document.body.querySelectorAll('tbody button:not([role="switch"])')].filter((button) => button.style.display !== 'none')).toEqual([view])
     expect(document.body.querySelector('tbody button[role="switch"]').disabled).toBe(true)
-    expect(document.body.querySelector('.template-manager-toolbar button').style.display).toBe('none')
+    const create = wrapper.findAll('.template-manager-toolbar button').find((item) => item.text().includes('新增模板'))
+    expect(create.element.style.display).toBe('none')
     view.click()
     await flushPromises()
     const dialog = wrapper.findComponent(TemplateDialogStub)
@@ -182,8 +180,7 @@ describe('TemplateManagerDialog', () => {
   })
 
   it('loads and shows the templates for the given application', async () => {
-    const wrapper = mountDialog()
-    await wrapper.setProps({ open: true })
+    const wrapper = mountPage()
     await flushPromises()
 
     expect(applicationApi.getApplicationDeploymentTemplateList).toHaveBeenCalledWith(
@@ -198,8 +195,7 @@ describe('TemplateManagerDialog', () => {
   })
 
   it('新增模板会打开 TemplateDialog 且不带 templateId/copyFromId，并预填所属应用', async () => {
-    const wrapper = mountDialog()
-    await wrapper.setProps({ open: true })
+    const wrapper = mountPage()
     await flushPromises()
 
     await wrapper.vm.openCreate()
@@ -213,8 +209,7 @@ describe('TemplateManagerDialog', () => {
   })
 
   it('编辑/复制会分别带上对应的 templateId/copyFromId', async () => {
-    const wrapper = mountDialog()
-    await wrapper.setProps({ open: true })
+    const wrapper = mountPage()
     await flushPromises()
 
     await wrapper.vm.openEdit({ id: 2 })
@@ -232,7 +227,7 @@ describe('TemplateManagerDialog', () => {
   })
 
   it('从查看切换到编辑、复制或新增不会残留只读状态', async () => {
-    const wrapper = mountDialog({ open: true })
+    const wrapper = mountPage()
     await flushPromises()
     for (const action of ['openEdit', 'openCopy', 'openCreate']) {
       await wrapper.vm.openView({ id: 2 })
@@ -242,9 +237,8 @@ describe('TemplateManagerDialog', () => {
     }
     wrapper.unmount()
   })
-  it('保存后刷新列表并向外抛 changed', async () => {
-    const wrapper = mountDialog()
-    await wrapper.setProps({ open: true })
+  it('保存后刷新列表', async () => {
+    const wrapper = mountPage()
     await flushPromises()
 
     const dialog = wrapper.findComponent(TemplateDialogStub)
@@ -252,13 +246,11 @@ describe('TemplateManagerDialog', () => {
     await flushPromises()
 
     expect(applicationApi.getApplicationDeploymentTemplateList).toHaveBeenCalledTimes(2)
-    expect(wrapper.emitted('changed')).toBeTruthy()
     wrapper.unmount()
   })
 
-  it('删除会调用删除确认，确认后请求删除接口、刷新列表并抛 changed', async () => {
-    const wrapper = mountDialog()
-    await wrapper.setProps({ open: true })
+  it('删除会调用删除确认，确认后请求删除接口并刷新列表', async () => {
+    const wrapper = mountPage()
     await flushPromises()
 
     await wrapper.vm.confirmDelete({ id: 2, name: 'tomcat-systemd' })
@@ -272,7 +264,7 @@ describe('TemplateManagerDialog', () => {
     await onConfirm()
 
     expect(applicationApi.batchDeleteApplicationDeploymentTemplates).toHaveBeenCalledWith([2])
-    expect(wrapper.emitted('changed')).toBeTruthy()
+    expect(applicationApi.getApplicationDeploymentTemplateList).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 })

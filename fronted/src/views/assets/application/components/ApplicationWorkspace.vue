@@ -191,12 +191,6 @@
       @update:open="versionDialogOpen = $event"
       @changed="reload(false)"
     />
-    <TemplateManagerDialog
-      :open="templateManagerOpen"
-      :application="templateManagerApplication"
-      @update:open="templateManagerOpen = $event"
-      @changed="reload(false)"
-    />
     <DeploymentDialog
       :read-only="dialogReadOnly || (selectedDeployment ? !canUpdate : !canCreate)"
       :open="deploymentDialogOpen"
@@ -212,7 +206,8 @@ import AssetFormAction from './AssetFormAction.vue'
 import { checkPermission } from '@/directives/permission/permission'
 import { canView, canCreate, canUpdate, canDelete } from './assetPermissions'
 import EnabledSwitch from '@/components/EnabledSwitch.vue'
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import { createPagination, tableLocale } from '@/util/tableStyle'
 import { InfoCircleOutlined } from '@ant-design/icons-vue'
@@ -235,7 +230,6 @@ import {
 } from '@/api/assets/application'
 import Dialog from './Dialog.vue'
 import VersionDialog from './VersionDialog.vue'
-import TemplateManagerDialog from './TemplateManagerDialog.vue'
 import DeploymentDialog from './DeploymentDialog.vue'
 import ApplicationServiceDialog from './ApplicationServiceDialog.vue'
 import ClusterProfileDialog from './ClusterProfileDialog.vue'
@@ -245,6 +239,8 @@ const props = defineProps({
   serviceScope: { type: Object, default: () => ({}) },
 })
 const emit = defineEmits(['data-changed'])
+const router = useRouter()
+let refreshApplicationCounts = false
 const activeTab = ref('applications')
 const keyword = ref('')
 const rows = ref([])
@@ -259,9 +255,6 @@ const clusterProfileDialogOpen = ref(false)
 const selectedClusterProfileId = ref(null)
 const applicationDialogOpen = ref(false)
 const versionDialogOpen = ref(false)
-// Portal 的关闭动画由 Modal 管理；父层不能按固定延时卸载其 DOM 锚点。
-const templateManagerOpen = ref(false)
-const templateManagerApplication = ref(null)
 const deploymentDialogOpen = ref(false)
 const selectedApplication = ref(null)
 const selectedDeployment = ref(null)
@@ -493,10 +486,14 @@ function openVersions(record) {
   selectedApplication.value = record
   versionDialogOpen.value = true
 }
-function openTemplateManager(record) {
+async function openTemplateManager(record) {
   if (!canView.value) return
-  templateManagerApplication.value = record
-  templateManagerOpen.value = true
+  try {
+    const failure = await router.push({ name: '部署模板管理', params: { applicationId: record.id } })
+    if (!failure) refreshApplicationCounts = true
+  } catch (error) {
+    message.error(error?.message || '无法打开部署模板管理')
+  }
 }
 function openDeployment(record = null, readOnly = false) {
   if (record ? !canView.value : !canCreate.value) return
@@ -639,6 +636,11 @@ watch(() => props.serviceScope, () => {
 onMounted(async () => {
   await reload(true)
   if (activeTab.value === 'deployments') startRuntimePolling()
+})
+onActivated(() => {
+  if (!refreshApplicationCounts) return
+  refreshApplicationCounts = false
+  if (activeTab.value === 'applications') return reload(false)
 })
 onBeforeUnmount(pauseWorkspacePolling)
 </script>

@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { defineComponent, h, KeepAlive, ref } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import Antd from 'ant-design-vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -16,7 +16,6 @@ vi.mock('@/api/assets/application', () => ({
   batchDeleteApplicationServices: vi.fn(() => Promise.resolve({ data: { data: null } })),
   batchDeleteClusterProfiles: vi.fn(() => Promise.resolve({ data: { data: null } })),
   batchDeleteApplicationDeployments: vi.fn(() => Promise.resolve({ data: { data: null } })),
-  batchDeleteApplicationDeploymentTemplates: vi.fn(() => Promise.resolve({ data: { data: null } })),
   getBusinessSystemList: vi.fn(() => Promise.resolve({
     data: { data: { results: [{ id: 1, name: '订单系统', code: 'order-system', deployment_count: 2 }], count: 1 } },
   })),
@@ -38,9 +37,6 @@ vi.mock('@/api/assets/application', () => ({
       { id: 2, instance_name: 'ha-prod', application_name: 'HA App', control_type: 'external_ha' },
     ], count: 2 } },
   })),
-  getApplicationDeploymentTemplateList: vi.fn(() => Promise.resolve({
-    data: { data: { results: [{ id: 2, name: 'tomcat-systemd', application_name: 'Tomcat', enabled: true }], count: 1 } },
-  })),
   getApplicationList: vi.fn(() => Promise.resolve({
     data: { data: { results: [{ id: 1, name: 'Tomcat', versions: [], enabled: true }], count: 1 } },
   })),
@@ -48,8 +44,6 @@ vi.mock('@/api/assets/application', () => ({
   getApplicationVersionList: vi.fn(async () => ({ data: { data: { results: [], count: 0 } } })),
   saveApplicationVersion: vi.fn(async () => ({ data: { data: { id: 1, version: '1.0' } } })),
   batchDeleteApplicationVersions: vi.fn(),
-  getApplicationDeploymentTemplate: vi.fn(),
-  saveApplicationDeploymentTemplate: vi.fn(async () => ({ data: { data: { id: 2 } } })),
 }))
 
 vi.mock('@/api/monitor', () => ({
@@ -73,19 +67,18 @@ import * as applicationApi from '@/api/assets/application'
 import ApplicationWorkspace from './ApplicationWorkspace.vue'
 import ApplicationDialog from './Dialog.vue'
 import VersionDialog from './VersionDialog.vue'
-import TemplateManagerDialog from './TemplateManagerDialog.vue'
-import TemplateDialog from './TemplateDialog.vue'
-
-function mountWorkspace(props = {}, stubs = {}, component = ApplicationWorkspace) {
-  return mount(component, {
+function mountWorkspace(props = {}, stubs = {}, router = createRouter({
+  history: createMemoryHistory(),
+  routes: [{ path: '/', component: ApplicationWorkspace }],
+})) {
+  return mount(ApplicationWorkspace, {
     props,
     attachTo: document.body,
     global: {
-      plugins: [Antd],
+      plugins: [Antd, router],
       stubs: {
         Dialog: true,
         VersionDialog: true,
-        TemplateManagerDialog: true,
         DeploymentDialog: true,
         ApplicationServiceDialog: true,
         ClusterProfileDialog: true,
@@ -107,17 +100,15 @@ async function clickTab(wrapper, label) {
 }
 
 describe('ApplicationWorkspace tab switching', () => {
-  it('creates an application, a version and its first template using real modal portals', async () => {
+  it('creates an application and a version using real modal portals', async () => {
     const application = { id: 1, name: 'Tomcat', versions: [], enabled: true }
     const versionedApplication = { ...application, versions: [{ id: 1, version: '1.0' }] }
     applicationApi.getApplicationList
       .mockResolvedValueOnce({ data: { data: { results: [], count: 0 } } })
       .mockResolvedValueOnce({ data: { data: { results: [application], count: 1 } } })
       .mockResolvedValueOnce({ data: { data: { results: [versionedApplication], count: 1 } } })
-      .mockResolvedValueOnce({ data: { data: { results: [versionedApplication], count: 1 } } })
-    applicationApi.getApplicationDeploymentTemplateList.mockResolvedValueOnce({ data: { data: { results: [], count: 0 } } })
     const wrapper = mountWorkspace({}, {
-      Dialog: false, VersionDialog: false, TemplateManagerDialog: false, TemplateDialog: false,
+      Dialog: false, VersionDialog: false,
       transition: false, 'transition-group': false,
     })
     try {
@@ -137,64 +128,7 @@ describe('ApplicationWorkspace tab switching', () => {
       await flushPromises()
       versionDialog.vm.$emit('update:open', false)
       await flushPromises()
-      wrapper.vm.openTemplateManager(wrapper.vm.rows[0])
-      await flushPromises()
-      const manager = wrapper.findComponent(TemplateManagerDialog)
-      expect(manager.vm.templates).toEqual([])
-      manager.vm.openCreate()
-      await flushPromises()
-      const templateDialog = wrapper.findComponent(TemplateDialog)
-      Object.assign(templateDialog.vm.form, { name: 'tomcat-systemd', run_user: 'app', service_name: 'tomcat' })
-      templateDialog.vm.addMacro()
-      await flushPromises()
-      await templateDialog.findComponent({ name: 'ATable' }).find('input.ant-input').setValue('LOG_DIR')
-      await templateDialog.vm.saveTemplate()
-      await flushPromises()
-      expect(applicationApi.saveApplicationDeploymentTemplate).toHaveBeenCalledTimes(1)
-      expect(applicationApi.saveApplicationDeploymentTemplate).toHaveBeenCalledWith(
-        expect.objectContaining({ macro_definitions: [{ name: 'LOG_DIR', value: '', description: '' }] }),
-      )
-      expect(manager.vm.templateDialogOpen).toBe(false)
-      expect(manager.vm.templates).toHaveLength(1)
-      expect(document.body.textContent).toContain('tomcat-systemd')
-    } finally {
-      wrapper.unmount()
-    }
-  })
-
-  it('updates template portals after an in-flight response arrives on a deactivated page', async () => {
-    const visible = ref(true)
-    const cachedWorkspace = defineComponent({
-      setup: () => () => h(KeepAlive, null, {
-        default: () => visible.value ? h(ApplicationWorkspace) : h('div'),
-      }),
-    })
-    const wrapper = mountWorkspace({}, { TemplateManagerDialog: false, TemplateDialog: true }, cachedWorkspace)
-    await flushPromises()
-    try {
-      for (let cycle = 0; cycle < 3; cycle += 1) {
-        let resolveTemplates
-        applicationApi.getApplicationDeploymentTemplateList.mockImplementationOnce(() => new Promise((resolve) => {
-          resolveTemplates = resolve
-        }))
-        const workspace = wrapper.findComponent(ApplicationWorkspace)
-        await workspace.find('[data-manage-application-templates]').trigger('click')
-        await flushPromises()
-        visible.value = false
-        await flushPromises()
-        resolveTemplates({ data: { data: { results: [{ id: 2, name: `template-${cycle}`, enabled: true }], count: 1 } } })
-        await flushPromises()
-        visible.value = true
-        await flushPromises()
-        const dialog = workspace.findComponent({ name: 'TemplateManagerDialog' })
-        expect(document.body.textContent).toContain(`template-${cycle}`)
-        dialog.vm.$emit('update:open', false)
-        await flushPromises()
-        visible.value = false
-        await flushPromises()
-        visible.value = true
-        await flushPromises()
-      }
+      expect(applicationApi.saveApplicationVersion).toHaveBeenCalledTimes(1)
     } finally {
       wrapper.unmount()
     }
@@ -256,50 +190,23 @@ describe('ApplicationWorkspace tab switching', () => {
     wrapper.unmount()
   })
 
-  it('opens the template manager dialog for an application', async () => {
-    const wrapper = mountWorkspace()
+  it('navigates to a separate template manager URL for the selected application', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: ApplicationWorkspace },
+        { path: '/assets/applications/:applicationId/deployment-templates', name: '部署模板管理', component: { template: '<div />' } },
+      ],
+    })
+    const wrapper = mountWorkspace({}, {}, router)
     await flushPromises()
 
     await wrapper.find('[data-manage-application-templates]').trigger('click')
 
-    const dialog = wrapper.findComponent({ name: 'TemplateManagerDialog' })
-    expect(dialog.props('open')).toBe(true)
-    expect(dialog.props('application')).toEqual(expect.objectContaining({ id: 1, name: 'Tomcat' }))
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/assets/applications/1/deployment-templates')
 
     wrapper.unmount()
-  })
-
-  it('updates real template portals while closing, reloading and reopening', async () => {
-    const wrapper = mountWorkspace({}, { TemplateManagerDialog: false, TemplateDialog: true })
-    await flushPromises()
-    try {
-      for (let cycle = 0; cycle < 3; cycle += 1) {
-        await wrapper.find('[data-manage-application-templates]').trigger('click')
-        await flushPromises()
-        const dialog = wrapper.findComponent({ name: 'TemplateManagerDialog' })
-        expect(document.body.textContent).toContain('tomcat-systemd')
-        let resolveRefresh
-        applicationApi.getApplicationList.mockImplementationOnce(() => new Promise((resolve) => {
-          resolveRefresh = resolve
-        }))
-        vi.useFakeTimers()
-        try {
-          dialog.vm.$emit('changed')
-          dialog.vm.$emit('update:open', false)
-          await flushPromises()
-          resolveRefresh({ data: { data: { results: [{ id: 1, name: 'Tomcat', versions: [], enabled: true }], count: 1 } } })
-          await flushPromises()
-          await vi.advanceTimersByTimeAsync(500)
-          await flushPromises()
-          expect(wrapper.findComponent({ name: 'TemplateManagerDialog' }).vm.$.uid).toBe(dialog.vm.$.uid)
-          expect(dialog.props('open')).toBe(false)
-        } finally {
-          vi.useRealTimers()
-        }
-      }
-    } finally {
-      wrapper.unmount()
-    }
   })
 
   it('displays cache and message queue category labels', async () => {

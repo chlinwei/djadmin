@@ -1,13 +1,10 @@
 <template>
-  <a-modal
-    :open="open"
-    :title="`${application?.name || '应用'} - 部署模板管理`"
-    :width="1000"
-    :footer="null"
-    @cancel="emit('update:open', false)"
-  >
-    <div class="template-manager-content">
+  <a-card :title="`${application?.name || '应用'} - 部署模板管理`">
+    <a-alert v-if="loadError" type="error" show-icon :message="loadError" />
+    <div v-if="application" class="template-manager-content">
       <div class="template-manager-toolbar">
+        <a-input-search :value="keyword" placeholder="搜索部署模板名称" allow-clear
+          @update:value="value => { keyword = value; schedule(value) }" @search="submitNow" />
         <a-button v-permission="'assets:applications:create'" type="primary" @click="openCreate">
           <FontAwesomeIcon :icon="['fas', 'fa-plus-circle']" />
           <span>&nbsp;新增模板</span>
@@ -20,7 +17,8 @@
         :columns="columns"
         :data-source="templates"
         :loading="loading"
-        :pagination="false"
+        :pagination="pagination"
+        @change="changePage"
         :scroll="{ x: 1200 }"
         :locale="tableLocale"
       >
@@ -34,7 +32,7 @@
             </a-tooltip>
           </template>
           <template v-else-if="column.key === 'enabled'">
-            <EnabledSwitch v-model:checked="record.enabled" :endpoint="`assets/application-deployment-templates/${record.id}/`" permission="assets:applications:update" @changed="emit('changed')" />
+            <EnabledSwitch v-model:checked="record.enabled" :endpoint="`assets/application-deployment-templates/${record.id}/`" permission="assets:applications:update" />
           </template>
           <template v-else-if="column.key === 'action'">
             <a-space>
@@ -59,15 +57,14 @@
         </template>
       </a-table>
     </div>
-  </a-modal>
+  </a-card>
 
-  <!-- 编辑弹窗独立于列表 Portal，避免列表刷新或关闭动画影响编辑弹窗的 DOM 锚点。 -->
   <TemplateDialog
     :open="templateDialogOpen"
     :template-id="selectedTemplateId"
     :copy-from-id="selectedTemplateCopyId"
     :read-only="templateReadOnly || (!!selectedTemplateId && !canUpdate)"
-    :initial-application-id="application?.id"
+    :initial-application-id="applicationId"
     @update:open="templateDialogOpen = $event"
     @saved="handleTemplateSaved"
   />
@@ -77,21 +74,21 @@
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import { canCreate, canDelete, canView, canUpdate } from './assetPermissions'
 import EnabledSwitch from '@/components/EnabledSwitch.vue'
-import { ref, watch } from 'vue'
+import { onDeactivated, onMounted, reactive, ref } from 'vue'
 import { message } from 'ant-design-vue'
-import { tableLocale } from '@/util/tableStyle'
+import { createPagination, tableLocale } from '@/util/tableStyle'
+import { useListFilter } from '@/util/listFilter'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
 import {
   batchDeleteApplicationDeploymentTemplates,
+  getApplicationById,
   getApplicationDeploymentTemplateList,
 } from '@/api/assets/application'
 import TemplateDialog from './TemplateDialog.vue'
 
 const props = defineProps({
-  open: { type: Boolean, required: true },
-  application: { type: Object, default: null },
+  applicationId: { type: Number, required: true },
 })
-const emit = defineEmits(['update:open', 'changed'])
 
 const controlTypeLabels = { systemd: 'Systemd', command: '命令行', external_ha: '外部 HA', docker: 'Docker', docker_compose: 'Docker Compose' }
 const controlTypeColors = { systemd: 'blue', command: 'orange', external_ha: 'gold', docker: 'cyan', docker_compose: 'geekblue' }
@@ -106,21 +103,51 @@ const columns = [
   { title: '操作', key: 'action', width: 220, fixed: 'right' },
 ]
 const templates = ref([])
+const application = ref(null)
+const keyword = ref('')
+const loadError = ref('')
+const pagination = reactive(createPagination(0, 20))
 const loading = ref(false)
 const templateDialogOpen = ref(false)
 const selectedTemplateId = ref(null)
 const selectedTemplateCopyId = ref(null)
 const templateReadOnly = ref(false)
 
+let listSequence = 0
+let appliedSearch = ''
+const { schedule, submitNow } = useListFilter(() => {
+  appliedSearch = keyword.value.trim()
+  pagination.current = 1
+  return loadTemplates()
+})
+
 async function loadTemplates() {
-  if (!props.application?.id) return
+  const sequence = ++listSequence
   loading.value = true
+  loadError.value = ''
   try {
-    const response = await getApplicationDeploymentTemplateList({ application: props.application.id, page_size: 100 })
-    templates.value = response?.data?.data?.results || []
+    const response = await getApplicationDeploymentTemplateList({
+      application: props.applicationId, search: appliedSearch, page: pagination.current, page_size: pagination.pageSize,
+    })
+    if (sequence !== listSequence) return
+    const { results, count } = response.data.data
+    templates.value = results
+    pagination.total = count
+  } catch (error) {
+    if (sequence === listSequence) {
+      templates.value = []
+      pagination.total = 0
+      loadError.value = error?.response?.data?.msg || error?.message || '部署模板加载失败'
+    }
   } finally {
-    loading.value = false
+    if (sequence === listSequence) loading.value = false
   }
+}
+
+function changePage(page) {
+  pagination.current = page.current
+  pagination.pageSize = page.pageSize
+  return loadTemplates()
 }
 
 function openCreate() {
@@ -154,7 +181,6 @@ function openView(record) {
 
 async function handleTemplateSaved() {
   await loadTemplates()
-  emit('changed')
 }
 
 function confirmDelete(record) {
@@ -162,7 +188,7 @@ function confirmDelete(record) {
   openDeleteConfirm({
     title: '确认删除部署模板',
     summary: '已被逻辑服务引用的模板不能删除；未被引用的模板连同其端口/路径/日志定义等子项一起删除。',
-    items: [`${props.application?.name || '应用'} / ${record.name}`],
+    items: [`${application.value?.name || '应用'} / ${record.name}`],
     onConfirm: async () => {
       if (!canDelete.value) return
       const response = await batchDeleteApplicationDeploymentTemplates([record.id])
@@ -174,23 +200,31 @@ function confirmDelete(record) {
         return
       }
       message.success('部署模板删除成功')
+      if (templates.value.length === 1 && pagination.current > 1) pagination.current--
       await loadTemplates()
-      emit('changed')
     },
   })
 }
 
-// 支持首次挂载即打开；保持关闭的实例不预取数据。
-watch(() => props.open, (visible) => {
-  if (visible) loadTemplates()
-  else templateDialogOpen.value = false
-}, { immediate: true })
+onMounted(async () => {
+  try {
+    const response = await getApplicationById(props.applicationId)
+    application.value = response.data.data
+  } catch (error) {
+    loadError.value = error?.response?.data?.msg || error?.message || '应用加载失败'
+    return
+  }
+  await loadTemplates()
+})
+onDeactivated(() => { templateDialogOpen.value = false })
 </script>
 
 <style scoped>
 .template-manager-toolbar {
   display: flex;
-  justify-content: flex-end;
+  justify-content: space-between;
+  gap: 12px;
   margin-bottom: 12px;
 }
+.template-manager-toolbar :deep(.ant-input-search) { max-width: 360px; }
 </style>

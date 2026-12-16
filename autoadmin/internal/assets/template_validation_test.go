@@ -41,3 +41,29 @@ func TestValidateDeploymentTemplateRequiresDockerContainer(t *testing.T) {
 		t.Fatal("expected docker template without container name to be rejected")
 	}
 }
+
+func TestValidateDeploymentTemplateInstanceMacro(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		definitions string
+		valid       bool
+	}{
+		{"instance override", `[{"name":"MAIN_PORT","value":"","description":"Redis port","per_instance":true}]`, true},
+		{"explicit service scope", `[{"name":"MAIN_PORT","value":"7001","per_instance":false}]`, true},
+		{"existing template", `[{"name":"MAIN_PORT","value":"7001"}]`, true},
+		{"invalid flag type", `[{"name":"MAIN_PORT","per_instance":"true"}]`, false},
+		{"unknown field", `[{"name":"MAIN_PORT","per_instance":true,"unknown":true}]`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := DeploymentTemplateInput{
+				Application: 1, Name: "Redis", ControlType: "systemd", SystemdScope: "system",
+				ServiceName: "redis@${MAIN_PORT}.service", MacroDefinitions: json.RawMessage(test.definitions),
+			}
+			for _, creating := range []bool{true, false} {
+				if err := validateDeploymentTemplate(input, creating); (err == nil) != test.valid {
+					t.Fatalf("creating=%v: valid=%v, got error %v", creating, test.valid, err)
+				}
+			}
+		})
+	}
+}

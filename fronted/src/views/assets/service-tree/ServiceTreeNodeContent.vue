@@ -80,7 +80,10 @@
         <a-descriptions-item v-if="entity.topology_type === 'cluster'" label="集群模型">{{ entity.cluster_profile_name || '-' }}</a-descriptions-item>
         <a-descriptions-item label="应用">{{ entity.application_name || '-' }}</a-descriptions-item>
         <a-descriptions-item label="应用版本">{{ entity.application_version_name || '-' }}</a-descriptions-item>
-        <a-descriptions-item label="部署模板">{{ entity.deployment_template_name || '-' }}</a-descriptions-item>
+        <a-descriptions-item label="部署模板">
+          <a v-if="entity.deployment_template && canView" href="#" class="deployment-template-link" @click.prevent="openDeploymentTemplate">{{ entity.deployment_template_name || '查看部署模板' }}</a>
+          <template v-else>{{ entity.deployment_template_name || '-' }}</template>
+        </a-descriptions-item>
         <a-descriptions-item v-if="entity.topology_type !== 'standalone'" :label="entity.cluster_type === 'ha' ? 'HA VIP' : entity.topology_type === 'load_balancer' ? '负载均衡地址' : '入口地址'">{{ entity.access_address || '-' }}</a-descriptions-item>
         <a-descriptions-item label="备注">{{ entity.remark || '-' }}</a-descriptions-item>
       </a-descriptions>
@@ -172,9 +175,12 @@
         <a-space v-if="entity.ports?.length" direction="vertical" :size="6">
           <div v-for="port in entity.ports" :key="`${port.protocol}:${port.port}`">
             <a-tooltip :title="`模板定义：${port.port}；配置解析值，非实时监听探测`" placement="top">
-              <a-tag :color="port.resolution_error ? 'orange' : undefined">{{ port.name || '端口' }} · {{ String(port.protocol || '').toUpperCase() }} {{ port.resolved_port || port.port }}</a-tag>
+              <a-tag :color="port.resolution_error && !port.instance_ports?.length ? 'orange' : undefined">
+                {{ port.name || '端口' }} · {{ String(port.protocol || '').toUpperCase() }}
+                {{ port.resolution_error && port.instance_ports?.length ? '按实例解析' : port.resolved_port || port.port }}
+              </a-tag>
             </a-tooltip>
-            <span v-if="port.resolution_error">{{ port.resolution_error }}</span>
+            <span v-if="port.resolution_error && !port.instance_ports?.length">{{ port.resolution_error }}</span>
             <div v-for="instance in port.instance_ports || []" :key="instance.deployment">
               <span>{{ instance.instance_name }}：</span>
               <a-tag :color="instance.resolution_error ? 'orange' : 'blue'">{{ instance.resolved_port || '未解析' }}</a-tag>
@@ -185,18 +191,28 @@
         <div v-else class="section-empty">未配置端口</div>
       </section>
 
-      <!-- 日志文件：模板日志定义（名 + 路径），路径用后端 resolved_path（服务层宏已尽力展开），
-           仍含实例级宏时标注出来，不猜值。失败静默展示空态，不阻塞节点信息。 -->
       <section v-if="scope.nodeType === 'service' && entity" class="service-ports-section">
         <div class="child-section-title"><span>日志文件</span><span>{{ serviceLogs.length }} 项</span></div>
         <a-space v-if="serviceLogs.length" direction="vertical" :size="6" class="service-log-list">
           <div v-for="log in serviceLogs" :key="log.log_definition" class="service-log-item">
             <a-tag color="blue">{{ log.name }}</a-tag>
-            <span class="service-log-path">{{ log.resolved_path || log.path_pattern }}</span>
-            <a-tag v-if="log.resolution_error" color="red">{{ log.resolution_error }}</a-tag>
-            <a-tooltip v-else-if="log.pending_macros?.length" :title="`实例级宏待展开：${log.pending_macros.join('、')}`">
-              <a-tag color="orange">{{ log.pending_macros.join('、') }} 待展开</a-tag>
-            </a-tooltip>
+            <template v-if="log.instance_paths?.length">
+              <a-tooltip :title="`模板定义：${log.path_pattern}`"><a-tag>按实例解析</a-tag></a-tooltip>
+              <div class="service-instance-log-paths">
+                <div v-for="instance in log.instance_paths" :key="instance.deployment">
+                  <span>{{ instance.instance_name }}：</span>
+                  <span class="service-log-path">{{ instance.resolved_path }}</span>
+                  <a-tag v-if="instance.resolution_error" color="red">{{ instance.resolution_error }}</a-tag>
+                </div>
+              </div>
+            </template>
+            <template v-else>
+              <span class="service-log-path">{{ log.resolved_path || log.path_pattern }}</span>
+              <a-tag v-if="log.resolution_error" color="red">{{ log.resolution_error }}</a-tag>
+              <a-tooltip v-else-if="log.pending_macros?.length" :title="`实例级宏待展开：${log.pending_macros.join('、')}`">
+                <a-tag color="orange">{{ log.pending_macros.join('、') }} 待展开</a-tag>
+              </a-tooltip>
+            </template>
           </div>
         </a-space>
         <div v-else class="section-empty">模板未配置日志</div>
@@ -325,12 +341,21 @@
         </template>
       </a-table>
     </a-spin>
+    <TemplateDialog
+      v-if="selectedTemplateId"
+      v-model:open="templateDialogOpen"
+      :template-id="selectedTemplateId"
+      :read-only="!canUpdate"
+      @saved="refresh()"
+    />
   </section>
 </template>
 
 <script setup>
 import ViewRecordButton from '@/components/ViewRecordButton.vue'
 import EnabledSwitch from '@/components/EnabledSwitch.vue'
+import TemplateDialog from '../application/components/TemplateDialog.vue'
+import { canView, canUpdate } from '../application/components/assetPermissions'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { Empty, message } from 'ant-design-vue'
@@ -374,6 +399,8 @@ const loading = ref(false)
 const rows = ref([])
 const router = useRouter()
 const entity = ref(null)
+const selectedTemplateId = ref(null)
+const templateDialogOpen = ref(false)
 const serviceLogs = ref([])
 // 部署实例节点的主机基础信息（资产主机详情接口）：null = 不可见/未采集（界面降级成一行提示）。
 const hostInfo = ref(null)
@@ -425,6 +452,12 @@ let viewActive = true
 const runtimeRefreshInterval = 60000
 const runtimeSnapshotMaxAge = 3 * runtimeRefreshInterval
 const snapshotClock = ref(Date.now())
+
+function openDeploymentTemplate() {
+  if (!canView.value || !entity.value?.deployment_template) return
+  selectedTemplateId.value = entity.value.deployment_template
+  templateDialogOpen.value = true
+}
 
 const systemColumns = [
   { title: '业务系统', dataIndex: 'name', key: 'child_link', width: 220 },
@@ -1040,6 +1073,7 @@ async function loadNode() {
 }
 
 watch(() => props.scope, () => {
+  templateDialogOpen.value = false
   void refresh()
 }, { deep: true, immediate: true })
 
@@ -1129,6 +1163,7 @@ defineExpose({ refresh })
 .node-content :deep(.navigable-row:focus) { outline: 2px solid #91caff; outline-offset: -2px; }
 .deployment-sections { display: grid; gap: 8px; }
 .service-log-item { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.service-instance-log-paths { flex-basis: 100%; }
 .service-log-path {
   font-family: 'SFMono-Regular', Consolas, monospace;
   font-size: 12px;

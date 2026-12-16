@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"autoadmin/internal/agent/pb"
+	"autoadmin/internal/api/middleware"
 	"autoadmin/internal/api/response"
 	"autoadmin/internal/api/targetbatch"
+	"autoadmin/internal/identity"
 	"autoadmin/internal/shared/apperror"
 	"autoadmin/internal/shared/installhistory"
 
@@ -143,23 +145,61 @@ func (handler *Handler) BatchCreateTargets(context *gin.Context) {
 		return
 	}
 	results := make([]response.BatchResult, 0, len(input.HostIDs))
+	claims, _ := identity.ClaimsFromContext(context)
+	canReinstall := input.InstallNow && middleware.HasPermission(claims, "monitor:update")
 	for _, hostID := range input.HostIDs {
 		identity, identityErr := queries.GetHostTargetIdentity(context, hostID)
 		name, ip := identity.InstanceName, identity.Ip
+		var existingID int64
 		item, targetID := targetbatch.Create(hostID, name, ip, identity.IsDeletedInCloud, identityErr, func() (int64, bool, error) {
 			now := time.Now().UTC()
-			return database.InsertIfAbsentResult(queries.CreateMonitorTargetIfAbsent(context, db.CreateMonitorTargetIfAbsentParams{
-				CreateTime: now, UpdateTime: now, HostID: hostID, ExporterType: input.ExporterType, ScrapePort: uint32(input.ScrapePort),
-			}))
+			var id int64
+			var created bool
+			err := database.InTransaction(context, handler.db, func(q *db.Queries) error {
+				if err := installhistory.RequireHostNotRetiring(context, q, hostID); err != nil {
+					return err
+				}
+				var err error
+				id, created, err = database.InsertIfAbsentResult(q.CreateMonitorTargetIfAbsent(context, db.CreateMonitorTargetIfAbsentParams{
+					CreateTime: now, UpdateTime: now, HostID: hostID, ExporterType: input.ExporterType, ScrapePort: uint32(input.ScrapePort),
+				}))
+				if err == nil && !created && canReinstall {
+					targets, err := q.ListMonitorTargetsByHost(context, db.ListMonitorTargetsByHostParams{
+						HostID: hostID, ExporterType: sql.NullString{String: input.ExporterType, Valid: true},
+					})
+					if err != nil {
+						return err
+					}
+					if len(targets) == 1 && !targets[0].ManagedEnabled && targets[0].InstallStatus != "pending" {
+						existingID = targets[0].ID
+					}
+				}
+				return err
+			})
+			if err != nil {
+				existingID = 0
+			}
+			return id, created, err
 		})
-		if item.OK && input.InstallNow {
+		if existingID != 0 {
+			row, err := loadMonitorTargetRow(context, handler.db, existingID)
+			var jobID int64
+			if err == nil {
+				if row.HostID != hostID || row.ExporterType != input.ExporterType {
+					err = apperror.New(apperror.CodeInvalidArgument, "Exporter 配置已变化，请刷新后重试")
+				} else {
+					jobID, err = handler.executeExporterJob(context, row, false, false, uint32(input.ScrapePort))
+				}
+			}
+			targetbatch.Install(&item, existingID, jobID, false, err)
+		} else if item.OK && input.InstallNow {
 			row := targetInstallRow{ID: targetID, HostID: hostID, ManagedEnabled: true, ExporterType: input.ExporterType, HostName: name, HostIP: ip}
 			jobID, err := handler.dispatchExporterJob(context, row)
 			var guard guardFailure
 			if errors.As(err, &guard) {
 				err = apperror.New(apperror.CodeInvalidArgument, guard.message)
 			}
-			targetbatch.Install(&item, targetID, jobID, err)
+			targetbatch.Install(&item, targetID, jobID, true, err)
 		}
 		results = append(results, item)
 	}
@@ -282,7 +322,7 @@ func (handler *Handler) BatchDeleteTargets(context *gin.Context) {
 			case state.InstallStatus == "pending":
 				err = apperror.New(apperror.CodeInvalidArgument, "wait for the uninstall task to finish before deleting")
 			default:
-				err = apperror.New(apperror.CodeInvalidArgument, "monitor target state changed; refresh and retry")
+				err = apperror.New(apperror.CodeInvalidArgument, "监控目标状态已变化或主机已有退役作业，请刷新后重试")
 			}
 		}
 		result := response.BatchItem(id, err)

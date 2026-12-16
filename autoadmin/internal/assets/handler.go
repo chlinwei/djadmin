@@ -1,6 +1,7 @@
 package assets
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -17,9 +18,12 @@ import (
 )
 
 type Handler struct {
-	service   *Service
-	gateway   *agent.Gateway
-	mediaRoot string
+	service                *Service
+	gateway                *agent.Gateway
+	mediaRoot              string
+	scheduleHostRetirement func(context.Context, int64) error
+	retireHostExporters    func(context.Context, int64) error
+	retireHostFilebeat     func(context.Context, int64) error
 }
 
 // mediaRoot 为空时回退 autoadmin 自身的 media 目录（与 monitor.Handler.packageRoot 一致）。
@@ -359,10 +363,15 @@ func (h *Handler) ListHosts(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	groupID, err := queryID(c, "group_id")
-	if err != nil {
-		response.Error(c, err)
-		return
+	var groupID int64
+	if strings.TrimSpace(c.Query("group_id")) == "ungrouped" {
+		groupID = ungroupedHostListGroupID
+	} else {
+		groupID, err = queryID(c, "group_id")
+		if err != nil {
+			response.Error(c, err)
+			return
+		}
 	}
 	environmentID, err := queryID(c, "environment")
 	if err != nil {

@@ -34,6 +34,7 @@ func TestSaveApplicationDeploymentReadsBackByID(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta("UPDATE assets_application_deployment")).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("ListDeploymentControlContexts").WithArgs(int64(20)).WillReturnRows(sqlmock.NewRows(nil))
 	mock.ExpectCommit()
 	// 回读：必须按 id 查（断言到 WHERE 为止：占位符形态两侧不同，`?` / `$1`）。
 	mock.ExpectQuery(regexp.QuoteMeta("FROM assets_application_deployment d\nJOIN assets_host h ON h.id=d.host_id\nWHERE d.id =")).
@@ -77,6 +78,7 @@ func TestSaveApplicationDeploymentKeepsNotFoundSemantics(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta("UPDATE assets_application_deployment")).
 		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("ListDeploymentControlContexts").WithArgs(int64(9999)).WillReturnRows(sqlmock.NewRows(nil))
 	mock.ExpectCommit()
 	mock.ExpectQuery(regexp.QuoteMeta("FROM assets_application_deployment d\nJOIN assets_host h ON h.id=d.host_id\nWHERE d.id =")).WithArgs(int64(9999)).
 		WillReturnError(sql.ErrNoRows)
@@ -85,6 +87,33 @@ func TestSaveApplicationDeploymentKeepsNotFoundSemantics(t *testing.T) {
 		InstanceName: "gone", Host: 462,
 	}); err != ErrNotFound {
 		t.Fatalf("不存在的实例应返回 ErrNotFound，得到 %v", err)
+	}
+}
+
+func TestSaveApplicationDeploymentRejectsMissingInstanceMacro(t *testing.T) {
+	database, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE assets_application_deployment").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("ListDeploymentControlContexts").WithArgs(int64(6)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"instance_name", "template_id", "control_type", "run_user", "work_directory", "app_home",
+			"service_name", "systemd_scope", "macro_definitions", "deployment_instance_name", "macro_values", "runtime_variables",
+		}).AddRow("redis-host", 1, "systemd", "esb", "", "", "redis@${MAIN_PORT}.service", "system",
+			[]byte(`[{"name":"MAIN_PORT","per_instance":true}]`), "redis-7006", []byte(`{}`), []byte(`{}`)))
+	mock.ExpectRollback()
+
+	_, err = NewRepository(database).SaveApplicationDeployment(context.Background(), 6, ApplicationDeploymentInput{
+		InstanceName: "redis-7006", Host: 42,
+	})
+	if err == nil || err.Error() != "部署实例 redis-7006 的宏 MAIN_PORT 缺少有效值" {
+		t.Fatalf("expected missing port error for this instance, got %v", err)
+	}
+	if err = mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

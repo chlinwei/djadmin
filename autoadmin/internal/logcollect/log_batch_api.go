@@ -11,6 +11,7 @@ import (
 	"autoadmin/internal/identity"
 	generated "autoadmin/internal/platform/database/generated"
 	"autoadmin/internal/shared/apperror"
+	"autoadmin/internal/shared/installhistory"
 
 	"github.com/gin-gonic/gin"
 )
@@ -21,7 +22,7 @@ import (
 // 必然超时；现在这两个动作只做三件事——写作业与明细、投队列消息、返回作业号，
 // 之后由执行器在后台按有界并发推进，前端轮询作业进度。
 //
-// 批量启停仍是同步接口（单台只是一次 30 秒的 systemctl 调用），删除也仍是同步的批量删除。
+// 批量启停仍同步；删除由单独的权限入口提交批量作业。
 
 // CreateLogBatchJob POST /monitor/log-targets/batch-jobs/
 //
@@ -70,7 +71,7 @@ func (handler *Handler) GetLogBatchJob(context *gin.Context) {
 	id := parseID(context.Param("id"))
 	queries := generated.New(handler.db)
 	row, err := queries.GetLogBatchJob(context, id)
-	if err == sql.ErrNoRows {
+	if err == sql.ErrNoRows || (err == nil && row.Action == installhistory.HostRetirementAction) {
 		response.BusinessError(context, 404, "log batch job not found", nil)
 		return
 	}
@@ -99,8 +100,8 @@ func (handler *Handler) GetLogBatchJob(context *gin.Context) {
 // 用 404 表达"没有"会让前端弹一个无意义的错误提示（拦截器把所有非 200 业务码都当失败提示）。
 func (handler *Handler) GetActiveLogBatchJob(context *gin.Context) {
 	action := strings.TrimSpace(context.Query("action"))
-	if !validLogBatchAction(action) {
-		response.BusinessError(context, 400, "action must be apply|apply_main|install", nil)
+	if !validLogBatchAction(action) && action != LogBatchActionDelete {
+		response.BusinessError(context, 400, "action must be apply|apply_main|install|delete", nil)
 		return
 	}
 	serviceID := parseID(context.Query("application_service_id"))

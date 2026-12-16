@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"database/sql"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,39 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
 )
+
+func TestExporterRemovalResumesStoredAutomationOutcome(t *testing.T) {
+	for _, status := range []string{"success", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			pool, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			mock.ExpectQuery("GetPendingExporterRemoval").WithArgs(12).
+				WillReturnRows(sqlmock.NewRows([]string{"id", "create_time", "job_id", "job_status"}).AddRow(34, time.Now(), 100, status))
+			mock.ExpectQuery("GetJobResultSummary").WithArgs(100).
+				WillReturnRows(sqlmock.NewRows([]string{"status", "result_summary"}).AddRow(status, []byte(`{"message":"playbook result"}`)))
+			mock.ExpectBegin()
+			mock.ExpectExec("FinishTargetInstallHistory").WithArgs(status, sqlmock.AnyArg(), sqlmock.AnyArg(),
+				sqlmock.AnyArg(), sqlmock.AnyArg(), 34).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("FinishTargetInstallState").WithArgs(status, sqlmock.AnyArg(), sqlmock.AnyArg(), 12).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			if status == "success" {
+				mock.ExpectExec("DetachInstallHistoryFromMonitorTarget").WithArgs(12).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("DeleteRetiredExporterTarget").WithArgs(12).WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			mock.ExpectCommit()
+			err = (&Handler{db: pool}).uninstallAndRemoveExporter(context.Background(), 12, "node_exporter")
+			if (err != nil) != (status == "failed") {
+				t.Fatalf("unexpected result for %q: %v", status, err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 // 平台归一回归：与 Django monitor/package_selector.normalize_host_platform 契约一致，
 // 选错平台键会导致离线安装包匹配失败或跨发行版误装。

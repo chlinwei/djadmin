@@ -66,6 +66,8 @@ func TestReadOnlyRoutesUseGET(t *testing.T) {
 		"/assets/hosts/:id/refresh-info/",
 		"/assets/hosts/statistics/",
 		"/assets/hosts/refresh-info/",
+		"/assets/hosts/delete-references/",
+		"/assets/hosts/retirements/",
 		"/assets/application-services/:id/refresh-runtime-status/",
 		"/assets/application-deployments/refresh-runtime-status/",
 		"/assets/application-deployments/runtime-status/",
@@ -108,6 +110,8 @@ func TestObservationQueriesDoNotKeepPOSTRoutes(t *testing.T) {
 		"/assets/hosts/1/refresh-info/",
 		"/assets/hosts/statistics/",
 		"/assets/hosts/refresh-info/",
+		"/assets/hosts/delete-references/",
+		"/assets/hosts/retirements/",
 		"/assets/application-services/1/refresh-runtime-status/",
 		"/assets/application-deployments/refresh-runtime-status/",
 		"/assets/application-deployments/runtime-status/",
@@ -169,7 +173,7 @@ func TestWriteRoutesRequireConfiguredPermission(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create router: %v", err)
 	}
-	token, err := tokens.Issue(7, "limited-user", []string{"unrelated:permission"})
+	token, err := tokens.Issue(7, "limited-user", []string{"unrelated:permission", "assets:hosts:view"})
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -182,6 +186,7 @@ func TestWriteRoutesRequireConfiguredPermission(t *testing.T) {
 		{name: "monitor package create", method: http.MethodPost, path: "/monitor/packages/"},
 		{name: "scheduler task update", method: http.MethodPatch, path: "/sys/scheduler/tasks/1/"},
 		{name: "inspection task create", method: http.MethodPost, path: "/sys/inspection/tasks/"},
+		{name: "ungrouped host filter does not turn POST into a query", method: http.MethodPost, path: "/assets/hosts/?group_id=ungrouped"},
 		{name: "asset host update", method: http.MethodPatch, path: "/assets/hosts/1/"},
 		{name: "dependency create", method: http.MethodPost, path: "/assets/service-dependencies/"},
 		{name: "dependency update", method: http.MethodPut, path: "/assets/service-dependencies/1/"},

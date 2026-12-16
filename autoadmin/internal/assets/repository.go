@@ -3,10 +3,13 @@ package assets
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 
 	platformdb "autoadmin/internal/platform/database"
 	db "autoadmin/internal/platform/database/generated"
+	"autoadmin/internal/shared/apperror"
 	"autoadmin/internal/shared/batchwrite"
 	"autoadmin/internal/shared/pagination"
 )
@@ -238,13 +241,19 @@ func (r *Repository) DeleteHostGroup(ctx context.Context, id int64) error {
 	return batchwrite.RequireRow(r.queries.DeleteHostGroup(ctx, id))
 }
 
+const ungroupedHostListGroupID int64 = -1
+
 func (r *Repository) ListHosts(ctx context.Context, search string, groupID, environmentID int64, page pagination.Page, ordering string) ([]db.ListHostsRow, int64, error) {
-	params := db.CountHostsParams{Pattern: pattern(search), GroupID: sql.NullInt64{Int64: groupID, Valid: true}, EnvironmentID: sql.NullInt64{Int64: environmentID, Valid: true}}
+	ungrouped := groupID == ungroupedHostListGroupID
+	if ungrouped {
+		groupID = 0
+	}
+	params := db.CountHostsParams{Pattern: pattern(search), GroupID: sql.NullInt64{Int64: groupID, Valid: true}, Ungrouped: ungrouped, EnvironmentID: sql.NullInt64{Int64: environmentID, Valid: true}}
 	count, err := r.queries.CountHosts(ctx, params)
 	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := r.queries.ListHosts(ctx, db.ListHostsParams{Pattern: params.Pattern, GroupID: params.GroupID, EnvironmentID: params.EnvironmentID, Limit: page.Size, Offset: page.Offset, Ordering: ordering})
+	rows, err := r.queries.ListHosts(ctx, db.ListHostsParams{Pattern: params.Pattern, GroupID: params.GroupID, Ungrouped: params.Ungrouped, EnvironmentID: params.EnvironmentID, Limit: page.Size, Offset: page.Offset, Ordering: ordering})
 	return rows, count, err
 }
 
@@ -291,15 +300,7 @@ func (r *Repository) UpdateHost(ctx context.Context, p db.UpdateHostParams) erro
 	return r.queries.UpdateHost(ctx, p)
 }
 func (r *Repository) DeleteHost(ctx context.Context, id int64) error {
-	return platformdb.InTransaction(ctx, r.pool, func(queries *db.Queries) error {
-		if _, err := queries.GetHost(ctx, id); err != nil {
-			return err
-		}
-		if err := batchwrite.RequireRow(queries.DeleteHost(ctx, id)); err != nil {
-			return fmt.Errorf("delete host: %w", err)
-		}
-		return nil
-	})
+	return r.DeleteHosts(ctx, []int64{id})
 }
 
 func (r *Repository) DeleteCredentials(ctx context.Context, ids []int64) error {
@@ -320,7 +321,54 @@ func (r *Repository) DeleteCredentials(ctx context.Context, ids []int64) error {
 func (r *Repository) DeleteHosts(ctx context.Context, ids []int64) error {
 	return platformdb.InTransaction(ctx, r.pool, func(queries *db.Queries) error {
 		return batchwrite.Each(ids, func(id int64) error {
-			return translate(batchwrite.RequireRow(queries.DeleteHost(ctx, id)))
+			// Lock the parent before cleanup so new FK references cannot race past the delete.
+			host, err := queries.LockHostForDeletion(ctx, id)
+			if err != nil {
+				return translate(err)
+			}
+			for _, cleanup := range []func(context.Context, int64) error{
+				queries.DeleteHostCredentialBindings,
+				queries.DeleteHostSystemSnapshots,
+				queries.DeleteHostHardwareSnapshots,
+				queries.DeleteHostDisks,
+				queries.DeleteHostRuntimeSnapshots,
+			} {
+				if err := cleanup(ctx, id); err != nil {
+					return translate(err)
+				}
+			}
+			hostID := sql.NullInt64{Int64: id, Valid: true}
+			if err := queries.DetachFinishedHostAgentJobs(ctx, hostID); err != nil {
+				return translate(err)
+			}
+			if err := queries.DetachFinishedHostAutomationLogs(ctx, hostID); err != nil {
+				return translate(err)
+			}
+			// Keep install history searchable even on upgraded databases that still enforce its host FK.
+			if err := queries.DetachFinishedHostInstallHistory(ctx, db.DetachFinishedHostInstallHistoryParams{
+				HostNameSnapshot: host.InstanceName.String, HostIpSnapshot: host.Ip.String, HostID: hostID,
+			}); err != nil {
+				return translate(err)
+			}
+			// Fresh schemas may not have a host FK on install history, but active jobs still block retirement.
+			historyID, err := queries.GetRemainingHostInstallHistoryID(ctx, hostID)
+			if err == nil {
+				return apperror.New(apperror.CodeInvalidArgument, fmt.Sprintf("监控安装/卸载作业 #%d 尚未结束，主机已保留", historyID))
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return translate(err)
+			}
+			if err := queries.DetachFinishedHostWebSSHSessions(ctx, db.DetachFinishedHostWebSSHSessionsParams{
+				HostNameSnapshot: host.InstanceName.String, HostIpSnapshot: host.Ip.String, ProtectedHostID: hostID,
+			}); err != nil {
+				return translate(err)
+			}
+			err = batchwrite.RequireRow(queries.DeleteHost(ctx, id))
+			mapped := translate(err)
+			if errors.Is(mapped, ErrDeleteProtected) {
+				slog.WarnContext(ctx, "host deletion rejected by foreign key", "host_id", id, "error", err)
+			}
+			return mapped
 		})
 	})
 }

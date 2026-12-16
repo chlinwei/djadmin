@@ -49,6 +49,7 @@ type Querier interface {
 	// 见 log_batch_job.go 的说明）。
 	ClaimLogBatchJob(ctx context.Context, arg ClaimLogBatchJobParams) (int64, error)
 	ClaimLogFormatTarget(ctx context.Context, arg ClaimLogFormatTargetParams) (sql.Result, error)
+	ClaimLogTargetInstallPending(ctx context.Context, arg ClaimLogTargetInstallPendingParams) (int64, error)
 	ClearDefaultElasticsearchCluster(ctx context.Context, arg ClearDefaultElasticsearchClusterParams) error
 	ClearDefaultLogRetentionTier(ctx context.Context, id int64) error
 	ClearSoftwarePackageInstallTemplate(ctx context.Context, id int64) error
@@ -153,6 +154,7 @@ type Querier interface {
 	CountMonitorHostTotals(ctx context.Context) (CountMonitorHostTotalsRow, error)
 	// 宿主列表的过滤：搜索 / 单层组 / exporter 纳管状态 / 日志采集纳管状态。
 	// managed_filter 与 filebeat_filter 是 'true'/'false'/NULL 三态，用 CASE 表达"命中/未命中/不过滤"。
+	// Exporter 的停用记录保留安装历史，不参与已纳管判定。
 	CountMonitorHosts(ctx context.Context, arg CountMonitorHostsParams) (int64, error)
 	// 计数用 COUNT(CASE WHEN …) 而不是 SUM(布尔)：PG 里布尔不能求和（同 inspection/automation 的处理）。
 	CountMonitorTargetSummary(ctx context.Context) (CountMonitorTargetSummaryRow, error)
@@ -384,9 +386,13 @@ type Querier interface {
 	DeleteFinishedInspectionResults(ctx context.Context, cutoff sql.NullTime) (int64, error)
 	DeleteFinishedInspectionTargetExecutions(ctx context.Context, cutoff sql.NullTime) (int64, error)
 	DeleteHost(ctx context.Context, id int64) (int64, error)
+	DeleteHostCredentialBindings(ctx context.Context, hostID int64) error
 	// 磁盘表没有按 device 的唯一键：整表重建以丢掉已卸载的分区。
 	DeleteHostDisks(ctx context.Context, hostID int64) error
 	DeleteHostGroup(ctx context.Context, id int64) (int64, error)
+	DeleteHostHardwareSnapshots(ctx context.Context, hostID int64) error
+	DeleteHostRuntimeSnapshots(ctx context.Context, hostID int64) error
+	DeleteHostSystemSnapshots(ctx context.Context, hostID int64) error
 	DeleteInactiveLogFormatTargets(ctx context.Context) error
 	DeleteInspectionBinding(ctx context.Context, arg DeleteInspectionBindingParams) error
 	DeleteInspectionChecksByGroup(ctx context.Context, groupID int64) error
@@ -421,6 +427,7 @@ type Querier interface {
 	// 年龄取 COALESCE(resolved_at, started_at)：恢复时间才是"这条记录还能留多久"的起点，
 	// 而历史数据里有 state=resolved 但 resolved_at 为空的行（Django 时代的），回落到 started_at 才不会漏清。
 	DeleteResolvedAlertHistoriesBefore(ctx context.Context, before sql.NullTime) (sql.Result, error)
+	DeleteRetiredExporterTarget(ctx context.Context, id int64) (int64, error)
 	DeleteRoleByID(ctx context.Context, id int32) (int64, error)
 	DeleteRoleMenus(ctx context.Context, roleID int32) error
 	DeleteRoleUsers(ctx context.Context, roleID int32) error
@@ -466,9 +473,14 @@ type Querier interface {
 	// 未正常结束（end_time 为空）的记录也要能清掉，否则崩溃留下的记录永远删不掉。
 	DeleteWebSSHSessionLogsBefore(ctx context.Context, before time.Time) (sql.Result, error)
 	DetachAutomationTaskJobs(ctx context.Context, taskID sql.NullInt64) error
+	DetachFinishedHostAgentJobs(ctx context.Context, hostID sql.NullInt64) error
+	DetachFinishedHostAutomationLogs(ctx context.Context, hostID sql.NullInt64) error
+	DetachFinishedHostInstallHistory(ctx context.Context, arg DetachFinishedHostInstallHistoryParams) error
+	DetachFinishedHostWebSSHSessions(ctx context.Context, arg DetachFinishedHostWebSSHSessionsParams) error
 	DetachInspectionExecutionsFromTask(ctx context.Context, arg DetachInspectionExecutionsFromTaskParams) error
 	// 删除目标前解除安装历史的外键引用（历史本身保留，供追溯）。
 	DetachInstallHistoryFromLogTarget(ctx context.Context, logCollectionTargetID sql.NullInt64) error
+	DetachInstallHistoryFromMonitorTarget(ctx context.Context, targetID sql.NullInt64) error
 	DisableAPIToken(ctx context.Context, arg DisableAPITokenParams) error
 	EditMaintenanceWindow(ctx context.Context, arg EditMaintenanceWindowParams) error
 	// conflict: service_id, log_definition_id, deployment_id
@@ -593,6 +605,7 @@ type Querier interface {
 	// `ON CONFLICT DO NOTHING`；② PATCH 的字段白名单从"运行时拼 SET"改成"读回+应用层合并+整行写"；
 	// ③ 宿主总览的四种过滤（有目标/指定 exporter/日志已装/未装）改成 narg + CASE，三条查询共用。
 	GetExporterPackageDefaultPort(ctx context.Context, name string) (uint32, error)
+	GetExporterRetirementState(ctx context.Context, id int64) (GetExporterRetirementStateRow, error)
 	GetHost(ctx context.Context, id int64) (GetHostRow, error)
 	GetHostGroup(ctx context.Context, id int64) (GetHostGroupRow, error)
 	GetHostHardware(ctx context.Context, hostID int64) (GetHostHardwareRow, error)
@@ -620,6 +633,7 @@ type Querier interface {
 	GetJobResultSummary(ctx context.Context, id int64) (GetJobResultSummaryRow, error)
 	GetJobTyped(ctx context.Context, id int64) (GetJobTypedRow, error)
 	GetLatestAlertNotificationEventForAlert(ctx context.Context, arg GetLatestAlertNotificationEventForAlertParams) (GetLatestAlertNotificationEventForAlertRow, error)
+	GetLatestHostRetirement(ctx context.Context, hostID int64) (GetLatestHostRetirementRow, error)
 	GetLatestLinuxAuditTask(ctx context.Context, arg GetLatestLinuxAuditTaskParams) (LinuxAuditTask, error)
 	// 取最近一条安装历史用于"是否有任务在执行中"（NULL 行由 ErrNoRows 表达）。
 	// create_time 用于取消时算时长（该流程的历史行 start_time 为 NULL，只有 create_time
@@ -686,9 +700,12 @@ type Querier interface {
 	// （原实现在 UPDATE 里用 IF(rule_group='',?,rule_group) 与
 	// IF(IFNULL(JSON_LENGTH(rule_snapshot),0)=0,?,rule_snapshot) 表达"已有值优先"，是 MySQL 方言函数）。
 	GetOpenFiringAlertForUpdate(ctx context.Context, fingerprint string) (GetOpenFiringAlertForUpdateRow, error)
+	GetPendingExporterRemoval(ctx context.Context, targetID sql.NullInt64) (GetPendingExporterRemovalRow, error)
+	GetPendingFilebeatRemoval(ctx context.Context, logCollectionTargetID sql.NullInt64) (GetPendingFilebeatRemovalRow, error)
 	GetPendingSchedulerExecution(ctx context.Context, taskID int64) (SchedulerExecution, error)
 	GetProject(ctx context.Context, id int64) (GetProjectRow, error)
 	GetProjectNameByID(ctx context.Context, id int64) (string, error)
+	GetRemainingHostInstallHistoryID(ctx context.Context, hostID sql.NullInt64) (int64, error)
 	// 本文件由 make derive 从 db/queries/mysql/role.sql 派生，禁止手改。
 	// 修改请改 MySQL 源后重新派生；规则见 internal/platform/database/derive 与
 	// docs/architecture/SQL_DESIGN.md §4.6。
@@ -737,6 +754,8 @@ type Querier interface {
 	GetUsernameByID(ctx context.Context, id int32) (string, error)
 	GetWebSSHAuditID(ctx context.Context, id int64) (int64, error)
 	GetWebSSHSessionContent(ctx context.Context, id int64) (GetWebSSHSessionContentRow, error)
+	HasActiveLogTargetAutomationJob(ctx context.Context, logCollectionTargetID sql.NullInt64) (bool, error)
+	HasActiveMonitorTargetAutomationJob(ctx context.Context, targetID sql.NullInt64) (bool, error)
 	// 作业实时输出块（运行期间才存在，结束时由执行方删除）：
 	InsertAutomationJobLogChunk(ctx context.Context, arg InsertAutomationJobLogChunkParams) error
 	InterruptBaselineDispatchTargets(ctx context.Context, arg InterruptBaselineDispatchTargetsParams) error
@@ -853,6 +872,7 @@ type Querier interface {
 	// 语句恒报 1054，被调用点忽略后 tree matcher 永远匹配不上：改成 bs.project_id。
 	ListHostAlertScopeNodes(ctx context.Context, hostID int64) ([]ListHostAlertScopeNodesRow, error)
 	ListHostBusinessChains(ctx context.Context, hostIds []int64) ([]ListHostBusinessChainsRow, error)
+	ListHostDeleteReferences(ctx context.Context, hostIds []int64) ([]ListHostDeleteReferencesRow, error)
 	ListHostDisks(ctx context.Context, hostID int64) ([]ListHostDisksRow, error)
 	ListHostGroupTreeNodes(ctx context.Context) ([]ListHostGroupTreeNodesRow, error)
 	ListHostGroups(ctx context.Context, arg ListHostGroupsParams) ([]ListHostGroupsRow, error)
@@ -874,6 +894,7 @@ type Querier interface {
 	// 避免按主机循环查库）。列与语义同 loadHostLogRenderInput 的实例查询。
 	ListHostLogRenderInstances(ctx context.Context, hostIds []int64) ([]ListHostLogRenderInstancesRow, error)
 	ListHostMonitors(ctx context.Context, hostID int64) ([]ListHostMonitorsRow, error)
+	ListHostRetirements(ctx context.Context, hostIds []int64) ([]ListHostRetirementsRow, error)
 	ListHostSharedLogSourceLinks(ctx context.Context, hostIds []int64) ([]MonitorSharedLogSourceService, error)
 	ListHostSharedLogSources(ctx context.Context, hostIds []int64) ([]ListHostSharedLogSourcesRow, error)
 	ListHostStatisticsStatus(ctx context.Context) ([]ListHostStatisticsStatusRow, error)
@@ -928,6 +949,7 @@ type Querier interface {
 	ListLogFormatTargets(ctx context.Context, serviceID int64) ([]AssetsLogFormatTarget, error)
 	ListLogProcessingRules(ctx context.Context, arg ListLogProcessingRulesParams) ([]MonitorLogProcessingRule, error)
 	ListLogRetentionTiers(ctx context.Context, arg ListLogRetentionTiersParams) ([]MonitorLogRetentionTier, error)
+	ListLogTargetIDsForHostRetirement(ctx context.Context, hostID int64) ([]int64, error)
 	ListLoginAudits(ctx context.Context, arg ListLoginAuditsParams) ([]AuditLoginLog, error)
 	ListMaintenanceHostsByIP(ctx context.Context, ip sql.NullString) ([]ListMaintenanceHostsByIPRow, error)
 	ListMaintenanceRecoveryRecipients(ctx context.Context, alertID int64) ([]ListMaintenanceRecoveryRecipientsRow, error)
@@ -1093,6 +1115,7 @@ type Querier interface {
 	// 失联作业对账：执行进程消失后作业会永久停在 running，由 reaper 回落为 pending 后重新入队。
 	// 判据是 update_time：健康作业每完成一个 item 都会刷新它。
 	ListStaleLogBatchJobs(ctx context.Context, staleBefore time.Time) ([]ListStaleLogBatchJobsRow, error)
+	ListStalePendingHostRetirements(ctx context.Context, staleBefore time.Time) ([]int64, error)
 	ListTasksTyped(ctx context.Context, arg ListTasksTypedParams) ([]ListTasksTypedRow, error)
 	ListTemplateConfigFiles(ctx context.Context, deploymentTemplateID int64) ([]ListTemplateConfigFilesRow, error)
 	ListTemplateControlActions(ctx context.Context, deploymentTemplateID int64) ([]ListTemplateControlActionsRow, error)
@@ -1134,10 +1157,12 @@ type Querier interface {
 	LockHistoricalStreamService(ctx context.Context, serviceID int64) (int64, error)
 	LockHistoricalStreamSettings(ctx context.Context, serviceID int64) ([]int64, error)
 	LockHistoricalStreamTiers(ctx context.Context) ([]int64, error)
+	LockHostForDeletion(ctx context.Context, id int64) (LockHostForDeletionRow, error)
 	LockInspectionBindingCredentialGrant(ctx context.Context, arg LockInspectionBindingCredentialGrantParams) (json.RawMessage, error)
 	LockLinuxAuditRule(ctx context.Context, id int64) (int64, error)
 	LockLogCollectionFilterRuleEnabled(ctx context.Context, id int64) (bool, error)
 	LockLogRetentionTierEnabled(ctx context.Context, id int64) (bool, error)
+	LockLogTargetForRemoval(ctx context.Context, id int64) (LockLogTargetForRemovalRow, error)
 	LockMaintenanceWindow(ctx context.Context, id int64) (MonitorMaintenanceWindow, error)
 	LockManagedAlertDraft(ctx context.Context) (json.RawMessage, error)
 	LockOwnAlertMediaBindingEnabled(ctx context.Context, arg LockOwnAlertMediaBindingEnabledParams) (LockOwnAlertMediaBindingEnabledRow, error)
@@ -1196,6 +1221,7 @@ type Querier interface {
 	MarkLogTargetInstallPending(ctx context.Context, arg MarkLogTargetInstallPendingParams) error
 	MarkLogTargetMainConfigRestarted(ctx context.Context, arg MarkLogTargetMainConfigRestartedParams) error
 	MarkMaintenanceDecision(ctx context.Context, arg MarkMaintenanceDecisionParams) error
+	MarkRemovalInstallHistory(ctx context.Context, id int64) error
 	MarkTargetInstallPending(ctx context.Context, arg MarkTargetInstallPendingParams) error
 	MaxBaselineCategorySort(ctx context.Context, baselineID int64) (int64, error)
 	MaxBaselineItemSort(ctx context.Context, categoryID int64) (int64, error)
@@ -1324,6 +1350,7 @@ type Querier interface {
 	UpdateServiceDependency(ctx context.Context, arg UpdateServiceDependencyParams) error
 	UpdateServiceDependencyType(ctx context.Context, arg UpdateServiceDependencyTypeParams) error
 	UpdateServiceDependencyTypeEnabled(ctx context.Context, arg UpdateServiceDependencyTypeEnabledParams) error
+	UpdateServiceMemberDeploymentConfig(ctx context.Context, arg UpdateServiceMemberDeploymentConfigParams) error
 	UpdateSharedLogSource(ctx context.Context, arg UpdateSharedLogSourceParams) error
 	UpdateSharedLogSourceRevocation(ctx context.Context, arg UpdateSharedLogSourceRevocationParams) error
 	UpdateSoftwarePackageConfig(ctx context.Context, arg UpdateSoftwarePackageConfigParams) error

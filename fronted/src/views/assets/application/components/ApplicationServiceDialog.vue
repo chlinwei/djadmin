@@ -26,7 +26,12 @@
       <a-form :disabled="readOnly" ref="formRef" :model="form" :rules="rules" layout="vertical">
         <a-row :gutter="16">
           <a-col :span="12"><a-form-item name="name" label="服务名称"><a-input v-model:value="form.name" /></a-form-item></a-col>
-          <a-col :span="12"><a-form-item name="code" label="服务编码"><a-input v-model:value="form.code" placeholder="例如 order-cache-prod" /></a-form-item></a-col>
+          <a-col :span="12">
+            <!-- 避免输入法候选文本触发的校验覆盖最终编码的结果。 -->
+            <a-form-item name="code" label="服务编码" validate-trigger="blur">
+              <a-input v-model:value="form.code" placeholder="例如 订单缓存-生产" @input="formRef?.clearValidate('code')" />
+            </a-form-item>
+          </a-col>
           <a-col :span="12">
             <a-form-item name="business_system" label="业务系统">
               <a-select v-model:value="form.business_system" :disabled="scopeLocked || readOnly" show-search :filter-option="filterOption" :options="businessSystemOptions" :getPopupContainer="getPopupContainer" :virtual="false">
@@ -90,7 +95,8 @@
             </a-form-item>
           </a-col>
           <a-col :span="12">
-            <a-form-item name="deployment_template" label="部署模板">
+            <a-form-item name="deployment_template" label="部署模板"
+              :extra="!readOnly && isHaCluster ? 'HA 只管理 VIP 时，选择成员实际使用的控制方式（如 Systemd）。' : undefined">
               <a-select v-model:value="form.deployment_template" show-search :filter-option="filterOption" :options="templateOptions" :getPopupContainer="getPopupContainer" :virtual="false" :placeholder="form.application ? '请选择部署模板' : '请先选择应用'">
                 <template v-if="!readOnly && canCreate" #notFoundContent>
                   <div class="inline-create-empty">
@@ -103,7 +109,7 @@
               </a-select>
             </a-form-item>
           </a-col>
-          <a-col v-if="templateMacros.length" :span="24">
+          <a-col v-if="serviceMacros.length" :span="24">
             <a-form-item label="模板宏">
               <a-alert
                 v-if="missingMacros.length"
@@ -116,7 +122,7 @@
               <a-table
                 :columns="macroTableColumns"
                 :scroll="{ x: 800 }"
-                :data-source="templateMacros"
+                :data-source="serviceMacros"
                 :pagination="false"
                 row-key="name"
                 size="small"
@@ -166,8 +172,8 @@
               <span class="member-name">{{ deploymentLabel(deploymentId) }}</span>
               <EnabledSwitch :read-only="readOnly" v-model:checked="memberEnabled[deploymentId]" />
               <a-space>
-                <AssetFormAction :editable="!readOnly" @open="openDeploymentDialog(deploymentId)" />
-                <a-tooltip v-if="!readOnly" title="删除"><a-button class="delBtn" danger size="small" @click="confirmDeleteDeployment(deploymentId)">删除</a-button></a-tooltip>
+                <AssetFormAction :editable="!readOnly && (deploymentId < 0 ? canCreate : canUpdate)" @open="openDeploymentDialog(deploymentId)" />
+                <a-tooltip v-if="!readOnly" title="删除"><a-button class="delBtn" danger size="small" @click="confirmDeleteDeployment(deploymentId)">移除</a-button></a-tooltip>
               </a-space>
             </div>
           </a-col>
@@ -214,11 +220,13 @@
       </a-form>
     </a-spin>
     <DeploymentDialog
-      :read-only="readOnly || (!!selectedDeploymentId && !canUpdate)"
+      defer-save
+      :draft-value="deploymentDrafts[selectedDeploymentId]"
+      :read-only="readOnly || (selectedDeploymentId > 0 ? !canUpdate : !canCreate)"
       :open="deploymentDialogOpen"
-      :deployment-id="selectedDeploymentId"
-      :application-service-id="form.id"
+      :deployment-id="selectedDeploymentId > 0 ? selectedDeploymentId : null"
       :environment-id="form.environment"
+      :instance-macros="instanceMacros"
       @update:open="deploymentDialogOpen = $event"
       @saved="handleDeploymentSaved"
     />
@@ -337,6 +345,8 @@ const deploymentRecords = ref([])
 const versionRecords = ref([])
 const templateRecords = ref([])
 const selectedDeploymentIds = ref([])
+const deploymentDrafts = reactive({})
+let nextDraftId = -1
 const memberEnabled = reactive({})
 const environmentRecords = ref([])
 const retentionTierRecords = ref([])
@@ -384,7 +394,7 @@ const rules = computed(() => ({
   name: [{ required: true, message: '请输入服务名称' }],
   code: [
     { required: true, message: '请输入服务编码' },
-    { pattern: /^[A-Za-z0-9][A-Za-z0-9_-]*$/, message: '编码仅支持大小写字母、数字、下划线和连字符' },
+    { pattern: /^[\p{Script=Han}A-Za-z0-9][\p{Script=Han}A-Za-z0-9_-]*$/u, message: '编码仅支持中文、大小写字母、数字、下划线和连字符' },
   ],
   business_system: [{ required: true, message: '请选择业务系统' }],
   application: form.topology_type === 'standalone' || !profileHasFixedApplication.value ? [{ required: true, message: '请选择应用' }] : [],
@@ -406,10 +416,12 @@ const versionOptions = computed(() => versionRecords.value
   .map((item) => ({ label: item.version, value: item.id })))
 const templateOptions = computed(() => templateRecords.value
   .filter((item) => item.application === form.application && (props.readOnly || item.enabled))
-  .filter((item) => props.readOnly || (isHaCluster.value ? item.control_type === 'external_ha' : item.control_type !== 'external_ha'))
+  // HA 可以只接管 VIP，成员进程仍按部署模板独立管理。
+  .filter((item) => props.readOnly || isHaCluster.value || item.control_type !== 'external_ha')
   .map((item) => ({ label: item.name, value: item.id })))
 const selectedTemplate = computed(() => templateRecords.value.find((item) => item.id === form.deployment_template) || null)
 const templateMacros = computed(() => selectedTemplate.value?.macro_definitions || [])
+const serviceMacros = computed(() => templateMacros.value.filter(macro => macro.per_instance !== true))
 const macroTableColumns = computed(() => [
   { title: '宏 Key', key: 'name', width: 220 },
   { title: '值', key: 'value', width: 280 },
@@ -426,13 +438,13 @@ const macroValue = (macro) => {
   return override === undefined ? (macro.value || '') : override
 }
 const hasMacroOverride = (name) => macroOverride(name) !== undefined
-// 模板宏必须"有值"才能保存：要么模板给了默认值（继承），要么本服务自己填。
-//
-// 为什么不能空着：下发时 `${VAR}` 按"模板默认 → 服务覆盖 → 实例变量"的顺序找值，一个都没有时
-// 要么整台实例被跳过（下发告警里只说"路径含未定义宏"），要么被替换成空串拼出坏路径
-// （如 `/catalina.out`），Filebeat 监听不到文件、采集静默为空。两者都是"事后才发现"的坑，
-// 所以在保存这一步就拦住——**模板没给默认值 = 本服务必填**。
-const missingMacros = computed(() => templateMacros.value
+const instanceMacros = computed(() => templateMacros.value.filter(macro => macro.per_instance === true)
+  .map(macro => ({ ...macro, inherited: macroValue(macro) })))
+function instanceMacroValue(deploymentId, macro) {
+  const deployment = deploymentDrafts[deploymentId] ?? deploymentRecords.value.find(item => item.id === deploymentId)
+  return String(deployment?.runtime_variables?.[macro.name] ?? macro.inherited ?? '').trim()
+}
+const missingMacros = computed(() => serviceMacros.value
   .filter((macro) => !String(macroValue(macro) ?? '').trim()))
 const isMacroMissing = (macro) => missingMacros.value.some((item) => item.name === macro.name)
 const missingMacrosText = computed(() => missingMacros.value.map((macro) => macroKeyLabel(macro.name)).join('、'))
@@ -450,7 +462,7 @@ const filterOption = (input, option) => String(option?.label || '').toLowerCase(
 
 // 已关联实例要按全量记录取名，按当前应用过滤会让跨应用实例回退成「实例 ID」。
 function deploymentLabel(deploymentId) {
-  const deployment = deploymentRecords.value.find((item) => item.id === deploymentId)
+  const deployment = deploymentDrafts[deploymentId] ?? deploymentRecords.value.find((item) => item.id === deploymentId)
   return deployment ? deploymentOptionLabel(deployment) : `实例 ${deploymentId}`
 }
 
@@ -526,73 +538,47 @@ function handleTemplateCreated(template) {
 
 async function openDeploymentDialog(deploymentId = null) {
   if (deploymentId == null ? props.readOnly || !canCreate.value : !canView.value) return
-  // 已有实例独立保存；编辑不能被父服务未完成的字段或尚未保存的关联阻塞。
+  // 已有成员的本地编辑不必先完成父表单校验。
   if (deploymentId != null) {
     selectedDeploymentId.value = deploymentId
     deploymentDialogOpen.value = true
     return
   }
-  // 部署实例强依赖服务上的版本与模板，缺失时先在本表单补齐，避免子弹窗提交必然失败。
   const current = loadGeneration
   try {
-    await formRef.value.validate(['application_version', 'deployment_template'])
-    if (!form.id) {
-      await formRef.value.validate([
-        'name', 'code', 'business_system', 'application', 'environment',
-        'topology_type', 'application_version', 'deployment_template', 'log_retention_tier',
-      ])
-    }
+    await formRef.value.validate(['environment', 'application_version', 'deployment_template'])
   } catch {
     // 校验失败由表单显示字段提示，不让正常的校验拒绝冒到按钮事件层。
     return
   }
   if (current !== loadGeneration || props.readOnly || !canCreate.value) return
-  if (!form.id) {
-    const payload = { ...form, draft: true }
-    payload.cluster_profile = payload.topology_type === 'cluster' ? payload.cluster_profile : null
-    try {
-      const response = await saveApplicationService(payload)
-      if (current !== loadGeneration) return
-      form.id = response?.data?.data?.id
-      emit('saved')
-    } catch (error) {
-      message.error(error?.response?.data?.msg || error?.message || '保存服务草稿失败')
-      return
-    }
-  }
-  await nextTick()
-  if (current !== loadGeneration || props.readOnly) return
-  formRef.value?.clearValidate()
   selectedDeploymentId.value = deploymentId
   deploymentDialogOpen.value = true
 }
 
 function handleDeploymentSaved(deployment) {
-  if (props.readOnly || !deployment?.id) return
-  if (deploymentRecords.value.some((item) => item.id === deployment.id)) {
-    deploymentRecords.value = deploymentRecords.value.map((item) => item.id === deployment.id ? { ...item, ...deployment } : item)
-  } else {
-    deploymentRecords.value = [...deploymentRecords.value, deployment]
+  if (props.readOnly || !deployment) return
+  const existingKey = selectedDeploymentId.value
+  if (existingKey > 0 ? !canUpdate.value : !canCreate.value) return
+  const key = existingKey ?? nextDraftId--
+  deploymentDrafts[key] = deployment
+  if (existingKey == null) {
+    selectedDeploymentIds.value = [...selectedDeploymentIds.value, key]
+    memberEnabled[key] = deployment.enabled !== false
   }
-  if (!selectedDeploymentIds.value.includes(deployment.id)) {
-    selectedDeploymentIds.value = [...selectedDeploymentIds.value, deployment.id]
-  }
-  memberEnabled[deployment.id] = deployment.enabled !== false
-  selectedDeploymentId.value = null
 }
 
 function confirmDeleteDeployment(deploymentId) {
   if (props.readOnly) return
-  const deployment = deploymentRecords.value.find((item) => item.id === deploymentId)
   openDeleteConfirm({
-    title: '删除部署实例',
-    summary: '删除后该实例将从当前逻辑服务中移除。',
+    title: '移除部署成员',
+    summary: '保存逻辑服务后才生效，不会删除已登记的部署实例。',
     items: [deploymentLabel(deploymentId)],
     onConfirm: async () => {
       if (props.readOnly) return
       selectedDeploymentIds.value = selectedDeploymentIds.value.filter((id) => id !== deploymentId)
       delete memberEnabled[deploymentId]
-      message.success(`${deployment?.instance_name || '部署实例'}已从当前逻辑服务移除`)
+      delete deploymentDrafts[deploymentId]
     },
   })
 }
@@ -728,13 +714,15 @@ async function initialize() {
 }
 
 async function submit() {
-  if (props.readOnly || loading.value) return
+  if (props.readOnly || loading.value || saving.value || deploymentDialogOpen.value) return
+  const current = loadGeneration
   // 校验失败是正常交互（红字提示补字段），catch 住避免未处理的 Promise 拒绝刷控制台
   try {
     await formRef.value.validate()
   } catch {
     return
   }
+  if (current !== loadGeneration || props.readOnly || saving.value || deploymentDialogOpen.value) return
   const minimumMemberCount = isHaCluster.value ? 2 : 1
   if (selectedDeploymentIds.value.length < minimumMemberCount) {
     message.error(isHaCluster.value ? 'HA 集群至少需要两个成员实例' : form.topology_type === 'standalone' ? '请选择部署实例' : '请选择至少一个后端成员实例')
@@ -746,7 +734,13 @@ async function submit() {
     message.error(`模板宏值不能为空：${missingMacrosText.value}（请填写值，或重置为模板默认值）`)
     return
   }
-  if (props.readOnly) return
+  for (const deploymentId of selectedDeploymentIds.value) {
+    const missing = instanceMacros.value.find(macro => !instanceMacroValue(deploymentId, macro))
+    if (missing) {
+      message.error(`${deploymentLabel(deploymentId)} 缺少 ${macroKeyLabel(missing.name)}`)
+      return
+    }
+  }
   saving.value = true
   try {
     const payload = { ...form }
@@ -756,10 +750,16 @@ async function submit() {
     if (payload.topology_type === 'load_balancer') {
       payload.cluster_profile = null
     }
-    payload.member_configs = selectedDeploymentIds.value.map((deployment) => ({
-      deployment,
-      enabled: memberEnabled[deployment] !== false,
-    }))
+    payload.member_configs = selectedDeploymentIds.value.map((key) => {
+      const member = { enabled: memberEnabled[key] !== false }
+      if (key > 0) member.deployment = key
+      const draft = deploymentDrafts[key]
+      if (draft) {
+        const { host, instance_name, enabled, remark, runtime_variables } = draft
+        member.deployment_config = { host, instance_name, enabled, remark, runtime_variables }
+      }
+      return member
+    })
     // **不提交 log_settings**（逐条日志的覆盖值）：这个弹窗不再编辑它们（统一在日志中心
     // 「日志配置」里改），而那个字段是**整表替换**语义——提交空集合会把该服务已有的
     // 采集开关/档位/过滤覆盖值全部删掉。字段缺省（null）= 后端整块跳过，一行都不动。
@@ -778,6 +778,8 @@ watch([() => props.open, () => props.serviceId, () => props.copyServiceId, () =>
   loadGeneration++
   for (const dialog of [deploymentDialogOpen, businessSystemDialogOpen, environmentDialogOpen, clusterProfileDialogOpen,
     applicationDialogOpen, versionDialogOpen, templateDialogOpen]) dialog.value = false
+  selectedDeploymentId.value = null
+  for (const key of Object.keys(deploymentDrafts)) delete deploymentDrafts[key]
   if (visible) {
     selectedDeploymentIds.value = []
     for (const key of Object.keys(memberEnabled)) delete memberEnabled[key]
@@ -856,6 +858,9 @@ watch(() => form.cluster_profile, () => {
   if (props.readOnly) return
   if (form.topology_type === 'cluster' && selectedProfile.value?.application) {
     form.application = selectedProfile.value.application
+  }
+  if (!loading.value && form.deployment_template && !templateOptions.value.some((item) => item.value === form.deployment_template)) {
+    form.deployment_template = null
   }
 })
 </script>

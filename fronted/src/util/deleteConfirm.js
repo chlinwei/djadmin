@@ -101,6 +101,7 @@ export function openDeleteConfirm(options = {}) {
           resolve(true)
           return
         }
+
         try {
           await onConfirm()
           resolve(true)
@@ -117,5 +118,14 @@ export function openDeleteConfirm(options = {}) {
         resolve(false)
       },
     })
+  })
+}
+
+export function showDeleteBlocked({ title, summary, items }) {
+  Modal.warning({
+    title,
+    centered: true,
+    okText: '关闭',
+    content: buildDeleteContent(summary, items),
   })
 }

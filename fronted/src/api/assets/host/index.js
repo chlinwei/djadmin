@@ -21,8 +21,16 @@ export function saveOrCreateHost(obj) {
     return requestUtil.patch(prefix + obj.id + '/', obj)
 }
 
+export function getHostDeleteReferences(ids) {
+    return requestUtil.get(prefix + 'delete-references/', { ids: ids.join(',') }, null, { suppressBusinessErrorMessage: true })
+}
+
+export function getHostRetirements(ids) {
+    return requestUtil.get(prefix + 'retirements/', { ids: ids.join(',') })
+}
+
 export function batchDeleteHost(ids) {
-    return requestUtil.post(prefix + 'batch-delete/', { ids })
+    return requestUtil.post(prefix + 'batch-delete/', { ids }, null, { suppressBusinessErrorMessage: true })
 }
 
 

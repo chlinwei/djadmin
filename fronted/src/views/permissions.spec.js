@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import Antd from 'ant-design-vue'
+import Antd, { Modal } from 'ant-design-vue'
 import { computed, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import store from '@/store'
@@ -9,6 +9,7 @@ import request, { getMediaUrl } from '@/util/request'
 import Scheduler from './sys/scheduler/index.vue'
 import SysConfig from './sys/sysconfig/index.vue'
 import Media from './monitor/media/index.vue'
+import LogCollectors from './monitor/log-collectors/index.vue'
 import Baseline from './security/baseline/index.vue'
 import Footer from '@/layout/footer/index.vue'
 import FilePanel from './assets/host/webssh/components/WebsshFilePanel/index.vue'
@@ -81,6 +82,35 @@ function buttons(text) {
 }
 
 describe('分离读取、修改与执行权限', () => {
+  it('Filebeat 删除受理后显示作业进度，卸载失败时显示主机与原因', async () => {
+    const url = 'monitor/log-targets/batch-jobs/100/'
+    const get = request.get.getMockImplementation()
+    let finish
+    request.get.mockImplementation((path, ...args) =>
+      path === url ? new Promise((resolve) => { finish = resolve }) : get(path, ...args))
+    request.post.mockResolvedValueOnce(response({ id: 100, total_count: 1, status: 'pending' }))
+    const confirm = vi.spyOn(Modal, 'confirm').mockImplementation(() => {})
+    try {
+      await render(LogCollectors, ['monitor:view', 'monitor:log_collect:view', 'monitor:log_collect:execute', 'monitor:log_collect:delete'])
+      wrapper.vm.openDeleteConfirmFor({ id: 12, host_name: 'host-a', agent_installed: true })
+      await confirm.mock.calls[0][0].onOk()
+      expect(request.post).toHaveBeenCalledWith('monitor/log-targets/batch-delete/', { ids: [12] })
+      expect(request.get).toHaveBeenCalledWith(url)
+      expect(wrapper.vm.batchJob.status).toBe('pending')
+      expect(wrapper.vm.batchJobTitle).toBe('卸载并删除 Filebeat进度')
+
+      finish(response({
+        id: 100, status: 'failed', total_count: 1, failed_count: 1, success_count: 0, pending_count: 0,
+        is_running: false, items: [{ id: 1, host_name: 'host-a', status: 'failed', message: 'host agent is offline' }],
+      }))
+      await flushPromises()
+      expect(document.body.textContent).toContain('host agent is offline')
+      expect(document.body.textContent).toContain('host-a')
+    } finally {
+      confirm.mockRestore()
+    }
+  })
+
   it.each([null, undefined, 'admin'])('初始化权限为 %s 时保持空数组而不是授予权限', (missing) => {
     store.commit('add_perms', missing)
     store.commit('add_role_codes', missing)

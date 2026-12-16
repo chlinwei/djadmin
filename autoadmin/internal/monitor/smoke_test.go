@@ -126,6 +126,33 @@ func TestSmokeTargetDomainQueriesAgainstRealDatabase(t *testing.T) {
 		t.Fatalf("宿主行字段不符：%+v", hostRows[0])
 	}
 
+	if err = queries.UpdateMonitorTargetPatch(ctx, db.UpdateMonitorTargetPatchParams{
+		ExporterType: "node_exporter", ScrapePort: 9101, ManagedEnabled: false,
+		Labels: []byte(`{"env":"smoke"}`), UpdateTime: now, ID: targetID,
+	}); err != nil {
+		t.Fatalf("停用目标：%v", err)
+	}
+	search := sql.NullString{String: "smoke-monitor-" + suffix, Valid: true}
+	for _, exporterType := range []string{"", "node_exporter"} {
+		for _, filter := range []struct {
+			managed string
+			count   int64
+		}{{"true", 0}, {"false", 1}} {
+			count, err := queries.CountMonitorHosts(ctx, db.CountMonitorHostsParams{
+				SearchPattern: search, GroupFilter: "", ExporterType: exporterType, ManagedFilter: filter.managed,
+			})
+			if err != nil || count != filter.count {
+				t.Fatalf("停用后计数：类型=%q 纳管=%s 得到 %d, %v，期望 %d", exporterType, filter.managed, count, err, filter.count)
+			}
+			rows, err := queries.ListMonitorHosts(ctx, db.ListMonitorHostsParams{
+				SearchPattern: search, GroupFilter: "", ExporterType: exporterType, ManagedFilter: filter.managed, Limit: 10,
+			})
+			if err != nil || int64(len(rows)) != filter.count || (filter.count == 1 && rows[0].ID != hostID) {
+				t.Fatalf("停用后列表：类型=%q 纳管=%s 得到 %+v, %v", exporterType, filter.managed, rows, err)
+			}
+		}
+	}
+
 	// 4) 安装历史：建 → 读最新 → 收尾（时长由应用层写入）→ 取消。
 	historyID, err := queries.CreateTargetInstallHistory(ctx, db.CreateTargetInstallHistoryParams{
 		CreateTime: now, UpdateTime: now, Action: "install",

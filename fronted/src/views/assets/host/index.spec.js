@@ -3,6 +3,7 @@ import { defineComponent, h, KeepAlive, reactive, ref } from 'vue'
 import { mount, shallowMount } from '@vue/test-utils'
 
 const routerPush = vi.hoisted(() => vi.fn())
+const useIntegratedRouter = vi.hoisted(() => ({ value: false }))
 
 vi.mock('@/api/assets/host/index.js', () => ({
   batchDeleteHost: vi.fn(() => Promise.resolve({ data: { code: 200, data: {} } })),
@@ -22,6 +23,7 @@ vi.mock('@/api/assets/host/index.js', () => ({
     })
   ),
   getHostList: vi.fn(() => Promise.resolve({ data: { code: 200, data: { results: [], count: 0 } } })),
+  getHostRetirements: vi.fn(() => Promise.resolve({ data: { code: 200, data: { results: [] } } })),
   getHostStatistics: vi.fn(() => Promise.resolve({ data: { code: 200, data: {
     environments: [{ id: 9, name: '生产' }, { id: 12, name: '测试' }],
   } } })),
@@ -130,8 +132,8 @@ vi.mock('vue-router', async () => {
   const route = reactive({ query: {}, path: '/assets/hosts/index', name: '主机管理' })
   return {
     ...actual,
-    useRoute: () => route,
-    useRouter: () => ({
+    useRoute: () => useIntegratedRouter.value ? actual.useRoute() : route,
+    useRouter: () => useIntegratedRouter.value ? actual.useRouter() : ({
       push: routerPush,
       resolve: vi.fn(() => ({ href: '/assets/hosts/webssh' })),
       replace: vi.fn(() => Promise.resolve()),
@@ -144,8 +146,8 @@ import { listAgentPackages } from '@/api/assets/agentPackage.js'
 import * as hostGroupApi from '@/api/assets/hostgroup/index.js'
 import store from '@/store'
 import { openDeleteConfirm } from '@/util/deleteConfirm'
-import { Button, Col, Empty, Input, RadioButton, RadioGroup, Row, Spin, Table, Tooltip, message } from 'ant-design-vue'
-import { useRoute } from 'vue-router'
+import Antd, { Button, Col, Empty, Input, RadioButton, RadioGroup, Row, Spin, Table, Tooltip, message } from 'ant-design-vue'
+import { createMemoryHistory, createRouter, RouterView, useRoute } from 'vue-router'
 import permission from '@/directives/permission'
 import HostPage from './index.vue'
 import BatchLoginSettings from './components/BatchLoginSettings.vue'
@@ -159,6 +161,84 @@ const flushPromises = async () => {
 describe('Host Agent 凭证安装与主机编辑保存', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it('弹窗展开下拉后保存主机并提交 Agent 跳转，缓存切换无 DOM 锚点报错', async () => {
+    const renderError = vi.fn()
+    const host = { id: 101, instance_name: 'host-101', ip: '192.0.2.10', agent_online: true }
+    let rows = [host]
+    hostApi.getHostList.mockImplementation(() => Promise.resolve({ data: { code: 200, data: { results: rows, count: 1 } } }))
+    hostApi.getHostById.mockResolvedValueOnce({ data: { code: 200, data: host } })
+    hostApi.saveOrCreateHost.mockImplementationOnce(async (form) => {
+      rows = [{ ...host, instance_name: form.instance_name, agent_online: false }]
+      return { data: { code: 200 } }
+    })
+    hostApi.installAgents.mockResolvedValueOnce({ data: { code: 200, data: { automation_job_id: 1023 } } })
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/assets/hosts/index', name: '主机管理', component: HostPage },
+        { path: '/sys/automation/logs', name: '运行记录中心', component: defineComponent({
+          setup: () => {
+            const route = useRoute()
+            return () => h('p', `运行记录 ${route.query.job_id}`)
+          },
+        }) },
+      ],
+    })
+    const App = defineComponent({
+      setup: () => () => h(RouterView, null, {
+        default: ({ Component, route }) => h(KeepAlive, null, {
+          default: () => h(Component, { key: route.path }),
+        }),
+      }),
+    })
+    await router.push('/assets/hosts/index')
+    useIntegratedRouter.value = true
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [router, Antd], stubs: { FontAwesomeIcon: true, transition: false }, directives: { permission },
+        config: { errorHandler: renderError } },
+    })
+    try {
+      await flushPromises()
+      const state = wrapper.getComponent(HostPage).vm.$.setupState
+      const hostRoot = wrapper.get('.host-page-root').element
+      await state.onSaveOrCreate(101)
+      await flushPromises()
+      const editDialog = [...document.querySelectorAll('.ant-modal-content')]
+        .find((element) => element.querySelector('.ant-modal-title')?.textContent === '编辑主机')
+      editDialog.querySelector('.ant-select-selector').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      await flushPromises()
+      expect(editDialog.querySelector('.ant-select-dropdown')).not.toBeNull()
+      state.form.instance_name = 'host-renamed'
+      await state.handleOk()
+      await vi.waitFor(() => expect(wrapper.text()).toContain('host-renamed'))
+      expect(renderError.mock.calls.map(([error]) => error.stack)).toEqual([])
+      state.onSelectChange([101])
+      state.openAgentManage()
+      await flushPromises()
+      state.agentManageOperation = 'install'
+      state.agentManageCredentialId = 2
+      await state.submitAgentManage()
+      expect(hostApi.installAgents).toHaveBeenCalledWith({ host_ids: [101], operation: 'install', credential_id: 2 })
+      await vi.waitFor(() => {
+        expect(renderError.mock.calls.map(([error]) => error.stack)).toEqual([])
+        expect(wrapper.text()).toContain('运行记录 1023')
+      })
+      expect(hostRoot.isConnected).toBe(false)
+      await router.push('/assets/hosts/index')
+      await flushPromises()
+      expect(wrapper.getComponent(HostPage).vm.$.setupState).toBe(state)
+      expect(wrapper.get('.host-page-root').element).toBe(hostRoot)
+      expect(wrapper.find('.selectedItems').exists()).toBe(false)
+      expect(wrapper.text()).toContain('host-renamed')
+      expect(renderError.mock.calls.map(([error]) => error.stack)).toEqual([])
+    } finally {
+      wrapper.unmount()
+      useIntegratedRouter.value = false
+      hostApi.getHostList.mockImplementation(() => Promise.resolve({ data: { code: 200, data: { results: [], count: 0 } } }))
+    }
   })
 
   it('主机弹窗统一保存，审计下发未确认时保留弹窗', async () => {
@@ -601,11 +681,16 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
     try {
       await flushPromises()
       const state = wrapper.vm.$.setupState
+      expect(state.filteredGroups.map(({ name }) => name)).toEqual(['未分组'])
+      expect(wrapper.findComponent(Empty).exists()).toBe(false)
+      state.groupSearchText = 'no-match'
+      await wrapper.vm.$nextTick()
       expect(wrapper.find('.ant-empty-description').text()).toBe('暂无分组')
       state.groupLoading = true
       await wrapper.vm.$nextTick()
       expect(wrapper.findComponent(Empty).exists()).toBe(false)
       state.groupLoading = false
+      state.groupSearchText = ''
       state.groups = [{ key: 7, name: 'testing', host_count: 2 }]
       await wrapper.vm.$nextTick()
       expect(wrapper.findComponent(Empty).exists()).toBe(false)
@@ -637,10 +722,69 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
     await state.onGroupSelect(state.groups[0])
     expect(state.selectedGroupName).toBe('Testing')
     expect(hostApi.getHostList).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 7, page: 1 }))
+    state.groupSearchText = '未分组'
+    expect(state.filteredGroups.map(({ name }) => name)).toEqual(['未分组'])
+    state.pagination.current = 3
+    await state.onGroupSelect(state.filteredGroups[0])
+    expect(state.selectedGroupName).toBe('未分组')
+    expect(hostApi.getHostList).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 'ungrouped', page: 1 }))
+    expect(state.groupOptions.map(({ value }) => value)).toEqual([7, 8])
     await state.selectAllGroups()
     expect(state.selectedGroupId).toBe(0)
     expect(hostApi.getHostList.mock.calls.at(-1)[0]).not.toHaveProperty('group_id')
     wrapper.unmount()
+  })
+
+  it('点击分组名称筛选主机，右键编辑才打开分组表单', async () => {
+    hostGroupApi.getHostGroupTree.mockResolvedValueOnce({ data: { code: 200, data: [
+      { id: 7, name: 'wuhan', host_count: 71 },
+    ] } })
+    const wrapper = mount(HostPage, {
+      global: { plugins: [Antd], stubs: { Dialog: true, FontAwesomeIcon: true }, directives: { permission: () => {} } },
+    })
+    try {
+      await flushPromises()
+      const groupRow = wrapper.findAll('.group-list-scroll [role="menuitem"]').find((row) => row.text().includes('wuhan'))
+      const groupName = groupRow.findAll('a, span').find((element) => element.text() === 'wuhan')
+      await groupName.trigger('click')
+      await flushPromises()
+      expect(hostApi.getHostList).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 7, page: 1 }))
+      const state = wrapper.vm.$.setupState
+      expect(state.groupDialogVisible).toBe(false)
+
+      await groupName.trigger('contextmenu')
+      await wrapper.findAll('.group-context-menu [role="menuitem"]').find((item) => item.text() === '编辑').trigger('click')
+      expect(state.groupDialogVisible).toBe(true)
+      expect(state.groupDialogId).toBe(7)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('未分组列表请求失败时显示接口原因，刷新可恢复', async () => {
+    const wrapper = mount(HostPage, {
+      global: { plugins: [Antd], stubs: { Dialog: true, FontAwesomeIcon: true }, directives: { permission: () => {} } },
+    })
+    try {
+      await flushPromises()
+      hostApi.getHostList.mockRejectedValueOnce(Object.assign(new Error('Request failed'), {
+        response: { data: { code: 400, msg: '无效请求参数' } },
+      }))
+      const groupRow = wrapper.findAll('.group-list-scroll [role="menuitem"]').find((row) => row.text() === '未分组')
+      await groupRow.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.host-card [role="alert"]').text()).toContain('无效请求参数')
+      expect(wrapper.find('.host-card .ant-table').exists()).toBe(false)
+
+      await wrapper.findAll('button.refresh-btn').find((button) => button.text().replace(/\s/g, '') === '刷新' &&
+        !button.element.closest('.host-group-panel')).trigger('click')
+      await flushPromises()
+      expect(hostApi.getHostList).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 'ungrouped' }))
+      expect(wrapper.find('.host-card [role="alert"]').exists()).toBe(false)
+      expect(wrapper.find('.host-card .ant-table').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('非空分组不可删除，空分组通过公共确认并检查逐项结果', async () => {
@@ -796,6 +940,8 @@ describe('Host Agent 凭证安装与主机编辑保存', () => {
     expect(payload.host_ids).toEqual([101])
     expect(payload.credential_id).toBe(2)
     expect(payload.operation).toBe('install')
+    expect(routerPush).toHaveBeenCalledWith({ path: '/sys/automation/logs', query: { job_id: '1' } })
+    wrapper.unmount()
   })
 
   it('blocks update submission when the selected host agent is offline', async () => {

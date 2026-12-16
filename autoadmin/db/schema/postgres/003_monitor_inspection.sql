@@ -373,3 +373,4 @@ CREATE TABLE monitor_log_batch_job_item (
 );
 
 CREATE INDEX monitor_log_batch_job_item_batch_job_id_idx ON monitor_log_batch_job_item (batch_job_id);
+CREATE INDEX monitor_log_batch_job_item_host_id_idx ON monitor_log_batch_job_item (host_id, id);

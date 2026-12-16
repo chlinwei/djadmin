@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -11,6 +12,26 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 )
+
+func TestRedisDeploymentsResolveDistinctSystemdUnitsOnOneHost(t *testing.T) {
+	var members []db.ListDeploymentControlContextsRow
+	for port := 7001; port <= 7006; port++ {
+		row := db.ListDeploymentControlContextsRow{
+			InstanceName: "redis-host", DeploymentInstanceName: fmt.Sprintf("redis-%d", port),
+			ServiceName:      "redis@${MAIN_PORT}.service",
+			MacroDefinitions: json.RawMessage(`[{"name":"MAIN_PORT","per_instance":true}]`),
+			RuntimeVariables: json.RawMessage(fmt.Sprintf(`{"MAIN_PORT":"%d"}`, port)),
+		}
+		members = append(members, row)
+		params, err := deploymentControlParams(row, nil)
+		if err != nil || params["service_name"] != fmt.Sprintf("redis@%d.service", port) {
+			t.Fatalf("node %d: params=%v error=%v", port, params, err)
+		}
+	}
+	if err := validateDeploymentInstanceMacros(members); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestDeploymentControlMacroPrecedence(t *testing.T) {
 	for _, test := range []struct {

@@ -47,10 +47,10 @@ func (q *Queries) CountLoginAudits(ctx context.Context, arg CountLoginAuditsPara
 }
 
 const countWebSSHSessions = `-- name: CountWebSSHSessions :one
-SELECT COUNT(*) FROM assets_webssh_session_log s JOIN assets_host h ON h.id = s.host_id
+SELECT COUNT(*) FROM assets_webssh_session_log s LEFT JOIN assets_host h ON h.id = s.protected_host_id
 WHERE (s.status = $1 OR $1 IS NULL)
   AND (s.username LIKE $2 OR $2 IS NULL)
-  AND (s.username LIKE $3 OR h.instance_name LIKE $4 OR h.ip LIKE $5 OR $3 IS NULL)
+  AND (s.username LIKE $3 OR COALESCE(h.instance_name, s.host_name_snapshot) LIKE $4 OR COALESCE(h.ip, s.host_ip_snapshot) LIKE $5 OR $3 IS NULL)
   AND (s.output_content LIKE $6 OR $6 IS NULL)
   AND (s.start_time >= $7 OR $7 IS NULL)
   AND (s.start_time <= $8 OR $8 IS NULL)
@@ -86,9 +86,9 @@ func (q *Queries) CountWebSSHSessions(ctx context.Context, arg CountWebSSHSessio
 const getWebSSHSessionContent = `-- name: GetWebSSHSessionContent :one
 SELECT s.id, s.status, s.start_time, s.end_time, s.duration_seconds,
        s.input_content, s.output_content, s.recorded_content_bytes, s.is_content_truncated,
-       s.host_id, COALESCE(h.instance_name, CONCAT('Host-', h.id)) AS host_name, h.ip AS host_ip,
+       s.host_id, COALESCE(h.instance_name, NULLIF(s.host_name_snapshot, ''), CONCAT('Host-', s.host_id)) AS host_name, COALESCE(h.ip, s.host_ip_snapshot) AS host_ip,
        s.username, s.effective_username, s.client_ip, s.close_code, s.error_message
-FROM assets_webssh_session_log s JOIN assets_host h ON h.id = s.host_id
+FROM assets_webssh_session_log s LEFT JOIN assets_host h ON h.id = s.protected_host_id
 WHERE s.id = $1 LIMIT 1
 `
 
@@ -104,7 +104,7 @@ type GetWebSSHSessionContentRow struct {
 	IsContentTruncated   bool           `json:"is_content_truncated"`
 	HostID               int64          `json:"host_id"`
 	HostName             sql.NullString `json:"host_name"`
-	HostIp               sql.NullString `json:"host_ip"`
+	HostIp               string         `json:"host_ip"`
 	Username             string         `json:"username"`
 	EffectiveUsername    string         `json:"effective_username"`
 	ClientIp             string         `json:"client_ip"`
@@ -199,15 +199,15 @@ func (q *Queries) ListLoginAudits(ctx context.Context, arg ListLoginAuditsParams
 }
 
 const listWebSSHSessions = `-- name: ListWebSSHSessions :many
-SELECT s.id, s.host_id AS host, COALESCE(h.instance_name, CONCAT('Host-', h.id)) AS host_name, h.ip AS host_ip,
+SELECT s.id, s.host_id AS host, COALESCE(h.instance_name, NULLIF(s.host_name_snapshot, ''), CONCAT('Host-', s.host_id)) AS host_name, COALESCE(h.ip, s.host_ip_snapshot) AS host_ip,
        s.user_id, s.username, s.client_ip, s.user_agent,
       s.status,
        s.start_time, s.end_time, s.duration_seconds, s.close_code, s.error_message,
        s.input_bytes, s.command_count, s.recorded_content_bytes, s.is_content_truncated
-FROM assets_webssh_session_log s JOIN assets_host h ON h.id = s.host_id
+FROM assets_webssh_session_log s LEFT JOIN assets_host h ON h.id = s.protected_host_id
 WHERE (s.status = $3 OR $3 IS NULL)
   AND (s.username LIKE $4 OR $4 IS NULL)
-  AND (s.username LIKE $5 OR h.instance_name LIKE $6 OR h.ip LIKE $7 OR $5 IS NULL)
+  AND (s.username LIKE $5 OR COALESCE(h.instance_name, s.host_name_snapshot) LIKE $6 OR COALESCE(h.ip, s.host_ip_snapshot) LIKE $7 OR $5 IS NULL)
   AND (s.output_content LIKE $8 OR $8 IS NULL)
   AND (s.start_time >= $9 OR $9 IS NULL)
   AND (s.start_time <= $10 OR $10 IS NULL)
@@ -231,7 +231,7 @@ type ListWebSSHSessionsRow struct {
 	ID                   int64          `json:"id"`
 	Host                 int64          `json:"host"`
 	HostName             sql.NullString `json:"host_name"`
-	HostIp               sql.NullString `json:"host_ip"`
+	HostIp               string         `json:"host_ip"`
 	UserID               sql.NullInt32  `json:"user_id"`
 	Username             string         `json:"username"`
 	ClientIp             string         `json:"client_ip"`

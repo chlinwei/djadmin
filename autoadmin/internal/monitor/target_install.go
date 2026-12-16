@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"autoadmin/internal/platform/database"
 	db "autoadmin/internal/platform/database/generated"
 
 	"context"
@@ -42,7 +43,7 @@ type targetInstallRow struct {
 	Architecture   string
 }
 
-func loadMonitorTargetRow(ginContext *gin.Context, pool *sql.DB, id int64) (targetInstallRow, error) {
+func loadMonitorTargetRow(ginContext context.Context, pool *sql.DB, id int64) (targetInstallRow, error) {
 	row, err := db.New(pool).GetTargetInstallContext(ginContext, id)
 	if err != nil {
 		return targetInstallRow{}, err
@@ -100,7 +101,7 @@ func (failure guardFailure) Error() string {
 }
 
 // setTargetInstallState 记录业务失败/挂起原因，成功时以 guardFailure 回传给上层识别。
-func (handler *Handler) setTargetInstallState(ginContext *gin.Context, id int64, status, message string) error {
+func (handler *Handler) setTargetInstallState(ginContext context.Context, id int64, status, message string) error {
 	if err := db.New(handler.db).SetTargetInstallState(ginContext, db.SetTargetInstallStateParams{
 		InstallStatus: status, InstallMessage: message, UpdateTime: time.Now().UTC(), ID: id,
 	}); err != nil {
@@ -114,16 +115,111 @@ func (handler *Handler) dispatchExporterJob(ginContext *gin.Context, row targetI
 }
 
 func (handler *Handler) enqueueExporterJob(ginContext *gin.Context, row targetInstallRow, explicitUninstall bool) (int64, error) {
-	if explicitUninstall && !row.ManagedEnabled {
+	return handler.executeExporterJob(ginContext, row, explicitUninstall, false, 0)
+}
+
+func (handler *Handler) RetireHostExporters(ctx context.Context, hostID int64) error {
+	targets, err := db.New(handler.db).ListMonitorTargetsByHost(ctx, db.ListMonitorTargetsByHostParams{HostID: hostID})
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, target := range targets {
+		if err := handler.uninstallAndRemoveExporter(ctx, target.ID, target.ExporterType); err != nil {
+			failures = append(failures, fmt.Errorf("%s #%d：%w", target.ExporterType, target.ID, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (handler *Handler) uninstallAndRemoveExporter(ctx context.Context, id int64, exporter string) error {
+	pending, err := db.New(handler.db).GetPendingExporterRemoval(ctx, sql.NullInt64{Int64: id, Valid: true})
+	if err == nil {
+		if pending.JobStatus == "running" {
+			return fmt.Errorf("卸载作业 #%d 尚未结束，请稍后重试", pending.JobID)
+		}
+		return handler.runExporterJob(ctx, targetInstallRow{ID: id, ExporterType: exporter}, "uninstall", pending.JobID, pending.ID, pending.CreateTime, true)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	removed, err := handler.removeExporterWithoutUninstall(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if removed || err != nil {
+		return err
+	}
+	row, err := loadMonitorTargetRow(ctx, handler.db, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = handler.executeExporterJob(ctx, row, true, true, 0)
+	return err
+}
+
+func (handler *Handler) removeExporterWithoutUninstall(ctx context.Context, id int64) (bool, error) {
+	var removed bool
+	err := database.InTransaction(ctx, handler.db, func(q *db.Queries) error {
+		if _, err := q.GetMonitorTargetPatchForUpdate(ctx, id); err != nil {
+			return err
+		}
+		state, err := q.GetExporterRetirementState(ctx, id)
+		if err != nil {
+			return err
+		}
+		if state.InstallStatus == "pending" || state.LastStatus == "pending" || state.LastStatus == "running" {
+			return apperror.New(apperror.CodeInvalidArgument, "Exporter 安装/卸载任务尚未结束，请等待后重试")
+		}
+		if !(state.InstallStatus == "unknown" && !state.LastDispatchManual && state.LastStatus == "") &&
+			!(state.InstallStatus == "success" && state.LastAction == "uninstall" && state.LastStatus == "success") {
+			return nil
+		}
+		active, err := q.HasActiveMonitorTargetAutomationJob(ctx, sql.NullInt64{Int64: id, Valid: true})
+		if err != nil {
+			return err
+		}
+		if active {
+			return apperror.New(apperror.CodeInvalidArgument, "Exporter 自动化任务尚未结束，请等待后重试")
+		}
+		deleted, err := removeRetiredExporter(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		if deleted != 1 {
+			return fmt.Errorf("Exporter #%d 状态已变化，请重试", id)
+		}
+		removed = true
+		return nil
+	})
+	return removed && err == nil, err
+}
+
+func removeRetiredExporter(ctx context.Context, q *db.Queries, id int64) (int64, error) {
+	if err := q.DetachInstallHistoryFromMonitorTarget(ctx, sql.NullInt64{Int64: id, Valid: true}); err != nil {
+		return 0, err
+	}
+	return q.DeleteRetiredExporterTarget(ctx, id)
+}
+
+func (handler *Handler) executeExporterJob(ginContext context.Context, row targetInstallRow, explicitUninstall, retire bool, reinstallPort uint32) (int64, error) {
+	reinstall := reinstallPort != 0
+	if reinstall && row.ManagedEnabled {
+		return 0, apperror.New(apperror.CodeInvalidArgument, "Exporter 已启用纳管，请刷新后重试")
+	}
+	if explicitUninstall && !retire && !row.ManagedEnabled {
 		return 0, apperror.New(apperror.CodeInvalidArgument, "Exporter 已停用纳管，请使用重新卸载处理失败任务")
 	}
 	action := "install"
-	if !row.ManagedEnabled || explicitUninstall {
+	if (!row.ManagedEnabled && !reinstall) || explicitUninstall {
 		action = "uninstall"
 	}
 	exporter := strings.TrimSpace(row.ExporterType)
 	fail := func(status, message string) error {
-		if explicitUninstall {
+		if explicitUninstall || reinstall {
 			return apperror.New(apperror.CodeInvalidArgument, message)
 		}
 		return handler.setTargetInstallState(ginContext, row.ID, status, message)
@@ -143,10 +239,10 @@ func (handler *Handler) enqueueExporterJob(ginContext *gin.Context, row targetIn
 		return 0, fail("pending", fmt.Sprintf("%s任务已存在（pending）", action))
 	}
 
-	packageRow, playbookID, extra, err := handler.prepareExporterDispatch(ginContext, row, action)
+	packageRow, playbookID, extra, err := handler.prepareExporterDispatchWithGuard(ginContext, row, action, fail)
 	if err != nil {
 		var failure guardFailure
-		if errors.As(err, &failure) {
+		if errors.As(err, &failure) && action == "uninstall" {
 			return 0, fail(failure.status, failure.message)
 		}
 		return 0, err
@@ -176,6 +272,11 @@ func (handler *Handler) enqueueExporterJob(ginContext *gin.Context, row targetIn
 	}
 	defer tx.Rollback()
 	queries := db.New(tx)
+	if action == "install" {
+		if err = installhistory.RequireHostNotRetiring(ginContext, queries, row.HostID); err != nil {
+			return 0, err
+		}
+	}
 	// Serialize dispatch per target and publish the desired state and job together.
 	locked, err := queries.GetMonitorTargetPatchForUpdate(ginContext, row.ID)
 	if err != nil {
@@ -191,10 +292,28 @@ func (handler *Handler) enqueueExporterJob(ginContext *gin.Context, row targetIn
 	if latest.Status == "pending" || latest.Status == "running" {
 		return 0, apperror.New(apperror.CodeInvalidArgument, "有任务正在执行，请等待结束")
 	}
-	if explicitUninstall {
+	if retire || reinstall {
+		state, err := queries.GetMonitorTargetState(ginContext, row.ID)
+		if err != nil {
+			return 0, err
+		}
+		active, err := queries.HasActiveMonitorTargetAutomationJob(ginContext, sql.NullInt64{Int64: row.ID, Valid: true})
+		if err != nil {
+			return 0, err
+		}
+		if active || state.InstallStatus == "pending" {
+			return 0, apperror.New(apperror.CodeInvalidArgument, "Exporter 自动化任务尚未结束，请等待后重试")
+		}
+	}
+	if (explicitUninstall && !retire) || reinstall {
+		port := locked.ScrapePort
+		if reinstall {
+			port = reinstallPort
+		}
+		// 重新启用与安装任务一起提交；派发失败时保留原停用状态。
 		if err := queries.UpdateMonitorTargetPatch(ginContext, db.UpdateMonitorTargetPatchParams{
-			ExporterType: locked.ExporterType, ScrapePort: locked.ScrapePort, Labels: locked.Labels,
-			Remark: locked.Remark, UpdateTime: now, ID: row.ID, ManagedEnabled: false,
+			ExporterType: locked.ExporterType, ScrapePort: port, Labels: locked.Labels,
+			Remark: locked.Remark, UpdateTime: now, ID: row.ID, ManagedEnabled: reinstall,
 		}); err != nil {
 			return 0, err
 		}
@@ -228,6 +347,11 @@ func (handler *Handler) enqueueExporterJob(ginContext *gin.Context, row targetIn
 	if err != nil {
 		return 0, err
 	}
+	if retire {
+		if err := queries.MarkRemovalInstallHistory(ginContext, historyID); err != nil {
+			return 0, err
+		}
+	}
 	if err = queries.MarkTargetInstallPending(ginContext, db.MarkTargetInstallPendingParams{
 		InstallMessage: summary, UpdateTime: now, ID: row.ID,
 	}); err != nil {
@@ -236,50 +360,81 @@ func (handler *Handler) enqueueExporterJob(ginContext *gin.Context, row targetIn
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	// playbook 可能执行数分钟，异步跑，前端通过列表刷新和安装历史查看进度。
+	if retire {
+		return jobID, handler.runExporterJob(ginContext, row, action, jobID, historyID, now, true)
+	}
+	// 单独安装/卸载入口仍立即返回，历史记录展示最终结果。
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		_ = handler.jobs.RunJobByID(ctx, jobID)
-		finalStatus := "failed"
-		var summaryMessage string
-		var jobStatus string
-		// 结果摘要里的 message 在应用层解析（原实现用 MySQL 的 JSON_UNQUOTE(JSON_EXTRACT(...))）。
-		if summaryRow, err := db.New(handler.db).GetJobResultSummary(context.Background(), jobID); err == nil {
-			jobStatus = summaryRow.Status
-			var summaryBody struct {
-				Message string `json:"message"`
-			}
-			if json.Unmarshal(summaryRow.ResultSummary, &summaryBody) == nil {
-				summaryMessage = summaryBody.Message
-			}
-			if jobStatus == "success" {
-				finalStatus = "success"
-			}
-		}
-		if summaryMessage == "" {
-			summaryMessage = fmt.Sprintf("%s %s任务执行失败", exporter, action)
-		}
-		message := summaryMessage
-		if finalStatus == "success" {
-			message = ""
-		}
-		finish := time.Now().UTC()
-		// 时长在应用层算：历史的 create_time 就是派发时刻（now），原实现用 MySQL 的 TIMESTAMPDIFF。
-		_, err := installhistory.Finish(context.Background(), handler.db, db.FinishTargetInstallHistoryParams{
-			Status: finalStatus, SummaryMessage: message, EndTime: sql.NullTime{Time: finish, Valid: true},
-			DurationSeconds: sql.NullFloat64{Float64: finish.Sub(now).Seconds(), Valid: true},
-			UpdateTime:      finish, ID: historyID,
-		}, func(q *db.Queries) (int64, error) {
-			return q.FinishTargetInstallState(context.Background(), db.FinishTargetInstallStateParams{
-				InstallStatus: finalStatus, InstallMessage: message, UpdateTime: finish, ID: row.ID,
-			})
-		})
-		if err != nil {
-			log.Printf("finish exporter installation history %d: %v", historyID, err)
+		if err := handler.runExporterJob(ctx, row, action, jobID, historyID, now, false); err != nil {
+			log.Printf("run exporter task %d: %v", historyID, err)
 		}
 	}()
 	return jobID, nil
+}
+
+func (handler *Handler) runExporterJob(ctx context.Context, row targetInstallRow, action string,
+	jobID, historyID int64, dispatchedAt time.Time, retire bool) error {
+	if handler.jobs != nil {
+		_ = handler.jobs.RunJobByID(ctx, jobID)
+	}
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	finalStatus := "failed"
+	var summaryMessage string
+	var jobStatus string
+	// 结果摘要里的 message 在应用层解析（原实现用 MySQL 的 JSON_UNQUOTE(JSON_EXTRACT(...))）。
+	if summaryRow, err := db.New(handler.db).GetJobResultSummary(finishCtx, jobID); err == nil {
+		jobStatus = summaryRow.Status
+		var summaryBody struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(summaryRow.ResultSummary, &summaryBody) == nil {
+			summaryMessage = summaryBody.Message
+		}
+		if jobStatus == "success" {
+			finalStatus = "success"
+		}
+		if retire && (jobStatus == "pending" || jobStatus == "running") {
+			return fmt.Errorf("Exporter 卸载作业 #%d 尚未结束，请稍后重试", jobID)
+		}
+	} else if retire {
+		return fmt.Errorf("读取 Exporter 卸载作业 #%d：%w", jobID, err)
+	}
+	if summaryMessage == "" {
+		summaryMessage = fmt.Sprintf("%s %s任务执行失败", row.ExporterType, action)
+	}
+	message := summaryMessage
+	if finalStatus == "success" {
+		message = ""
+	}
+	finish := time.Now().UTC()
+	// 时长在应用层算：历史的 create_time 就是派发时刻（now），原实现用 MySQL 的 TIMESTAMPDIFF。
+	committed, err := installhistory.Finish(finishCtx, handler.db, db.FinishTargetInstallHistoryParams{
+		Status: finalStatus, SummaryMessage: message, EndTime: sql.NullTime{Time: finish, Valid: true},
+		DurationSeconds: sql.NullFloat64{Float64: finish.Sub(dispatchedAt).Seconds(), Valid: true},
+		UpdateTime:      finish, ID: historyID,
+	}, func(q *db.Queries) (int64, error) {
+		updated, err := q.FinishTargetInstallState(finishCtx, db.FinishTargetInstallStateParams{
+			InstallStatus: finalStatus, InstallMessage: message, UpdateTime: finish, ID: row.ID,
+		})
+		if err != nil || updated != 1 || !retire || finalStatus != "success" {
+			return updated, err
+		}
+		// Keep the successful uninstall and record removal atomic so retries skip completed components.
+		return removeRetiredExporter(finishCtx, q, row.ID)
+	})
+	if err != nil {
+		return fmt.Errorf("保存 Exporter 任务结果 #%d：%w", historyID, err)
+	}
+	if !committed {
+		return fmt.Errorf("Exporter 任务已取消，未删除目标")
+	}
+	if finalStatus != "success" {
+		return fmt.Errorf("%s", message)
+	}
+	return nil
 }
 
 type exporterPackageRow struct {
@@ -298,7 +453,13 @@ type exporterPackageRow struct {
 
 // prepareExporterDispatch 选包、取 playbook 并组装 extra_vars。
 // 失败原因写入 target.install_message（返回 nil error 时 handler 仍会返回目标对象）。
-func (handler *Handler) prepareExporterDispatch(ginContext *gin.Context, target targetInstallRow, action string) (exporterPackageRow, int64, gin.H, error) {
+func (handler *Handler) prepareExporterDispatch(ginContext context.Context, target targetInstallRow, action string) (exporterPackageRow, int64, gin.H, error) {
+	return handler.prepareExporterDispatchWithGuard(ginContext, target, action, func(status, message string) error {
+		return handler.setTargetInstallState(ginContext, target.ID, status, message)
+	})
+}
+
+func (handler *Handler) prepareExporterDispatchWithGuard(ginContext context.Context, target targetInstallRow, action string, fail func(string, string) error) (exporterPackageRow, int64, gin.H, error) {
 	exporter := strings.TrimSpace(target.ExporterType)
 	noop := exporterPackageRow{}
 	if action == "uninstall" {
@@ -338,7 +499,7 @@ func (handler *Handler) prepareExporterDispatch(ginContext *gin.Context, target 
 		playbookIDs = append(playbookIDs, packageRow.InstallPlaybookTemplateID)
 	}
 	if len(candidates) == 0 {
-		return noop, 0, nil, handler.setTargetInstallState(ginContext, target.ID, "failed", fmt.Sprintf("本地软件仓库缺少 %s 的启用 exporter 安装包，请先上传对应的离线安装包", exporter))
+		return noop, 0, nil, fail("failed", fmt.Sprintf("本地软件仓库缺少 %s 的启用 exporter 安装包，请先上传对应的离线安装包", exporter))
 	}
 	family, major, arch := normalizeExporterPlatform(target)
 	if arch == "" {
@@ -353,7 +514,7 @@ func (handler *Handler) prepareExporterDispatch(ginContext *gin.Context, target 
 		}
 	}
 	if arch == "" {
-		return noop, 0, nil, handler.setTargetInstallState(ginContext, target.ID, "failed", "主机架构信息缺失且自动采集未获取到，请确认 agent 在线后重试（或先执行资产采集）")
+		return noop, 0, nil, fail("failed", "主机架构信息缺失且自动采集未获取到，请确认 agent 在线后重试（或先执行资产采集）")
 	}
 	// 包格式取决于平台族（rhel→rpm、ubuntu/debian→deb），架构只参与 family/arch 匹配键。
 	expectedFormat := map[string]string{"rhel": "rpm", "ubuntu": "deb", "debian": "deb"}[family]
@@ -383,16 +544,16 @@ func (handler *Handler) prepareExporterDispatch(ginContext *gin.Context, target 
 		if majorLabel == "" {
 			majorLabel = "unknown"
 		}
-		return noop, 0, nil, handler.setTargetInstallState(ginContext, target.ID, "failed",
+		return noop, 0, nil, fail("failed",
 			fmt.Sprintf("本地软件仓库缺少 %s 的 %s-%s/%s 安装包；请先上传匹配的离线 rpm/deb 包", exporter, familyLabel, majorLabel, arch))
 	}
 	if !playbookID.Valid {
-		return noop, 0, nil, handler.setTargetInstallState(ginContext, target.ID, "failed", fmt.Sprintf("%s 未配置安装 Playbook，请在监控软件仓库中选择", exporter))
+		return noop, 0, nil, fail("failed", fmt.Sprintf("%s 未配置安装 Playbook，请在监控软件仓库中选择", exporter))
 	}
 	pkg := candidates[selected]
 	packageLocalPath := filepath.Join(handler.packageRoot, filepath.FromSlash(pkg.File))
 	if info, statErr := os.Stat(packageLocalPath); statErr != nil || info.IsDir() {
-		return noop, 0, nil, handler.setTargetInstallState(ginContext, target.ID, "failed", fmt.Sprintf("%s 的安装包文件不存在，请重新上传并启用对应包", exporter))
+		return noop, 0, nil, fail("failed", fmt.Sprintf("%s 的安装包文件不存在，请重新上传并启用对应包", exporter))
 	}
 	// 同名同版本跨平台包的校验和清单，供 playbook 做一致性校验。
 	checksumRows, err := db.New(handler.db).ListPackageChecksums(ginContext, db.ListPackageChecksumsParams{
@@ -465,7 +626,7 @@ func normalizeExporterPlatform(row targetInstallRow) (family, major, arch string
 // monitorTargetPending 检查目标最近一次安装/卸载历史是否仍在执行。
 // 派发 goroutine 兜底 30 分钟超时，因此超过 31 分钟的 pending 视为进程中断遗留，
 // 置为 failed 后放行本次下发（对应 Django 的 stale pending 过期逻辑）。
-func monitorTargetPending(ginContext *gin.Context, pool *sql.DB, id int64) (bool, int64, error) {
+func monitorTargetPending(ginContext context.Context, pool *sql.DB, id int64) (bool, int64, error) {
 	queries := db.New(pool)
 	latest, err := queries.GetTargetInstallHistoryForTimeout(ginContext, sql.NullInt64{Int64: id, Valid: true})
 	if err == sql.ErrNoRows {

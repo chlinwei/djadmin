@@ -27,6 +27,10 @@ func setTargetInstallStateFragment() string {
 }
 
 func expectCreatedMonitorTarget(mock sqlmock.Sqlmock, id int64) {
+	if id == 0 {
+		mock.ExpectQuery("CreateMonitorTargetIfAbsent").WillReturnError(sql.ErrNoRows)
+		return
+	}
 	mock.ExpectQuery("CreateMonitorTargetIfAbsent").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
 }
 

@@ -167,6 +167,62 @@ function plainTemplateDetailPayload(id) {
 }
 
 describe('ApplicationServiceDialog', () => {
+  it('HA 集群可使用 Systemd 或外部 HA 模板，且只列出当前应用的启用模板', async () => {
+    const payload = baseTemplateListPayload()
+    payload.data.data.results.push(
+      { id: 63, application: 5, name: 'Tomcat Systemd', control_type: 'systemd', enabled: true },
+      { id: 64, application: 5, name: 'Disabled Systemd', control_type: 'systemd', enabled: false },
+    )
+    getApplicationDeploymentTemplateList.mockResolvedValue(payload)
+    const wrapper = mount(ApplicationServiceDialog, {
+      props: { open: true, clusterProfileId: 4 },
+      global: { plugins: [Antd], stubs: { AModal: { template: '<div><slot /></div>' }, FontAwesomeIcon: true } },
+    })
+    try {
+      await flushPromises()
+      wrapper.vm.form.application = 5
+      await flushPromises()
+      const select = wrapper.findAllComponents({ name: 'AFormItem' })
+        .find((item) => item.props('name') === 'deployment_template').getComponent({ name: 'ASelect' })
+      expect(select.props('options').map(({ value }) => value)).toEqual([62, 63])
+      wrapper.vm.form.deployment_template = 63
+      wrapper.vm.form.topology_type = 'standalone'
+      await flushPromises()
+      expect(select.props('options').map(({ value }) => value)).toEqual([63])
+      expect(wrapper.vm.form.deployment_template).toBe(63)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('中文输入法候选文本的校验提示不会残留，保存仍校验最终编码', async () => {
+    const wrapper = mount(ApplicationServiceDialog, {
+      props: { open: false, serviceId: 20 },
+      global: { plugins: [Antd], stubs: { AModal: { template: '<div><slot /></div>' }, FontAwesomeIcon: true } },
+    })
+    try {
+      await wrapper.setProps({ open: true })
+      await flushPromises()
+      const input = wrapper.get('input[placeholder="例如 订单缓存-生产"]')
+      await input.setValue('Nginx 微服务')
+      await input.trigger('blur')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('编码仅支持中文'))
+      await expect(wrapper.vm.formRef.validate(['code'])).rejects.toMatchObject({
+        errorFields: [{ name: ['code'] }],
+      })
+      await Promise.all([input.setValue("Nginxwei'fu'wu"), input.setValue('Nginx微服务')])
+      await vi.waitFor(() => expect(wrapper.text()).not.toContain('编码仅支持中文'))
+      await input.trigger('blur')
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('编码仅支持中文')
+      await expect(wrapper.vm.formRef.validate(['code'])).resolves.toEqual({ code: 'Nginx微服务' })
+      await input.setValue('订单缓存-生产_v2')
+      await expect(wrapper.vm.formRef.validate(['code'])).resolves.toEqual({ code: '订单缓存-生产_v2' })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('查看服务仅加载已关联资源，宏脱敏，查看成员不保存父服务或打开创建入口', async () => {
     getApplicationService.mockResolvedValueOnce({ data: { data: {
       id: 20, name: '订单服务', application: 5, application_name: 'Tomcat', business_system: 3,
@@ -297,9 +353,9 @@ describe('ApplicationServiceDialog', () => {
     }
   })
 
-  it.each([null, 20])('服务 %s 成员实例可编辑，不校验或保存父服务', async (serviceId) => {
+  it('已有成员可打开编辑，不校验或保存父服务', async () => {
     const wrapper = mount(ApplicationServiceDialog, {
-      props: { open: false, serviceId },
+      props: { open: false, serviceId: 20 },
       global: {
         plugins: [Antd],
         stubs: { AModal: { template: '<div><slot /></div>' }, DeploymentDialog: true },
@@ -311,19 +367,18 @@ describe('ApplicationServiceDialog', () => {
       wrapper.vm.form.application_version = null
       wrapper.vm.form.deployment_template = null
       await flushPromises()
-      wrapper.vm.handleDeploymentSaved({ id: 11, instance_name: 'new-instance', enabled: true })
       const validate = vi.spyOn(wrapper.vm.formRef, 'validate').mockRejectedValue({ errorFields: [] })
-      await wrapper.vm.openDeploymentDialog(11)
+      await wrapper.vm.openDeploymentDialog(13)
       expect(validate).not.toHaveBeenCalled()
       expect(saveApplicationService).not.toHaveBeenCalled()
-      expect(wrapper.findComponent(DeploymentDialog).props()).toMatchObject({ open: true, deploymentId: 11 })
-      expect(wrapper.vm.selectedDeploymentIds).toContain(11)
+      expect(wrapper.findComponent(DeploymentDialog).props()).toMatchObject({ open: true, deploymentId: 13, deferSave: true })
+      expect(wrapper.vm.selectedDeploymentIds).toContain(13)
     } finally {
       wrapper.unmount()
     }
   })
 
-  it.each([1, 2])('新增部署实例第 %s 次校验失败时保留表单反馈且不抛出拒绝', async (failedValidation) => {
+  it('新增部署实例校验失败时保留表单反馈且不抛出拒绝', async () => {
     const wrapper = mount(ApplicationServiceDialog, {
       props: { open: false },
       global: {
@@ -335,7 +390,6 @@ describe('ApplicationServiceDialog', () => {
       await wrapper.setProps({ open: true })
       await flushPromises()
       const validate = vi.spyOn(wrapper.vm.formRef, 'validate')
-      if (failedValidation === 2) validate.mockResolvedValueOnce({})
       validate.mockRejectedValueOnce({ errorFields: [{ name: ['name'], errors: ['必填'] }], outOfDate: false })
       await expect(wrapper.vm.openDeploymentDialog()).resolves.toBeUndefined()
       expect(saveApplicationService).not.toHaveBeenCalled()
@@ -343,6 +397,31 @@ describe('ApplicationServiceDialog', () => {
     } finally {
       wrapper.unmount()
     }
+  })
+
+  it('新建服务中确定实例后，关闭外层不会保存服务或留下成员草稿', async () => {
+    const wrapper = mount(ApplicationServiceDialog, {
+      props: { open: true },
+      global: { plugins: [Antd], stubs: { AModal: { template: '<div><slot /></div>' }, DeploymentDialog: true } },
+    })
+    try {
+      await flushPromises()
+      vi.spyOn(wrapper.vm.formRef, 'validate').mockResolvedValue({})
+      await wrapper.vm.openDeploymentDialog()
+      const dialog = wrapper.findComponent(DeploymentDialog)
+      expect(dialog.props()).toMatchObject({ open: true, deferSave: true })
+      dialog.vm.$emit('saved', { host: 8, instance_name: 'only-a-draft' })
+      dialog.vm.$emit('update:open', false)
+      await flushPromises()
+      expect(wrapper.text()).toContain('only-a-draft')
+      expect(saveApplicationService).not.toHaveBeenCalled()
+      expect(wrapper.emitted('saved')).toBeUndefined()
+      await wrapper.setProps({ open: false })
+      await wrapper.setProps({ open: true })
+      await flushPromises()
+      expect(wrapper.vm.selectedDeploymentIds).toEqual([])
+      expect(saveApplicationService).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
 
   it('copies configuration into a new service without identity, members or collection state', async () => {
@@ -501,23 +580,47 @@ describe('ApplicationServiceDialog', () => {
     wrapper.unmount()
   })
 
-  it('adds a newly saved instance to members without duplicating it on edit', async () => {
+  it('keeps new and edited member drafts local until the outer save, and discards them on close', async () => {
     const wrapper = mount(ApplicationServiceDialog, {
       props: { open: false, serviceId: 20 },
       attachTo: document.body,
       global: {
         plugins: [Antd],
-        stubs: { AModal: { template: '<div><slot /></div>' } },
+        stubs: { AModal: { template: '<div><slot /></div>' }, DeploymentDialog: true },
       },
     })
     await wrapper.setProps({ open: true })
     await flushPromises()
 
-    wrapper.vm.handleDeploymentSaved({ id: 25, instance_name: 'new-instance', host_name: 'node-2', enabled: true })
-    wrapper.vm.handleDeploymentSaved({ id: 25, instance_name: 'updated-instance', host_name: 'node-2', enabled: true })
+    vi.spyOn(wrapper.vm.formRef, 'validate').mockResolvedValue({})
+    await wrapper.vm.openDeploymentDialog()
+    wrapper.vm.handleDeploymentSaved({ host: 8, instance_name: 'new-instance', host_name: 'node-2', enabled: true })
+    const draftId = wrapper.vm.selectedDeploymentIds.at(-1)
+    await wrapper.vm.openDeploymentDialog(draftId)
+    wrapper.vm.handleDeploymentSaved({ host: 8, instance_name: 'updated-instance', host_name: 'node-2', enabled: true })
+    await wrapper.vm.openDeploymentDialog(13)
+    wrapper.vm.handleDeploymentSaved({ host: 9, instance_name: 'edited-existing' })
+    wrapper.vm.deploymentDialogOpen = false
     await flushPromises()
-    expect(wrapper.vm.selectedDeploymentIds).toEqual([13, 14, 25])
+    expect(wrapper.vm.selectedDeploymentIds).toEqual([13, 14, draftId])
     expect(document.body.textContent).toContain('updated-instance (node-2)')
+    expect(saveApplicationService).not.toHaveBeenCalled()
+    saveApplicationService.mockRejectedValueOnce(new Error('保存被拒绝'))
+    await wrapper.vm.submit()
+    expect(saveApplicationService).toHaveBeenCalledTimes(1)
+    expect(saveApplicationService).toHaveBeenCalledWith(expect.objectContaining({
+      member_configs: [
+        expect.objectContaining({ deployment: 13, deployment_config: expect.objectContaining({ host: 9, instance_name: 'edited-existing' }) }),
+        { deployment: 14, enabled: true },
+        { enabled: true, deployment_config: expect.objectContaining({ host: 8, instance_name: 'updated-instance' }) },
+      ],
+    }))
+    expect(document.body.textContent).toContain('updated-instance (node-2)')
+    await wrapper.setProps({ open: false })
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    expect(wrapper.vm.selectedDeploymentIds).toEqual([13, 14])
+    expect(document.body.textContent).not.toContain('edited-existing')
     wrapper.unmount()
   })
 
@@ -553,6 +656,7 @@ describe('ApplicationServiceDialog', () => {
       macro_definitions: [
         { name: 'APP_HOME', value: '', description: '应用目录' },
         { name: 'LOG_DIR', value: '/var/log/tomcat', description: '日志目录' },
+        { name: 'MAIN_PORT', value: '7001', per_instance: true },
       ],
       logs: [{ id: 82, name: 'application.log', path_pattern: '${APP_HOME}/logs/application.log', processing_rule: null }],
     }] } } })
@@ -570,6 +674,11 @@ describe('ApplicationServiceDialog', () => {
 
     // 只有"模板没给默认值"的那条算缺；有默认值的照旧继承。
     expect(wrapper.vm.missingMacros.map((macro) => macro.name)).toEqual(['APP_HOME'])
+    expect(wrapper.get('.service-macro-table').text()).not.toContain('MAIN_PORT')
+    expect(wrapper.findAll('.member-row').map(row => row.text()).join(' ')).not.toContain('MAIN_PORT')
+    expect(wrapper.findComponent(DeploymentDialog).props('instanceMacros')).toEqual([
+      expect.objectContaining({ name: 'MAIN_PORT', inherited: '7001' }),
+    ])
     expect(wrapper.text()).toContain('以下模板宏当前没有有效值：${APP_HOME}')
     // 表格里要能看见"必填"，而不是显示成"继承"（没有可继承的东西）。
     expect(wrapper.findAll('.ant-tag').map((tag) => tag.text()).join('|')).toContain('必填')

@@ -347,12 +347,14 @@ func (q *Queries) CountHostGroups(ctx context.Context, arg CountHostGroupsParams
 const countHosts = `-- name: CountHosts :one
 SELECT COUNT(*) FROM assets_host h
 WHERE (? = 0 OR h.group_id = ?)
+  AND (? = FALSE OR h.group_id IS NULL)
   AND (? = 0 OR h.environment_id = ?)
   AND (COALESCE(h.instance_name, '') LIKE ? OR COALESCE(h.ip, '') LIKE ? OR COALESCE(h.remark, '') LIKE ?)
 `
 
 type CountHostsParams struct {
 	GroupID       sql.NullInt64  `json:"group_id"`
+	Ungrouped     interface{}    `json:"ungrouped"`
 	EnvironmentID sql.NullInt64  `json:"environment_id"`
 	Pattern       sql.NullString `json:"pattern"`
 }
@@ -361,6 +363,7 @@ func (q *Queries) CountHosts(ctx context.Context, arg CountHostsParams) (int64, 
 	row := q.db.QueryRowContext(ctx, countHosts,
 		arg.GroupID,
 		arg.GroupID,
+		arg.Ungrouped,
 		arg.EnvironmentID,
 		arg.EnvironmentID,
 		arg.Pattern,
@@ -1595,6 +1598,15 @@ func (q *Queries) DeleteHost(ctx context.Context, id int64) (int64, error) {
 	return result.RowsAffected()
 }
 
+const deleteHostCredentialBindings = `-- name: DeleteHostCredentialBindings :exec
+DELETE FROM assets_hostcredential WHERE host_id = ?
+`
+
+func (q *Queries) DeleteHostCredentialBindings(ctx context.Context, hostID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteHostCredentialBindings, hostID)
+	return err
+}
+
 const deleteHostDisks = `-- name: DeleteHostDisks :exec
 DELETE FROM assets_hostdisk WHERE host_id = ?
 `
@@ -1615,6 +1627,33 @@ func (q *Queries) DeleteHostGroup(ctx context.Context, id int64) (int64, error) 
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const deleteHostHardwareSnapshots = `-- name: DeleteHostHardwareSnapshots :exec
+DELETE FROM assets_hosthardware WHERE host_id = ?
+`
+
+func (q *Queries) DeleteHostHardwareSnapshots(ctx context.Context, hostID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteHostHardwareSnapshots, hostID)
+	return err
+}
+
+const deleteHostRuntimeSnapshots = `-- name: DeleteHostRuntimeSnapshots :exec
+DELETE FROM assets_hostruntime WHERE host_id = ?
+`
+
+func (q *Queries) DeleteHostRuntimeSnapshots(ctx context.Context, hostID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteHostRuntimeSnapshots, hostID)
+	return err
+}
+
+const deleteHostSystemSnapshots = `-- name: DeleteHostSystemSnapshots :exec
+DELETE FROM assets_hostsystem WHERE host_id = ?
+`
+
+func (q *Queries) DeleteHostSystemSnapshots(ctx context.Context, hostID int64) error {
+	_, err := q.db.ExecContext(ctx, deleteHostSystemSnapshots, hostID)
+	return err
 }
 
 const deleteProject = `-- name: DeleteProject :execrows
@@ -1799,6 +1838,70 @@ WHERE assets_application_deployment.id=? AND NOT EXISTS (
 
 func (q *Queries) DeleteUnsharedServiceDeployment(ctx context.Context, id int64) error {
 	_, err := q.db.ExecContext(ctx, deleteUnsharedServiceDeployment, id)
+	return err
+}
+
+const detachFinishedHostAgentJobs = `-- name: DetachFinishedHostAgentJobs :exec
+UPDATE assets_agent_job SET host_id = NULL
+WHERE host_id = ? AND finished_at IS NOT NULL AND status NOT IN ('queued', 'running')
+`
+
+func (q *Queries) DetachFinishedHostAgentJobs(ctx context.Context, hostID sql.NullInt64) error {
+	_, err := q.db.ExecContext(ctx, detachFinishedHostAgentJobs, hostID)
+	return err
+}
+
+const detachFinishedHostAutomationLogs = `-- name: DetachFinishedHostAutomationLogs :exec
+UPDATE automation_execution_host_log SET host_id = NULL
+WHERE host_id = ? AND job_id IN (
+  SELECT j.id FROM automation_execution_job j WHERE j.status IN ('success', 'failed', 'cancelled')
+)
+`
+
+func (q *Queries) DetachFinishedHostAutomationLogs(ctx context.Context, hostID sql.NullInt64) error {
+	_, err := q.db.ExecContext(ctx, detachFinishedHostAutomationLogs, hostID)
+	return err
+}
+
+const detachFinishedHostInstallHistory = `-- name: DetachFinishedHostInstallHistory :exec
+UPDATE monitor_target_install_history
+SET host_id_snapshot = COALESCE(host_id_snapshot, host_id),
+    host_name_snapshot = COALESCE(NULLIF(host_name_snapshot, ''), ?),
+    host_ip_snapshot = COALESCE(NULLIF(host_ip_snapshot, ''), ?),
+    host_id = NULL
+WHERE monitor_target_install_history.host_id = ?
+  AND monitor_target_install_history.status IN ('success', 'failed', 'cancelled', 'uninstalled')
+  AND NOT EXISTS (
+    SELECT 1 FROM automation_execution_job j WHERE j.id = monitor_target_install_history.automation_job_id_snapshot
+      AND j.status IN ('pending', 'running')
+  )
+`
+
+type DetachFinishedHostInstallHistoryParams struct {
+	HostNameSnapshot string        `json:"host_name_snapshot"`
+	HostIpSnapshot   string        `json:"host_ip_snapshot"`
+	HostID           sql.NullInt64 `json:"host_id"`
+}
+
+func (q *Queries) DetachFinishedHostInstallHistory(ctx context.Context, arg DetachFinishedHostInstallHistoryParams) error {
+	_, err := q.db.ExecContext(ctx, detachFinishedHostInstallHistory, arg.HostNameSnapshot, arg.HostIpSnapshot, arg.HostID)
+	return err
+}
+
+const detachFinishedHostWebSSHSessions = `-- name: DetachFinishedHostWebSSHSessions :exec
+UPDATE assets_webssh_session_log
+SET protected_host_id = NULL, host_name_snapshot = ?, host_ip_snapshot = ?
+WHERE protected_host_id = ? AND end_time IS NOT NULL
+`
+
+type DetachFinishedHostWebSSHSessionsParams struct {
+	HostNameSnapshot string        `json:"host_name_snapshot"`
+	HostIpSnapshot   string        `json:"host_ip_snapshot"`
+	ProtectedHostID  sql.NullInt64 `json:"protected_host_id"`
+}
+
+func (q *Queries) DetachFinishedHostWebSSHSessions(ctx context.Context, arg DetachFinishedHostWebSSHSessionsParams) error {
+	_, err := q.db.ExecContext(ctx, detachFinishedHostWebSSHSessions, arg.HostNameSnapshot, arg.HostIpSnapshot, arg.ProtectedHostID)
 	return err
 }
 
@@ -2943,6 +3046,17 @@ func (q *Queries) GetProject(ctx context.Context, id int64) (GetProjectRow, erro
 	return i, err
 }
 
+const getRemainingHostInstallHistoryID = `-- name: GetRemainingHostInstallHistoryID :one
+SELECT id FROM monitor_target_install_history WHERE host_id = ? ORDER BY id LIMIT 1
+`
+
+func (q *Queries) GetRemainingHostInstallHistoryID(ctx context.Context, hostID sql.NullInt64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, getRemainingHostInstallHistoryID, hostID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getServiceDeletionBusinessSystem = `-- name: GetServiceDeletionBusinessSystem :one
 SELECT business_system_id FROM assets_application_service WHERE id=?
 `
@@ -4066,6 +4180,91 @@ func (q *Queries) ListDeploymentTemplates(ctx context.Context, arg ListDeploymen
 	return items, nil
 }
 
+const listHostDeleteReferences = `-- name: ListHostDeleteReferences :many
+WITH targets AS (
+  SELECT source_host.id AS target_id FROM assets_host source_host WHERE source_host.id IN (/*SLICE:host_ids*/?)
+), refs AS (
+  SELECT h.target_id AS ref_host_id, 'deployment' AS kind, r.id AS record_id FROM assets_application_deployment r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'monitor', r.id FROM monitor_target r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'log_target', r.id FROM monitor_log_collection_target r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'shared_log', r.id FROM monitor_shared_log_source r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'linux_audit', r.rule_id FROM linux_audit_assignment r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'ssh_audit', r.host_id FROM ssh_login_settings r JOIN targets h ON h.target_id = r.protected_host_id
+  UNION ALL SELECT h.target_id, 'credential', r.id FROM assets_hostcredential r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'system_snapshot', r.id FROM assets_hostsystem r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'hardware_snapshot', r.id FROM assets_hosthardware r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'disk_snapshot', r.id FROM assets_hostdisk r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'runtime_snapshot', r.id FROM assets_hostruntime r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, CASE WHEN r.end_time IS NULL THEN 'webssh_active' ELSE 'webssh_history' END, r.id
+    FROM assets_webssh_session_log r JOIN targets h ON h.target_id = r.protected_host_id
+  UNION ALL SELECT h.target_id, CASE WHEN j.status IN ('success', 'failed', 'cancelled') THEN 'automation_history' ELSE 'automation_active' END, r.id
+    FROM automation_execution_host_log r JOIN targets h ON h.target_id = r.host_id JOIN automation_execution_job j ON j.id = r.job_id
+  UNION ALL SELECT h.target_id,
+    CASE WHEN r.status IN ('success', 'failed', 'cancelled', 'uninstalled') AND COALESCE(j.status, '') NOT IN ('pending', 'running')
+         THEN 'install_history'
+         WHEN r.status = 'pending' AND r.action = 'uninstall' AND r.trigger_type = 'retirement'
+              AND j.id IS NOT NULL AND (r.target_id IS NOT NULL OR r.log_collection_target_id IS NOT NULL)
+         THEN 'install_removal_pending'
+         ELSE 'install_active' END, r.id
+    FROM monitor_target_install_history r JOIN targets h ON h.target_id = r.host_id
+    LEFT JOIN automation_execution_job j ON j.id = r.automation_job_id_snapshot
+  UNION ALL SELECT h.target_id, CASE WHEN r.finished_at IS NOT NULL AND r.status NOT IN ('queued', 'running') THEN 'agent_history' ELSE 'agent_active' END, r.id
+    FROM assets_agent_job r JOIN targets h ON h.target_id = r.host_id
+), ranked AS (
+  SELECT ref_host_id, kind, record_id,
+         CAST(COUNT(*) OVER (PARTITION BY ref_host_id, kind) AS SIGNED) AS reference_count,
+         ROW_NUMBER() OVER (PARTITION BY ref_host_id, kind ORDER BY record_id) AS sample_rank
+  FROM refs
+)
+SELECT ref_host_id AS host_id, kind, reference_count, record_id AS example_id
+FROM ranked WHERE sample_rank = 1 ORDER BY ref_host_id, kind
+`
+
+type ListHostDeleteReferencesRow struct {
+	HostID         int64  `json:"host_id"`
+	Kind           string `json:"kind"`
+	ReferenceCount int64  `json:"reference_count"`
+	ExampleID      int64  `json:"example_id"`
+}
+
+func (q *Queries) ListHostDeleteReferences(ctx context.Context, hostIds []int64) ([]ListHostDeleteReferencesRow, error) {
+	query := listHostDeleteReferences
+	var queryParams []interface{}
+	if len(hostIds) > 0 {
+		for _, v := range hostIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:host_ids*/?", strings.Repeat(",?", len(hostIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:host_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHostDeleteReferencesRow{}
+	for rows.Next() {
+		var i ListHostDeleteReferencesRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.Kind,
+			&i.ReferenceCount,
+			&i.ExampleID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostDisks = `-- name: ListHostDisks :many
 SELECT device,mount_point,size_gb,used_gb,filesystem FROM assets_hostdisk
 WHERE host_id = ? ORDER BY id
@@ -4278,6 +4477,7 @@ LEFT JOIN assets_business_environment e ON e.id = h.environment_id
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
 LEFT JOIN assets_hosthardware hw ON hw.host_id = h.id
 WHERE (? = 0 OR h.group_id = ?)
+  AND (? = FALSE OR h.group_id IS NULL)
   AND (? = 0 OR h.environment_id = ?)
   AND (COALESCE(h.instance_name, '') LIKE ? OR COALESCE(h.ip, '') LIKE ? OR COALESCE(h.remark, '') LIKE ?)
 ORDER BY
@@ -4288,6 +4488,7 @@ ORDER BY
 
 type ListHostsParams struct {
 	GroupID       sql.NullInt64  `json:"group_id"`
+	Ungrouped     interface{}    `json:"ungrouped"`
 	EnvironmentID sql.NullInt64  `json:"environment_id"`
 	Pattern       sql.NullString `json:"pattern"`
 	Ordering      interface{}    `json:"ordering"`
@@ -4335,6 +4536,7 @@ func (q *Queries) ListHosts(ctx context.Context, arg ListHostsParams) ([]ListHos
 	rows, err := q.db.QueryContext(ctx, listHosts,
 		arg.GroupID,
 		arg.GroupID,
+		arg.Ungrouped,
 		arg.EnvironmentID,
 		arg.EnvironmentID,
 		arg.Pattern,
@@ -4684,7 +4886,8 @@ func (q *Queries) ListServiceLogSettings(ctx context.Context, serviceID int64) (
 }
 
 const listServicePortMacroContexts = `-- name: ListServicePortMacroContexts :many
-SELECT t.macro_definitions, t.app_home, d.id AS deployment_id, d.instance_name, d.runtime_variables
+SELECT t.macro_definitions, t.app_home, d.id AS deployment_id, d.instance_name,
+       COALESCE(d.runtime_variables, '{}') AS runtime_variables
 FROM assets_application_service s
 JOIN assets_application_deployment_template t ON t.id=s.deployment_template_id
 LEFT JOIN assets_application_service_deployment sd ON sd.service_id=s.id
@@ -5158,6 +5361,23 @@ func (q *Queries) LockApplicationServiceForDeletion(ctx context.Context, id int6
 	row := q.db.QueryRowContext(ctx, lockApplicationServiceForDeletion, id)
 	err := row.Scan(&id)
 	return id, err
+}
+
+const lockHostForDeletion = `-- name: LockHostForDeletion :one
+SELECT id, instance_name, ip FROM assets_host WHERE id = ? FOR UPDATE
+`
+
+type LockHostForDeletionRow struct {
+	ID           int64          `json:"id"`
+	InstanceName sql.NullString `json:"instance_name"`
+	Ip           sql.NullString `json:"ip"`
+}
+
+func (q *Queries) LockHostForDeletion(ctx context.Context, id int64) (LockHostForDeletionRow, error) {
+	row := q.db.QueryRowContext(ctx, lockHostForDeletion, id)
+	var i LockHostForDeletionRow
+	err := row.Scan(&i.ID, &i.InstanceName, &i.Ip)
+	return i, err
 }
 
 const lockServiceIdentityDomain = `-- name: LockServiceIdentityDomain :one
@@ -5760,6 +5980,36 @@ func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) er
 		arg.Code,
 		arg.Owner,
 		arg.Enabled,
+		arg.ID,
+	)
+	return err
+}
+
+const updateServiceMemberDeploymentConfig = `-- name: UpdateServiceMemberDeploymentConfig :exec
+UPDATE assets_application_deployment
+SET update_time=?,remark=?,instance_name=?,
+    enabled=?,host_id=?,runtime_variables=?
+WHERE id=?
+`
+
+type UpdateServiceMemberDeploymentConfigParams struct {
+	UpdateTime       time.Time       `json:"update_time"`
+	Remark           sql.NullString  `json:"remark"`
+	InstanceName     string          `json:"instance_name"`
+	Enabled          bool            `json:"enabled"`
+	HostID           int64           `json:"host_id"`
+	RuntimeVariables json.RawMessage `json:"runtime_variables"`
+	ID               int64           `json:"id"`
+}
+
+func (q *Queries) UpdateServiceMemberDeploymentConfig(ctx context.Context, arg UpdateServiceMemberDeploymentConfigParams) error {
+	_, err := q.db.ExecContext(ctx, updateServiceMemberDeploymentConfig,
+		arg.UpdateTime,
+		arg.Remark,
+		arg.InstanceName,
+		arg.Enabled,
+		arg.HostID,
+		arg.RuntimeVariables,
 		arg.ID,
 	)
 	return err

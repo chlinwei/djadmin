@@ -96,7 +96,12 @@ func TestBatchCreateLogTargetsReportsInstallAcceptance(t *testing.T) {
 			handler := &Handler{db: pool, batchRunner: newLogBatchRunner(t, pool, publisher, time.Minute)}
 			mock.ExpectQuery("GetHostTargetIdentity").WithArgs(int64(4)).WillReturnRows(
 				sqlmock.NewRows([]string{"name", "ip", "deleted"}).AddRow("", "10.0.0.4", false))
+			mock.ExpectBegin()
+			mock.ExpectQuery("LockHostForDeletion").WithArgs(int64(4)).
+				WillReturnRows(sqlmock.NewRows([]string{"id", "instance_name", "ip"}).AddRow(4, "", "10.0.0.4"))
+			mock.ExpectQuery("GetLatestHostRetirement").WithArgs(int64(4)).WillReturnError(sql.ErrNoRows)
 			expectCreatedBatchRow(mock, "CreateLogCollectionTargetIfAbsent", 12)
+			mock.ExpectCommit()
 			mock.ExpectQuery("GetHostTargetIdentity").WithArgs(int64(5)).WillReturnError(sql.ErrNoRows)
 			mock.ExpectQuery("ListLogBatchTargets").WillReturnRows(sqlmock.NewRows([]string{"id", "host_id", "name", "ip"}).AddRow(12, 4, "", "10.0.0.4"))
 			expectCreatedBatchRow(mock, "CreateLogBatchJob :", 1)

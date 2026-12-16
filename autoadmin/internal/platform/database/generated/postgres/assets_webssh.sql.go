@@ -17,11 +17,11 @@ INSERT INTO assets_webssh_session_log (
   host_id, user_id, username, client_ip, user_agent, status, start_time,
   error_message, input_bytes, command_count, input_content, output_content,
   recorded_content_bytes, is_content_truncated, effective_username,
-  requested_username, switch_user_error, switch_user_status
+  requested_username, switch_user_error, switch_user_status, protected_host_id
 ) VALUES (
   $1, $2, $3, $4,
   $5, 'connected', $6,
-  '', 0, 0, '', '', 0, false, '', $7, '', 'pending'
+  '', 0, 0, '', '', 0, false, '', $7, '', 'pending', $8
 )
 RETURNING id
 `
@@ -34,6 +34,7 @@ type CreateWebSSHSessionParams struct {
 	UserAgent         string        `json:"user_agent"`
 	StartTime         time.Time     `json:"start_time"`
 	RequestedUsername string        `json:"requested_username"`
+	ProtectedHostID   sql.NullInt64 `json:"protected_host_id"`
 }
 
 // 本文件由 make derive 从 db/queries/mysql/assets_webssh.sql 派生，禁止手改。
@@ -48,6 +49,7 @@ func (q *Queries) CreateWebSSHSession(ctx context.Context, arg CreateWebSSHSessi
 		arg.UserAgent,
 		arg.StartTime,
 		arg.RequestedUsername,
+		arg.ProtectedHostID,
 	)
 	var id int64
 	err := row.Scan(&id)

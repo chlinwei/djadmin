@@ -44,9 +44,9 @@ func Create(hostID int64, name, ip string, deleted bool, err error, insert func(
 }
 
 // Install records acceptance, not execution. A failed dispatch cannot undo the committed insert.
-func Install(item *response.BatchResult, targetID, jobID int64, err error) {
+func Install(item *response.BatchResult, targetID, jobID int64, created bool, err error) {
 	result := response.BatchItem(item.ID, err)
-	detail := gin.H{"created": true, "target_id": targetID, "install_accepted": result.OK}
+	detail := gin.H{"created": created, "target_id": targetID, "install_accepted": result.OK}
 	if jobID > 0 {
 		detail["job_id"] = jobID
 	}

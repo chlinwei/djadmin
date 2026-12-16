@@ -16,11 +16,11 @@ INSERT INTO assets_webssh_session_log (
   host_id, user_id, username, client_ip, user_agent, status, start_time,
   error_message, input_bytes, command_count, input_content, output_content,
   recorded_content_bytes, is_content_truncated, effective_username,
-  requested_username, switch_user_error, switch_user_status
+  requested_username, switch_user_error, switch_user_status, protected_host_id
 ) VALUES (
   ?, ?, ?, ?,
   ?, 'connected', ?,
-  '', 0, 0, '', '', 0, false, '', ?, '', 'pending'
+  '', 0, 0, '', '', 0, false, '', ?, '', 'pending', ?
 )
 `
 
@@ -32,6 +32,7 @@ type CreateWebSSHSessionParams struct {
 	UserAgent         string        `json:"user_agent"`
 	StartTime         time.Time     `json:"start_time"`
 	RequestedUsername string        `json:"requested_username"`
+	ProtectedHostID   sql.NullInt64 `json:"protected_host_id"`
 }
 
 func (q *Queries) CreateWebSSHSession(ctx context.Context, arg CreateWebSSHSessionParams) (sql.Result, error) {
@@ -43,6 +44,7 @@ func (q *Queries) CreateWebSSHSession(ctx context.Context, arg CreateWebSSHSessi
 		arg.UserAgent,
 		arg.StartTime,
 		arg.RequestedUsername,
+		arg.ProtectedHostID,
 	)
 }
 

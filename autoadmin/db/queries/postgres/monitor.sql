@@ -437,8 +437,35 @@ WHERE id=sqlc.arg(id);
 SELECT managed_enabled, install_status FROM monitor_target WHERE id = sqlc.arg(id);
 
 -- name: DeleteMonitorTarget :execrows
-DELETE FROM monitor_target WHERE id = sqlc.arg(id)
-AND managed_enabled = FALSE AND install_status <> 'pending';
+DELETE FROM monitor_target WHERE monitor_target.id = sqlc.arg(id)
+AND monitor_target.managed_enabled = FALSE AND monitor_target.install_status <> 'pending'
+AND NOT EXISTS (
+    SELECT 1 FROM monitor_log_batch_job_item i JOIN monitor_log_batch_job j ON j.id = i.batch_job_id
+    WHERE i.host_id = monitor_target.host_id AND j.action = 'retire_host'
+      AND i.status IN ('pending', 'running', 'failed')
+);
+
+-- name: DetachInstallHistoryFromMonitorTarget :exec
+UPDATE monitor_target_install_history SET target_id = NULL WHERE target_id = sqlc.arg(target_id);
+
+-- name: HasActiveMonitorTargetAutomationJob :one
+SELECT EXISTS (
+    SELECT 1 FROM monitor_target_install_history h
+    JOIN automation_execution_job j ON j.id = h.automation_job_id_snapshot
+    WHERE h.target_id = sqlc.arg(target_id) AND j.status IN ('pending', 'running')
+) AS active_job;
+
+-- name: GetExporterRetirementState :one
+SELECT t.install_status, t.last_dispatch_manual,
+       COALESCE(h.action, '') AS last_action, COALESCE(h.status, '') AS last_status
+FROM monitor_target t
+LEFT JOIN monitor_target_install_history h ON h.id = (
+  SELECT MAX(recent.id) FROM monitor_target_install_history recent WHERE recent.target_id = t.id
+)
+WHERE t.id = sqlc.arg(id);
+
+-- name: DeleteRetiredExporterTarget :execrows
+DELETE FROM monitor_target WHERE id = sqlc.arg(id) AND install_status <> 'pending';
 
 -- name: GetLatestTargetInstallHistory :one
 SELECT id, status, start_time FROM monitor_target_install_history
@@ -526,6 +553,23 @@ SET status=sqlc.arg(status), summary_message=sqlc.arg(summary_message), end_time
     duration_seconds=sqlc.narg(duration_seconds), update_time=sqlc.arg(update_time)
 WHERE id=sqlc.arg(id) AND status='pending';
 
+-- name: MarkRemovalInstallHistory :exec
+UPDATE monitor_target_install_history SET trigger_type = 'retirement' WHERE id = sqlc.arg(id);
+
+-- name: GetPendingExporterRemoval :one
+SELECT h.id, h.create_time, j.id AS job_id, j.status AS job_status
+FROM monitor_target_install_history h JOIN automation_execution_job j ON j.id = h.automation_job_id_snapshot
+WHERE h.target_id = sqlc.arg(target_id)
+  AND h.action = 'uninstall' AND h.status = 'pending' AND h.trigger_type = 'retirement'
+ORDER BY h.id DESC LIMIT 1;
+
+-- name: GetPendingFilebeatRemoval :one
+SELECT h.id, h.create_time, j.id AS job_id, j.status AS job_status
+FROM monitor_target_install_history h JOIN automation_execution_job j ON j.id = h.automation_job_id_snapshot
+WHERE h.log_collection_target_id = sqlc.arg(log_collection_target_id)
+  AND h.action = 'uninstall' AND h.status = 'pending' AND h.trigger_type = 'retirement'
+ORDER BY h.id DESC LIMIT 1;
+
 -- name: GetTargetInstallHistoryForTimeout :one
 SELECT id, status, create_time FROM monitor_target_install_history
 WHERE target_id = sqlc.arg(target_id) ORDER BY id DESC LIMIT 1;
@@ -575,6 +619,7 @@ FROM assets_host h WHERE h.is_deleted_in_cloud = FALSE;
 
 -- 宿主列表的过滤：搜索 / 单层组 / exporter 纳管状态 / 日志采集纳管状态。
 -- managed_filter 与 filebeat_filter 是 'true'/'false'/NULL 三态，用 CASE 表达"命中/未命中/不过滤"。
+-- Exporter 的停用记录保留安装历史，不参与已纳管判定。
 -- name: CountMonitorHosts :one
 SELECT COUNT(*) FROM assets_host h
 WHERE h.is_deleted_in_cloud = FALSE
@@ -582,9 +627,9 @@ WHERE h.is_deleted_in_cloud = FALSE
        OR COALESCE(h.ip, '') LIKE sqlc.arg(search_pattern))
   AND (sqlc.arg(group_filter) = '' OR h.group_id = ANY(sqlc.arg(group_ids)::bigint[]))
   AND (CASE sqlc.narg(managed_filter)
-         WHEN 'true' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id
+         WHEN 'true' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id AND mt.managed_enabled = TRUE
                 AND (sqlc.arg(exporter_type) = '' OR mt.exporter_type = sqlc.arg(exporter_type))) > 0
-         WHEN 'false' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id
+         WHEN 'false' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id AND mt.managed_enabled = TRUE
                 AND (sqlc.arg(exporter_type) = '' OR mt.exporter_type = sqlc.arg(exporter_type))) = 0
          ELSE (sqlc.arg(exporter_type) = '' OR EXISTS (SELECT 1 FROM monitor_target mt
                 WHERE mt.host_id = h.id AND mt.exporter_type = sqlc.arg(exporter_type)))
@@ -607,9 +652,9 @@ WHERE h.is_deleted_in_cloud = FALSE
        OR COALESCE(h.ip, '') LIKE sqlc.arg(search_pattern))
   AND (sqlc.arg(group_filter) = '' OR h.group_id = ANY(sqlc.arg(group_ids)::bigint[]))
   AND (CASE sqlc.narg(managed_filter)
-         WHEN 'true' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id
+         WHEN 'true' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id AND mt.managed_enabled = TRUE
                 AND (sqlc.arg(exporter_type) = '' OR mt.exporter_type = sqlc.arg(exporter_type))) > 0
-         WHEN 'false' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id
+         WHEN 'false' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id AND mt.managed_enabled = TRUE
                 AND (sqlc.arg(exporter_type) = '' OR mt.exporter_type = sqlc.arg(exporter_type))) = 0
          ELSE (sqlc.arg(exporter_type) = '' OR EXISTS (SELECT 1 FROM monitor_target mt
                 WHERE mt.host_id = h.id AND mt.exporter_type = sqlc.arg(exporter_type)))
@@ -958,6 +1003,22 @@ UPDATE monitor_log_collection_target
 SET install_status='pending', install_message='', last_dispatch_manual=TRUE, update_time=sqlc.arg(update_time)
 WHERE id = sqlc.arg(id);
 
+-- name: ClaimLogTargetInstallPending :execrows
+UPDATE monitor_log_collection_target
+SET install_status='pending', install_message='', last_dispatch_manual=TRUE, update_time=sqlc.arg(update_time)
+WHERE id = sqlc.arg(id) AND install_status <> 'pending';
+
+-- name: LockLogTargetForRemoval :one
+SELECT agent_installed, install_status, last_dispatch_manual
+FROM monitor_log_collection_target WHERE id = sqlc.arg(id) FOR UPDATE;
+
+-- name: HasActiveLogTargetAutomationJob :one
+SELECT EXISTS (
+    SELECT 1 FROM monitor_target_install_history h
+    JOIN automation_execution_job j ON j.id = h.automation_job_id_snapshot
+    WHERE h.log_collection_target_id = sqlc.arg(log_collection_target_id) AND j.status IN ('pending', 'running')
+) AS active_job;
+
 -- 收尾：只有仍处于 pending 的任务才落终态。
 -- install_succeeded 用 0/1 传，不能把同一个 sqlc.arg 写两次（MySQL 引擎会拆成 FinalStatus/FinalStatus_2，
 -- 而 PG 只合并成一个参数——同一个调用点在两侧就编译不过），用整数比较避开这个分歧。
@@ -1174,6 +1235,9 @@ WHERE log_collection_target_id = sqlc.arg(log_collection_target_id);
 
 -- name: DeleteLogCollectionTarget :execresult
 DELETE FROM monitor_log_collection_target WHERE id = sqlc.arg(id);
+
+-- name: ListLogTargetIDsForHostRetirement :many
+SELECT id FROM monitor_log_collection_target WHERE host_id = sqlc.arg(host_id) ORDER BY id;
 
 -- 批量纳管：host_id 唯一键冲突即"已纳管"（MySQL 的 INSERT IGNORE / PG 的 ON CONFLICT DO NOTHING）。
 -- name: CreateLogCollectionTargetIfAbsent :one
@@ -1642,6 +1706,27 @@ VALUES (sqlc.arg(create_time),sqlc.arg(update_time),sqlc.arg(batch_job_id),sqlc.
 -- name: ListLogBatchJobItems :many
 SELECT id, target_id, host_id, host_name, host_ip, status, message, started_at, finished_at
 FROM monitor_log_batch_job_item WHERE batch_job_id=sqlc.arg(batch_job_id) ORDER BY id;
+
+-- name: GetLatestHostRetirement :one
+SELECT i.batch_job_id, i.status, i.message, j.status AS job_status
+FROM monitor_log_batch_job_item i JOIN monitor_log_batch_job j ON j.id = i.batch_job_id
+WHERE j.action = 'retire_host' AND i.host_id = sqlc.arg(host_id)
+ORDER BY i.id DESC LIMIT 1;
+
+-- name: ListHostRetirements :many
+WITH latest AS (
+  SELECT i.host_id, MAX(i.id) AS item_id
+  FROM monitor_log_batch_job_item i JOIN monitor_log_batch_job j ON j.id = i.batch_job_id
+  WHERE j.action = 'retire_host' AND i.host_id = ANY(sqlc.arg(host_ids)::bigint[])
+  GROUP BY i.host_id
+)
+SELECT i.host_id, i.batch_job_id, i.status, i.message
+FROM latest JOIN monitor_log_batch_job_item i ON i.id = latest.item_id;
+
+-- name: ListStalePendingHostRetirements :many
+SELECT id FROM monitor_log_batch_job
+WHERE action = 'retire_host' AND status = 'pending' AND update_time < sqlc.arg(stale_before)
+ORDER BY id;
 
 -- 续跑/分片执行时取下一批待处理项。只取 pending：已成功的不重跑，running 的由
 -- ResetStaleLogBatchJobItems 在续跑前回落为 pending。

@@ -105,7 +105,7 @@ func (r *Repository) ListWebSSHSessions(ctx context.Context, filter WebSSHFilter
 	rows, err := r.queries.ListWebSSHSessions(ctx, db.ListWebSSHSessionsParams{ExactStatus: params.ExactStatus, ExactUsername: params.ExactUsername, KeywordUser: params.KeywordUser, KeywordHost: params.KeywordHost, KeywordIp: params.KeywordIp, OutputPattern: params.OutputPattern, TimeFrom: params.TimeFrom, TimeTo: params.TimeTo, Limit: page.Size, Offset: page.Offset})
 	result := make([]WebSSHSession, 0, len(rows))
 	for _, row := range rows {
-		result = append(result, WebSSHSession{ID: row.ID, Host: row.Host, HostName: stringPtr(row.HostName), HostIP: stringPtr(row.HostIp), UserID: int32Ptr(row.UserID), Username: row.Username, ClientIP: row.ClientIp, UserAgent: row.UserAgent, Status: row.Status, StartTime: formatTime(row.StartTime), EndTime: nullTimePtr(row.EndTime), DurationSeconds: int32Ptr(row.DurationSeconds), CloseCode: int32Ptr(row.CloseCode), ErrorMessage: row.ErrorMessage, InputBytes: row.InputBytes, CommandCount: row.CommandCount, RecordedContentBytes: row.RecordedContentBytes, IsContentTruncated: row.IsContentTruncated})
+		result = append(result, WebSSHSession{ID: row.ID, Host: row.Host, HostName: stringPtr(row.HostName), HostIP: stringPtr(nullPattern(row.HostIp)), UserID: int32Ptr(row.UserID), Username: row.Username, ClientIP: row.ClientIp, UserAgent: row.UserAgent, Status: row.Status, StartTime: formatTime(row.StartTime), EndTime: nullTimePtr(row.EndTime), DurationSeconds: int32Ptr(row.DurationSeconds), CloseCode: int32Ptr(row.CloseCode), ErrorMessage: row.ErrorMessage, InputBytes: row.InputBytes, CommandCount: row.CommandCount, RecordedContentBytes: row.RecordedContentBytes, IsContentTruncated: row.IsContentTruncated})
 	}
 	return result, count, err
 }
@@ -126,7 +126,7 @@ func (r *Repository) GetWebSSHContent(ctx context.Context, id int64) (WebSSHCont
 	}
 	input, output := cleanTerminal(row.InputContent), cleanTerminal(row.OutputContent)
 	commands := readableCommands(input)
-	return WebSSHContent{ID: row.ID, Status: row.Status, StartTime: formatTime(row.StartTime), EndTime: nullTimePtr(row.EndTime), DurationSeconds: int32Ptr(row.DurationSeconds), RawInputContent: row.InputContent, RawOutputContent: row.OutputContent, InputContent: input, OutputContent: output, ReadableInputContent: strings.Join(commands, "\n"), ReadableInputCommands: commands, RecordedContentBytes: row.RecordedContentBytes, IsContentTruncated: row.IsContentTruncated, HostID: row.HostID, HostName: stringPtr(row.HostName), HostIP: stringPtr(row.HostIp), Username: row.Username, EffectiveUsername: row.EffectiveUsername, ClientIP: row.ClientIp, CloseCode: int32Ptr(row.CloseCode), ErrorMessage: row.ErrorMessage}, nil
+	return WebSSHContent{ID: row.ID, Status: row.Status, StartTime: formatTime(row.StartTime), EndTime: nullTimePtr(row.EndTime), DurationSeconds: int32Ptr(row.DurationSeconds), RawInputContent: row.InputContent, RawOutputContent: row.OutputContent, InputContent: input, OutputContent: output, ReadableInputContent: strings.Join(commands, "\n"), ReadableInputCommands: commands, RecordedContentBytes: row.RecordedContentBytes, IsContentTruncated: row.IsContentTruncated, HostID: row.HostID, HostName: stringPtr(row.HostName), HostIP: stringPtr(nullPattern(row.HostIp)), Username: row.Username, EffectiveUsername: row.EffectiveUsername, ClientIP: row.ClientIp, CloseCode: int32Ptr(row.CloseCode), ErrorMessage: row.ErrorMessage}, nil
 }
 func nullPattern(value string) sql.NullString {
 	value = strings.TrimSpace(value)

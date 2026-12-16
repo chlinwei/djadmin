@@ -3,6 +3,7 @@ package assets
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -78,6 +79,29 @@ func TestServicePortsResolveTemplateServiceAndInstanceValues(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestServicePortsResolveDraftWithoutMembers(t *testing.T) {
+	pool, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	mock.ExpectQuery(regexp.QuoteMeta("COALESCE(d.runtime_variables, '{}') AS runtime_variables")).
+		WithArgs(int64(72)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"macro_definitions", "app_home", "deployment_id", "instance_name", "runtime_variables",
+		}).AddRow([]byte(`[{"name":"MAIN_PORT","per_instance":true}]`), "", nil, nil, []byte(`{}`)))
+	ports := []TemplatePort{{Port: "${MAIN_PORT}"}}
+	err = NewRepository(pool).resolveServicePorts(context.Background(), ApplicationService{
+		ID: 72, MacroValues: json.RawMessage(`{"MAIN_PORT":"7001"}`),
+	}, ports)
+	if err != nil || ports[0].ResolvedPort != "7001" || ports[0].ResolutionError != "" || len(ports[0].InstancePorts) != 0 {
+		t.Fatalf("memberless service must resolve its own port without inventing a member: ports=%+v err=%v", ports, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -31,6 +31,49 @@ import { getApplicationDeployment, getApplicationDeploymentList, getApplicationS
 import { getHostList } from '@/api/assets/host'
 
 describe('DeploymentDialog', () => {
+  it('confirms a service draft without loading or saving the standalone record', async () => {
+    const wrapper = mount(DeploymentDialog, {
+      props: {
+        open: true, deferSave: true, deploymentId: 1, environmentId: 32,
+        draftValue: { host: 136, instance_name: 'redis-draft', runtime_variables: { MAIN_PORT: '7001' } },
+      },
+      global: { plugins: [Antd], stubs: { AModal: { template: '<div><slot /></div>' } } },
+    })
+    try {
+      await flushPromises()
+      await wrapper.vm.submit()
+      expect(getApplicationDeployment).not.toHaveBeenCalled()
+      expect(saveApplicationDeployment).not.toHaveBeenCalled()
+      expect(wrapper.emitted('saved')[0][0]).toMatchObject({
+        host: 136, instance_name: 'redis-draft', runtime_variables: { MAIN_PORT: '7001' },
+      })
+    } finally { wrapper.unmount() }
+  })
+
+  it('updates the port override without replacing unrelated instance variables', async () => {
+    getApplicationDeployment.mockResolvedValueOnce({ data: { data: {
+      id: 1, host: 136, instance_name: 'redis-7006', runtime_variables: { MAIN_PORT: '7005', OTHER: 'preserve' },
+    } } })
+    const wrapper = mount(DeploymentDialog, {
+      props: { open: true, deploymentId: 1, environmentId: 32, instanceMacros: [{ name: 'MAIN_PORT' }] },
+      global: { plugins: [Antd], stubs: { AModal: { template: '<div><slot /></div>' } } },
+    })
+    try {
+      await flushPromises()
+      const port = wrapper.get('input[placeholder="填写此实例的值"]')
+      await port.setValue('7006')
+      await wrapper.vm.submit()
+      expect(saveApplicationDeployment).toHaveBeenLastCalledWith(expect.objectContaining({
+        runtime_variables: { MAIN_PORT: '7006', OTHER: 'preserve' },
+      }))
+      await port.setValue('')
+      await wrapper.vm.submit()
+      expect(saveApplicationDeployment).toHaveBeenLastCalledWith(expect.objectContaining({
+        runtime_variables: { OTHER: 'preserve' },
+      }))
+    } finally { wrapper.unmount() }
+  })
+
   it('查看实例不查询主机候选、不展示运行变量，普通编辑保留已有运行配置', async () => {
     const runtime = { runtime_variables: { API_TOKEN: 'private-value' }, runtime_status: 'running', ha_role: 'active' }
     const detail = { data: { data: { id: 1, host: 136, host_ip: '10.0.0.1', instance_name: 'app', ...runtime } } }

@@ -35,8 +35,17 @@ type ApplicationServiceInput struct {
 	AlertGroupIDs        *[]string                 `json:"alert_group_ids"`
 }
 type ServiceMemberInput struct {
-	Deployment int64 `json:"deployment"`
-	Enabled    *bool `json:"enabled"`
+	Deployment int64                          `json:"deployment"`
+	Enabled    *bool                          `json:"enabled"`
+	Config     *ServiceMemberDeploymentConfig `json:"deployment_config"`
+}
+
+type ServiceMemberDeploymentConfig struct {
+	InstanceName     string          `json:"instance_name"`
+	Enabled          *bool           `json:"enabled"`
+	Host             int64           `json:"host"`
+	RuntimeVariables json.RawMessage `json:"runtime_variables"`
+	Remark           *string         `json:"remark"`
 }
 
 // ServiceLogSettingInput 是 (逻辑服务 × 日志定义) 的覆盖值写入口。
@@ -70,7 +79,7 @@ type ApplicationDeploymentInput struct {
 // SaveApplicationService 写服务主体 + 成员 + 日志覆盖值，**提交前**跑一次自洽性校验
 // （checker 为 nil 表示不校验）。校验失败返回的错误会把事务整体回滚——这正是"配置不自洽
 // 就不许保存"的落点：宁可这次保存整体失败，也不要留下一个下发注定出问题的配置。
-func (r *Repository) SaveApplicationService(ctx context.Context, id int64, input ApplicationServiceInput, checker func(context.Context, db.DBTX, int64) error) (int64, error) {
+func (r *Repository) SaveApplicationService(ctx context.Context, id int64, input ApplicationServiceInput, checker func(context.Context, db.DBTX, int64) error, memberCheckers ...func(context.Context, db.DBTX, int64) error) (int64, error) {
 	if input.LogRetentionTier == nil || *input.LogRetentionTier < 1 {
 		return 0, apperror.New(apperror.CodeInvalidArgument, "请选择逻辑服务的默认保留档位，不能留空")
 	}
@@ -146,15 +155,34 @@ func (r *Repository) SaveApplicationService(ctx context.Context, id int64, input
 		return 0, err
 	}
 	if input.MemberConfigs != nil {
+		members := append([]ServiceMemberInput(nil), (*input.MemberConfigs)...)
+		seen := map[int64]bool{}
+		for i, member := range members {
+			if member.Deployment < 0 || (member.Deployment == 0 && member.Config == nil) ||
+				(member.Deployment > 0 && seen[member.Deployment]) {
+				return 0, apperror.New(apperror.CodeInvalidArgument, "部署成员无效或重复")
+			}
+			seen[member.Deployment] = true
+			if member.Config == nil {
+				continue
+			}
+			deploymentID, memberErr := writeServiceMemberDeployment(ctx, queries, now, member.Deployment, *member.Config)
+			if memberErr != nil {
+				return 0, memberErr
+			}
+			// Keep the standalone instance check before replacing associations. The
+			// service's own log defaults retain their existing save semantics.
+			for _, check := range memberCheckers {
+				if err = check(ctx, tx, deploymentID); err != nil {
+					return 0, err
+				}
+			}
+			members[i].Deployment = deploymentID
+		}
 		if err = queries.DeleteServiceDeployments(ctx, serviceID); err != nil {
 			return 0, err
 		}
-		seen := map[int64]bool{}
-		for _, member := range *input.MemberConfigs {
-			if member.Deployment < 1 || seen[member.Deployment] {
-				return 0, fmt.Errorf("invalid service member")
-			}
-			seen[member.Deployment] = true
+		for _, member := range members {
 			if err = queries.CreateServiceDeployment(ctx, db.CreateServiceDeploymentParams{
 				CreateTime: now, UpdateTime: now, Enabled: boolValue(member.Enabled, true),
 				DeploymentID: member.Deployment, ServiceID: serviceID,
@@ -211,7 +239,11 @@ func (r *Repository) SaveApplicationService(ctx context.Context, id int64, input
 	}
 	sort.Slice(deploymentIDs, func(i, j int) bool { return deploymentIDs[i] < deploymentIDs[j] })
 	for _, deploymentID := range deploymentIDs {
-		if _, err := deploymentControlContext(ctx, queries, deploymentID); err != nil {
+		contexts, err := deploymentControlContexts(ctx, queries, deploymentID)
+		if err != nil {
+			return 0, err
+		}
+		if err = validateDeploymentInstanceMacros(contexts); err != nil {
 			return 0, err
 		}
 	}
@@ -229,6 +261,29 @@ func (r *Repository) SaveApplicationService(ctx context.Context, id int64, input
 	}
 	return serviceID, nil
 }
+
+func writeServiceMemberDeployment(ctx context.Context, queries *db.Queries, now time.Time, id int64, config ServiceMemberDeploymentConfig) (int64, error) {
+	name := strings.TrimSpace(config.InstanceName)
+	if config.Host < 1 || name == "" {
+		return 0, apperror.New(apperror.CodeInvalidArgument, "部署实例必须填写主机和实例名称")
+	}
+	enabled := boolValue(config.Enabled, true)
+	variables := jsonValue(config.RuntimeVariables, "{}")
+	if id == 0 {
+		return queries.CreateApplicationDeployment(ctx, db.CreateApplicationDeploymentParams{
+			CreateTime: now, UpdateTime: now, Remark: nullableString(config.Remark), InstanceName: name,
+			Enabled: enabled, HostID: config.Host, RuntimeStatus: "unknown", HaRole: "unknown", RuntimeVariables: variables,
+		})
+	}
+	if _, err := queries.LockApplicationDeployment(ctx, id); err != nil {
+		return 0, err
+	}
+	return id, queries.UpdateServiceMemberDeploymentConfig(ctx, db.UpdateServiceMemberDeploymentConfigParams{
+		ID: id, UpdateTime: now, Remark: nullableString(config.Remark), InstanceName: name,
+		Enabled: enabled, HostID: config.Host, RuntimeVariables: variables,
+	})
+}
+
 func (r *Repository) SaveApplicationDeployment(ctx context.Context, id int64, input ApplicationDeploymentInput, checkers ...func(context.Context, db.DBTX, int64) error) (int64, error) {
 	tx, err := beginLogConfigWrite(ctx, r.pool)
 	if err != nil {
@@ -271,6 +326,16 @@ func (r *Repository) SaveApplicationDeployment(ctx context.Context, id int64, in
 			return 0, err
 		}
 	}
+	if id > 0 {
+		// UPDATE already locks the instance; validate all of its linked services against the new values.
+		contexts, err := queries.ListDeploymentControlContexts(ctx, deploymentID)
+		if err != nil {
+			return 0, err
+		}
+		if err = validateDeploymentInstanceMacros(contexts); err != nil {
+			return 0, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -296,7 +361,7 @@ func (s *Service) SaveApplicationService(ctx context.Context, id int64, input Ap
 		return ApplicationService{}, ErrInvalid
 	}
 	// 服务配置允许先保存再补齐日志宏；整机日志问题只在日志检查与下发阶段处理。
-	saved, err := s.repository.SaveApplicationService(ctx, id, input, nil)
+	saved, err := s.repository.SaveApplicationService(ctx, id, input, nil, s.checkDeploymentLogConfigConsistency)
 	if err != nil {
 		return ApplicationService{}, translate(err)
 	}

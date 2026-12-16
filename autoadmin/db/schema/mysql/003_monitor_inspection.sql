@@ -357,5 +357,6 @@ CREATE TABLE `monitor_log_batch_job_item` (
   `finished_at` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `monitor_log_batch_job_item_batch_job_id_idx` (`batch_job_id`),
+  KEY `monitor_log_batch_job_item_host_id_idx` (`host_id`, `id`),
   CONSTRAINT `monitor_log_batch_job_item_batch_job_id_fk` FOREIGN KEY (`batch_job_id`) REFERENCES `monitor_log_batch_job` (`id`)
 );

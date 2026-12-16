@@ -31,6 +31,7 @@ type webSSHAudit struct {
 }
 
 func newWebSSHAudit(ctx context.Context, queries *db.Queries, params db.CreateWebSSHSessionParams) (*webSSHAudit, error) {
+	params.ProtectedHostID = sql.NullInt64{Int64: params.HostID, Valid: true}
 	result, err := queries.CreateWebSSHSession(ctx, params)
 	if err != nil {
 		return nil, err

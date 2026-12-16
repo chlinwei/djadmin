@@ -7,11 +7,11 @@ INSERT INTO assets_webssh_session_log (
   host_id, user_id, username, client_ip, user_agent, status, start_time,
   error_message, input_bytes, command_count, input_content, output_content,
   recorded_content_bytes, is_content_truncated, effective_username,
-  requested_username, switch_user_error, switch_user_status
+  requested_username, switch_user_error, switch_user_status, protected_host_id
 ) VALUES (
   sqlc.arg(host_id), sqlc.narg(user_id), sqlc.arg(username), sqlc.arg(client_ip),
   sqlc.arg(user_agent), 'connected', sqlc.arg(start_time),
-  '', 0, 0, '', '', 0, false, '', sqlc.arg(requested_username), '', 'pending'
+  '', 0, 0, '', '', 0, false, '', sqlc.arg(requested_username), '', 'pending', sqlc.arg(protected_host_id)
 )
 RETURNING id;
 

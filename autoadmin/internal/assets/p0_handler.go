@@ -23,16 +23,13 @@ func (handler *Handler) HostGroupTree(context *gin.Context) {
 	respond(context, tree, err)
 }
 
-func (handler *Handler) DeleteHosts(context *gin.Context) {
-	ids, ok := batchDeleteIDs(context)
-	if !ok {
+func (handler *Handler) HostDeleteReferences(context *gin.Context) {
+	context.Header("Cache-Control", "no-store")
+	ids, err := requiredIDListQuery(context, "ids")
+	if err != nil || len(ids) > 100 {
+		respond(context, nil, ErrInvalid)
 		return
 	}
-	ids = batchwrite.UniqueIDs(ids)
-	err := handler.service.DeleteHosts(context.Request.Context(), ids)
-	deleted := 0
-	if err == nil {
-		deleted = len(ids)
-	}
-	response.BatchWith(context, batchcrud.AtomicResults(ids, err), gin.H{"deleted_count": deleted})
+	references, err := handler.service.repository.queries.ListHostDeleteReferences(context.Request.Context(), batchwrite.UniqueIDs(ids))
+	respond(context, gin.H{"references": references}, err)
 }

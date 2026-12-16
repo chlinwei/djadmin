@@ -101,6 +101,25 @@ func (q *Queries) ClaimLogBatchJob(ctx context.Context, arg ClaimLogBatchJobPara
 	return result.RowsAffected()
 }
 
+const claimLogTargetInstallPending = `-- name: ClaimLogTargetInstallPending :execrows
+UPDATE monitor_log_collection_target
+SET install_status='pending', install_message='', last_dispatch_manual=TRUE, update_time=?
+WHERE id = ? AND install_status <> 'pending'
+`
+
+type ClaimLogTargetInstallPendingParams struct {
+	UpdateTime time.Time `json:"update_time"`
+	ID         int64     `json:"id"`
+}
+
+func (q *Queries) ClaimLogTargetInstallPending(ctx context.Context, arg ClaimLogTargetInstallPendingParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimLogTargetInstallPending, arg.UpdateTime, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const clearDefaultElasticsearchCluster = `-- name: ClearDefaultElasticsearchCluster :exec
 UPDATE monitor_elasticsearch_cluster SET is_default=FALSE, update_time=?
 WHERE is_default=TRUE AND id<>?
@@ -465,9 +484,9 @@ WHERE h.is_deleted_in_cloud = FALSE
        OR COALESCE(h.ip, '') LIKE ?)
   AND (? = '' OR h.group_id IN (/*SLICE:group_ids*/?))
   AND (CASE ?
-         WHEN 'true' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id
+         WHEN 'true' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id AND mt.managed_enabled = TRUE
                 AND (? = '' OR mt.exporter_type = ?)) > 0
-         WHEN 'false' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id
+         WHEN 'false' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id AND mt.managed_enabled = TRUE
                 AND (? = '' OR mt.exporter_type = ?)) = 0
          ELSE (? = '' OR EXISTS (SELECT 1 FROM monitor_target mt
                 WHERE mt.host_id = h.id AND mt.exporter_type = ?))
@@ -490,6 +509,7 @@ type CountMonitorHostsParams struct {
 
 // 宿主列表的过滤：搜索 / 单层组 / exporter 纳管状态 / 日志采集纳管状态。
 // managed_filter 与 filebeat_filter 是 'true'/'false'/NULL 三态，用 CASE 表达"命中/未命中/不过滤"。
+// Exporter 的停用记录保留安装历史，不参与已纳管判定。
 func (q *Queries) CountMonitorHosts(ctx context.Context, arg CountMonitorHostsParams) (int64, error) {
 	query := countMonitorHosts
 	var queryParams []interface{}
@@ -1502,8 +1522,13 @@ func (q *Queries) DeleteLogRetentionTier(ctx context.Context, id int64) (sql.Res
 }
 
 const deleteMonitorTarget = `-- name: DeleteMonitorTarget :execrows
-DELETE FROM monitor_target WHERE id = ?
-AND managed_enabled = FALSE AND install_status <> 'pending'
+DELETE FROM monitor_target WHERE monitor_target.id = ?
+AND monitor_target.managed_enabled = FALSE AND monitor_target.install_status <> 'pending'
+AND NOT EXISTS (
+    SELECT 1 FROM monitor_log_batch_job_item i JOIN monitor_log_batch_job j ON j.id = i.batch_job_id
+    WHERE i.host_id = monitor_target.host_id AND j.action = 'retire_host'
+      AND i.status IN ('pending', 'running', 'failed')
+)
 `
 
 func (q *Queries) DeleteMonitorTarget(ctx context.Context, id int64) (int64, error) {
@@ -1520,6 +1545,18 @@ DELETE FROM monitor_notification_policy WHERE id=?
 
 func (q *Queries) DeleteNotificationPolicy(ctx context.Context, id int64) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteNotificationPolicy, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteRetiredExporterTarget = `-- name: DeleteRetiredExporterTarget :execrows
+DELETE FROM monitor_target WHERE id = ? AND install_status <> 'pending'
+`
+
+func (q *Queries) DeleteRetiredExporterTarget(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteRetiredExporterTarget, id)
 	if err != nil {
 		return 0, err
 	}
@@ -1546,6 +1583,15 @@ WHERE log_collection_target_id = ?
 // 删除目标前解除安装历史的外键引用（历史本身保留，供追溯）。
 func (q *Queries) DetachInstallHistoryFromLogTarget(ctx context.Context, logCollectionTargetID sql.NullInt64) error {
 	_, err := q.db.ExecContext(ctx, detachInstallHistoryFromLogTarget, logCollectionTargetID)
+	return err
+}
+
+const detachInstallHistoryFromMonitorTarget = `-- name: DetachInstallHistoryFromMonitorTarget :exec
+UPDATE monitor_target_install_history SET target_id = NULL WHERE target_id = ?
+`
+
+func (q *Queries) DetachInstallHistoryFromMonitorTarget(ctx context.Context, targetID sql.NullInt64) error {
+	_, err := q.db.ExecContext(ctx, detachInstallHistoryFromMonitorTarget, targetID)
 	return err
 }
 
@@ -2180,6 +2226,35 @@ func (q *Queries) GetExporterPackageDefaultPort(ctx context.Context, name string
 	return default_port, err
 }
 
+const getExporterRetirementState = `-- name: GetExporterRetirementState :one
+SELECT t.install_status, t.last_dispatch_manual,
+       COALESCE(h.action, '') AS last_action, COALESCE(h.status, '') AS last_status
+FROM monitor_target t
+LEFT JOIN monitor_target_install_history h ON h.id = (
+  SELECT MAX(recent.id) FROM monitor_target_install_history recent WHERE recent.target_id = t.id
+)
+WHERE t.id = ?
+`
+
+type GetExporterRetirementStateRow struct {
+	InstallStatus      string `json:"install_status"`
+	LastDispatchManual bool   `json:"last_dispatch_manual"`
+	LastAction         string `json:"last_action"`
+	LastStatus         string `json:"last_status"`
+}
+
+func (q *Queries) GetExporterRetirementState(ctx context.Context, id int64) (GetExporterRetirementStateRow, error) {
+	row := q.db.QueryRowContext(ctx, getExporterRetirementState, id)
+	var i GetExporterRetirementStateRow
+	err := row.Scan(
+		&i.InstallStatus,
+		&i.LastDispatchManual,
+		&i.LastAction,
+		&i.LastStatus,
+	)
+	return i, err
+}
+
 const getHostTargetIdentity = `-- name: GetHostTargetIdentity :one
 SELECT COALESCE(instance_name, ''), COALESCE(ip, ''), is_deleted_in_cloud FROM assets_host WHERE id = ?
 `
@@ -2268,6 +2343,32 @@ func (q *Queries) GetLatestAlertNotificationEventForAlert(ctx context.Context, a
 		&i.Status,
 		&i.AttemptCount,
 		&i.ErrorMessage,
+	)
+	return i, err
+}
+
+const getLatestHostRetirement = `-- name: GetLatestHostRetirement :one
+SELECT i.batch_job_id, i.status, i.message, j.status AS job_status
+FROM monitor_log_batch_job_item i JOIN monitor_log_batch_job j ON j.id = i.batch_job_id
+WHERE j.action = 'retire_host' AND i.host_id = ?
+ORDER BY i.id DESC LIMIT 1
+`
+
+type GetLatestHostRetirementRow struct {
+	BatchJobID int64  `json:"batch_job_id"`
+	Status     string `json:"status"`
+	Message    string `json:"message"`
+	JobStatus  string `json:"job_status"`
+}
+
+func (q *Queries) GetLatestHostRetirement(ctx context.Context, hostID int64) (GetLatestHostRetirementRow, error) {
+	row := q.db.QueryRowContext(ctx, getLatestHostRetirement, hostID)
+	var i GetLatestHostRetirementRow
+	err := row.Scan(
+		&i.BatchJobID,
+		&i.Status,
+		&i.Message,
+		&i.JobStatus,
 	)
 	return i, err
 }
@@ -2722,6 +2823,60 @@ func (q *Queries) GetOpenFiringAlertForUpdate(ctx context.Context, fingerprint s
 	return i, err
 }
 
+const getPendingExporterRemoval = `-- name: GetPendingExporterRemoval :one
+SELECT h.id, h.create_time, j.id AS job_id, j.status AS job_status
+FROM monitor_target_install_history h JOIN automation_execution_job j ON j.id = h.automation_job_id_snapshot
+WHERE h.target_id = ?
+  AND h.action = 'uninstall' AND h.status = 'pending' AND h.trigger_type = 'retirement'
+ORDER BY h.id DESC LIMIT 1
+`
+
+type GetPendingExporterRemovalRow struct {
+	ID         int64     `json:"id"`
+	CreateTime time.Time `json:"create_time"`
+	JobID      int64     `json:"job_id"`
+	JobStatus  string    `json:"job_status"`
+}
+
+func (q *Queries) GetPendingExporterRemoval(ctx context.Context, targetID sql.NullInt64) (GetPendingExporterRemovalRow, error) {
+	row := q.db.QueryRowContext(ctx, getPendingExporterRemoval, targetID)
+	var i GetPendingExporterRemovalRow
+	err := row.Scan(
+		&i.ID,
+		&i.CreateTime,
+		&i.JobID,
+		&i.JobStatus,
+	)
+	return i, err
+}
+
+const getPendingFilebeatRemoval = `-- name: GetPendingFilebeatRemoval :one
+SELECT h.id, h.create_time, j.id AS job_id, j.status AS job_status
+FROM monitor_target_install_history h JOIN automation_execution_job j ON j.id = h.automation_job_id_snapshot
+WHERE h.log_collection_target_id = ?
+  AND h.action = 'uninstall' AND h.status = 'pending' AND h.trigger_type = 'retirement'
+ORDER BY h.id DESC LIMIT 1
+`
+
+type GetPendingFilebeatRemovalRow struct {
+	ID         int64     `json:"id"`
+	CreateTime time.Time `json:"create_time"`
+	JobID      int64     `json:"job_id"`
+	JobStatus  string    `json:"job_status"`
+}
+
+func (q *Queries) GetPendingFilebeatRemoval(ctx context.Context, logCollectionTargetID sql.NullInt64) (GetPendingFilebeatRemovalRow, error) {
+	row := q.db.QueryRowContext(ctx, getPendingFilebeatRemoval, logCollectionTargetID)
+	var i GetPendingFilebeatRemovalRow
+	err := row.Scan(
+		&i.ID,
+		&i.CreateTime,
+		&i.JobID,
+		&i.JobStatus,
+	)
+	return i, err
+}
+
 const getSoftwarePackageTyped = `-- name: GetSoftwarePackageTyped :one
 SELECT p.id, p.create_time, p.update_time, p.remark, p.name, p.version, p.os, p.arch, p.file, p.sha256,
        p.size_bytes, p.enabled, p.service_file_content, p.service_run_as_group, p.service_run_as_user,
@@ -2964,6 +3119,36 @@ func (q *Queries) GetUsernameByID(ctx context.Context, id int32) (string, error)
 	var username string
 	err := row.Scan(&username)
 	return username, err
+}
+
+const hasActiveLogTargetAutomationJob = `-- name: HasActiveLogTargetAutomationJob :one
+SELECT EXISTS (
+    SELECT 1 FROM monitor_target_install_history h
+    JOIN automation_execution_job j ON j.id = h.automation_job_id_snapshot
+    WHERE h.log_collection_target_id = ? AND j.status IN ('pending', 'running')
+) AS active_job
+`
+
+func (q *Queries) HasActiveLogTargetAutomationJob(ctx context.Context, logCollectionTargetID sql.NullInt64) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasActiveLogTargetAutomationJob, logCollectionTargetID)
+	var active_job bool
+	err := row.Scan(&active_job)
+	return active_job, err
+}
+
+const hasActiveMonitorTargetAutomationJob = `-- name: HasActiveMonitorTargetAutomationJob :one
+SELECT EXISTS (
+    SELECT 1 FROM monitor_target_install_history h
+    JOIN automation_execution_job j ON j.id = h.automation_job_id_snapshot
+    WHERE h.target_id = ? AND j.status IN ('pending', 'running')
+) AS active_job
+`
+
+func (q *Queries) HasActiveMonitorTargetAutomationJob(ctx context.Context, targetID sql.NullInt64) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasActiveMonitorTargetAutomationJob, targetID)
+	var active_job bool
+	err := row.Scan(&active_job)
+	return active_job, err
 }
 
 const listActiveAgentTokens = `-- name: ListActiveAgentTokens :many
@@ -4366,6 +4551,62 @@ func (q *Queries) ListHostLogRenderInstances(ctx context.Context, hostIds []int6
 	return items, nil
 }
 
+const listHostRetirements = `-- name: ListHostRetirements :many
+WITH latest AS (
+  SELECT i.host_id, MAX(i.id) AS item_id
+  FROM monitor_log_batch_job_item i JOIN monitor_log_batch_job j ON j.id = i.batch_job_id
+  WHERE j.action = 'retire_host' AND i.host_id IN (/*SLICE:host_ids*/?)
+  GROUP BY i.host_id
+)
+SELECT i.host_id, i.batch_job_id, i.status, i.message
+FROM latest JOIN monitor_log_batch_job_item i ON i.id = latest.item_id
+`
+
+type ListHostRetirementsRow struct {
+	HostID     int64  `json:"host_id"`
+	BatchJobID int64  `json:"batch_job_id"`
+	Status     string `json:"status"`
+	Message    string `json:"message"`
+}
+
+func (q *Queries) ListHostRetirements(ctx context.Context, hostIds []int64) ([]ListHostRetirementsRow, error) {
+	query := listHostRetirements
+	var queryParams []interface{}
+	if len(hostIds) > 0 {
+		for _, v := range hostIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:host_ids*/?", strings.Repeat(",?", len(hostIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:host_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHostRetirementsRow{}
+	for rows.Next() {
+		var i ListHostRetirementsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.BatchJobID,
+			&i.Status,
+			&i.Message,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listInstallHistories = `-- name: ListInstallHistories :many
 SELECT ih.id, ih.create_time, ih.update_time, ih.remark, ih.action, ih.trigger_type, ih.status,
        ih.host_id_snapshot, ih.host_name_snapshot, ih.host_ip_snapshot, ih.exporter_type_snapshot,
@@ -5063,6 +5304,33 @@ func (q *Queries) ListLogRetentionTiers(ctx context.Context, arg ListLogRetentio
 	return items, nil
 }
 
+const listLogTargetIDsForHostRetirement = `-- name: ListLogTargetIDsForHostRetirement :many
+SELECT id FROM monitor_log_collection_target WHERE host_id = ? ORDER BY id
+`
+
+func (q *Queries) ListLogTargetIDsForHostRetirement(ctx context.Context, hostID int64) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, listLogTargetIDsForHostRetirement, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listManagedLogTargetConfigs = `-- name: ListManagedLogTargetConfigs :many
 SELECT l.id, l.host_id, COALESCE(h.ip, ''), l.agent_installed, COALESCE(l.config_fingerprint, '')
 FROM monitor_log_collection_target l JOIN assets_host h ON h.id = l.host_id
@@ -5165,9 +5433,9 @@ WHERE h.is_deleted_in_cloud = FALSE
        OR COALESCE(h.ip, '') LIKE ?)
   AND (? = '' OR h.group_id IN (/*SLICE:group_ids*/?))
   AND (CASE ?
-         WHEN 'true' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id
+         WHEN 'true' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id AND mt.managed_enabled = TRUE
                 AND (? = '' OR mt.exporter_type = ?)) > 0
-         WHEN 'false' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id
+         WHEN 'false' THEN (SELECT COUNT(*) FROM monitor_target mt WHERE mt.host_id = h.id AND mt.managed_enabled = TRUE
                 AND (? = '' OR mt.exporter_type = ?)) = 0
          ELSE (? = '' OR EXISTS (SELECT 1 FROM monitor_target mt
                 WHERE mt.host_id = h.id AND mt.exporter_type = ?))
@@ -6327,6 +6595,35 @@ func (q *Queries) ListStaleLogBatchJobs(ctx context.Context, staleBefore time.Ti
 	return items, nil
 }
 
+const listStalePendingHostRetirements = `-- name: ListStalePendingHostRetirements :many
+SELECT id FROM monitor_log_batch_job
+WHERE action = 'retire_host' AND status = 'pending' AND update_time < ?
+ORDER BY id
+`
+
+func (q *Queries) ListStalePendingHostRetirements(ctx context.Context, staleBefore time.Time) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, listStalePendingHostRetirements, staleBefore)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUninstallableFilebeatPackages = `-- name: ListUninstallableFilebeatPackages :many
 SELECT id,COALESCE(arch,''),COALESCE(file,''),COALESCE(sha256,''),COALESCE(service_file_content,''),uninstall_playbook_template_id
 FROM monitor_software_package
@@ -6515,6 +6812,24 @@ func (q *Queries) LockHistoricalStreamTiers(ctx context.Context) ([]int64, error
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockLogTargetForRemoval = `-- name: LockLogTargetForRemoval :one
+SELECT agent_installed, install_status, last_dispatch_manual
+FROM monitor_log_collection_target WHERE id = ? FOR UPDATE
+`
+
+type LockLogTargetForRemovalRow struct {
+	AgentInstalled     bool   `json:"agent_installed"`
+	InstallStatus      string `json:"install_status"`
+	LastDispatchManual bool   `json:"last_dispatch_manual"`
+}
+
+func (q *Queries) LockLogTargetForRemoval(ctx context.Context, id int64) (LockLogTargetForRemovalRow, error) {
+	row := q.db.QueryRowContext(ctx, lockLogTargetForRemoval, id)
+	var i LockLogTargetForRemovalRow
+	err := row.Scan(&i.AgentInstalled, &i.InstallStatus, &i.LastDispatchManual)
+	return i, err
 }
 
 const markAgentTokenUsed = `-- name: MarkAgentTokenUsed :exec
@@ -6853,6 +7168,15 @@ type MarkLogTargetMainConfigRestartedParams struct {
 
 func (q *Queries) MarkLogTargetMainConfigRestarted(ctx context.Context, arg MarkLogTargetMainConfigRestartedParams) error {
 	_, err := q.db.ExecContext(ctx, markLogTargetMainConfigRestarted, arg.UpdateTime, arg.ID)
+	return err
+}
+
+const markRemovalInstallHistory = `-- name: MarkRemovalInstallHistory :exec
+UPDATE monitor_target_install_history SET trigger_type = 'retirement' WHERE id = ?
+`
+
+func (q *Queries) MarkRemovalInstallHistory(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, markRemovalInstallHistory, id)
 	return err
 }
 

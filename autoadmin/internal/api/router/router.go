@@ -301,7 +301,9 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	hosts.GET("/statistics/", middleware.RequirePermission("assets:hosts:view"), assetsHandler.HostStatistics)
 	hosts.GET("/", middleware.RequirePermission("assets:hosts:view"), assetsHandler.ListHosts)
 	hosts.GET("/refresh-info/", middleware.RequirePermission("assets:hosts:view"), assetsHandler.BatchRefreshHostInfo)
-	hosts.POST("/batch-delete/", middleware.RequirePermission("assets:hosts:delete"), assetsHandler.DeleteHosts)
+	hosts.GET("/delete-references/", middleware.RequirePermission("assets:hosts:delete"), assetsHandler.HostDeleteReferences)
+	hosts.GET("/retirements/", middleware.RequirePermission("assets:hosts:delete"), assetsHandler.HostRetirements)
+	hosts.POST("/batch-delete/", middleware.RequirePermission("assets:hosts:delete"), assetsHandler.StartHostRetirement)
 	hosts.GET("/:id/", middleware.RequirePermission("assets:hosts:view"), assetsHandler.GetHost)
 	hosts.POST("/", middleware.RequirePermission("assets:hosts:create"), assetsHandler.CreateHost)
 	hosts.PUT("/:id/", middleware.RequirePermission("assets:hosts:update"), assetsHandler.UpdateHost)
@@ -406,8 +408,8 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	services.POST("/:id/log-collection/", middleware.RequirePermission("assets:applications:update"), assetsHandler.SetApplicationServiceLogCollection)
 	services.GET("/:id/refresh-runtime-status/", middleware.RequirePermission("assets:applications:update"), assetsHandler.RefreshApplicationServiceRuntimeStatus)
 	services.GET("/:id/", middleware.RequirePermission("assets:applications:view"), assetsHandler.GetApplicationService)
-	services.POST("/", middleware.RequirePermission("assets:applications:create"), assetsHandler.CreateApplicationService)
-	services.PATCH("/:id/", middleware.RequirePermission("assets:applications:update"), assetsHandler.UpdateApplicationService)
+	services.POST("/", middleware.RequirePermission("assets:applications:create"), assets.AuthorizeServiceMemberWrites, assetsHandler.CreateApplicationService)
+	services.PATCH("/:id/", middleware.RequirePermission("assets:applications:update"), assets.AuthorizeServiceMemberWrites, assetsHandler.UpdateApplicationService)
 	services.POST("/batch-delete/", middleware.RequirePermission("assets:applications:delete"), assetsHandler.BatchDeleteApplicationServices)
 	// Dependency configuration uses the same asset permissions as the service tree.
 	dependencies := engine.Group("/assets/service-dependencies", middleware.Authenticate(tokens))
@@ -532,6 +534,10 @@ func NewWithGateway(database *sql.DB, tokens *identity.TokenManager, allowedOrig
 	}
 	batchRunner := logcollect.NewLogBatchRunner(logcollectHandler, batchPublisher, resolvedBatchOptions)
 	batchRunner.SetFormatReconciler(assetsService.StartLogFormatReconciler)
+	if batchPublisher != nil {
+		batchRunner.SetHostRetirer(assetsHandler.RunHostRetirement)
+		assetsHandler.ConfigureHostRetirement(batchRunner.ScheduleHostRetirement, monitorHandler.RetireHostExporters, logcollectHandler.RetireHostFilebeat)
+	}
 	logcollectHandler.SetLogBatchRunner(batchRunner)
 	monitorRoutes := engine.Group("/monitor", middleware.Authenticate(tokens), middleware.RequirePermission("monitor:view"))
 	monitorRoutes.GET("/log-tail/status/", logcollectHandler.LiveTailStatus)

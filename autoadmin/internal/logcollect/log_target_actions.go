@@ -205,6 +205,7 @@ type logTargetInstallDispatch struct {
 	action        string
 	desiredStatus string
 	dispatchedAt  time.Time
+	removeTarget  bool
 }
 
 // prepareLogTargetInstall 建作业/历史行并把目标置为 pending，返回待执行句柄。
@@ -214,6 +215,10 @@ type logTargetInstallDispatch struct {
 //   - 批量作业（worker 的批量 runner）要**等待本次安装真正结束**才能把 item 落成终态，
 //     否则进度会报"已成功"而 ansible 还在跑，批量并发上限也就形同虚设。
 func (handler *Handler) prepareLogTargetInstall(context context.Context, row logTargetRow) (logTargetInstallDispatch, error) {
+	return handler.prepareLogTargetInstallAction(context, row, false)
+}
+
+func (handler *Handler) prepareLogTargetInstallAction(context context.Context, row logTargetRow, removeTarget bool) (logTargetInstallDispatch, error) {
 	if handler.gateway == nil || !handler.gateway.IsOnline(row.HostName) {
 		return logTargetInstallDispatch{}, fmt.Errorf("host agent is offline")
 	}
@@ -225,10 +230,10 @@ func (handler *Handler) prepareLogTargetInstall(context context.Context, row log
 		return logTargetInstallDispatch{}, fmt.Errorf("已有安装/卸载任务在执行中，请等待完成或先取消")
 	}
 	action, desiredStatus := "install", "success"
-	if !row.ManagedEnabled {
+	if removeTarget || !row.ManagedEnabled {
 		action, desiredStatus = "uninstall", "uninstalled"
 	}
-	item, err := handler.pickFilebeatPackage(context, row, !row.ManagedEnabled)
+	item, err := handler.pickFilebeatPackage(context, row, action == "uninstall")
 	if err != nil {
 		return logTargetInstallDispatch{}, err
 	}
@@ -263,7 +268,28 @@ func (handler *Handler) prepareLogTargetInstall(context context.Context, row log
 	}}}
 	inventoryJSON, _ := json.Marshal(inventory)
 	extraJSON, _ := json.Marshal(extra)
-	queries := generated.New(handler.db)
+	tx, err := handler.db.BeginTx(context, nil)
+	if err != nil {
+		return logTargetInstallDispatch{}, err
+	}
+	defer tx.Rollback()
+	queries := generated.New(tx)
+	if action == "install" {
+		if err = installhistory.RequireHostNotRetiring(context, queries, row.HostID); err != nil {
+			return logTargetInstallDispatch{}, err
+		}
+	}
+	// Claim before creating the job so concurrent install/delete requests cannot both run on one target.
+	claimed, err := queries.ClaimLogTargetInstallPending(context, generated.ClaimLogTargetInstallPendingParams{UpdateTime: now, ID: row.ID})
+	if err != nil {
+		return logTargetInstallDispatch{}, err
+	}
+	if claimed != 1 {
+		return logTargetInstallDispatch{}, apperror.New(apperror.CodeInvalidArgument, "日志采集目标已删除或已有安装/卸载任务")
+	}
+	if err = ensureLogTargetAutomationIdle(context, queries, row.ID); err != nil {
+		return logTargetInstallDispatch{}, err
+	}
 	// 作业行的列集与常量与 exporter 安装一致，直接复用 CreateMonitorTargetJob。
 	jobID, err := queries.CreateMonitorTargetJob(context, generated.CreateMonitorTargetJobParams{
 		CreateTime: now, UpdateTime: now, JobID: uuid.NewString(),
@@ -292,14 +318,17 @@ func (handler *Handler) prepareLogTargetInstall(context context.Context, row log
 	if err != nil {
 		return logTargetInstallDispatch{}, err
 	}
-	if err = queries.MarkLogTargetInstallPending(context, generated.MarkLogTargetInstallPendingParams{
-		UpdateTime: now, ID: row.ID,
-	}); err != nil {
+	if removeTarget {
+		if err = queries.MarkRemovalInstallHistory(context, historyID); err != nil {
+			return logTargetInstallDispatch{}, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
 		return logTargetInstallDispatch{}, err
 	}
 	return logTargetInstallDispatch{
 		row: row, jobID: jobID, historyID: historyID, action: action,
-		desiredStatus: desiredStatus, dispatchedAt: now,
+		desiredStatus: desiredStatus, dispatchedAt: now, removeTarget: removeTarget,
 	}, nil
 }
 
@@ -325,6 +354,12 @@ func (handler *Handler) runLogTargetInstall(ctx context.Context, dispatch logTar
 		if jobStatus == "success" {
 			finalStatus = dispatch.desiredStatus
 		}
+		if dispatch.removeTarget && (jobStatus == "pending" || jobStatus == "running") {
+			return "failed", "Filebeat 卸载作业尚未结束，请稍后重试"
+		}
+	} else if dispatch.removeTarget {
+		log.Printf("read Filebeat removal job %d: %v", jobID, scanErr)
+		return "failed", "无法读取 Filebeat 卸载作业结果，请稍后重试"
 	}
 	if summary == "" {
 		summary = "Filebeat 任务执行失败"
@@ -355,16 +390,27 @@ func (handler *Handler) runLogTargetInstall(ctx context.Context, dispatch logTar
 		DurationSeconds: sql.NullFloat64{Float64: finishedAt.Sub(dispatch.dispatchedAt).Seconds(), Valid: true},
 		UpdateTime:      finishedAt, ID: historyID,
 	}, func(q *generated.Queries) (int64, error) {
-		return q.FinishLogTargetInstallState(background, generated.FinishLogTargetInstallStateParams{
+		updated, finishErr := q.FinishLogTargetInstallState(background, generated.FinishLogTargetInstallStateParams{
 			InstallStatus: finalStatus, InstallMessage: message, InstallSucceeded: succeeded,
 			AgentInstalled: agentInstalled, UpdateTime: finishedAt, ID: row.ID,
 		})
+		if finishErr != nil || updated != 1 || !dispatch.removeTarget || finalStatus != "uninstalled" {
+			return updated, finishErr
+		}
+		// Commit the successful history and the target removal together; failed uninstalls keep the target.
+		return updated, removeLogTargetRecord(background, q, row.ID)
 	})
 	if err != nil {
 		log.Printf("finish Filebeat installation history %d: %v", historyID, err)
+		if dispatch.removeTarget {
+			return "failed", "无法保存 Filebeat 卸载与删除结果，请检查目标状态后重试"
+		}
 		return "failed", "无法保存 Filebeat 安装结果"
 	}
 	if !committed {
+		if dispatch.removeTarget {
+			return "failed", "卸载任务已结束或取消，未删除目标"
+		}
 		return "failed", "任务已结束，忽略迟到的安装结果"
 	}
 	// 二进制安装与配置应用分别报告。主配置失败时不继续写业务片段。
@@ -618,33 +664,128 @@ func (handler *Handler) BatchStopLogTargets(context *gin.Context) {
 }
 
 func (handler *Handler) BatchDeleteLogTargets(context *gin.Context) {
-	handler.batchLogTargets(context, func(row logTargetRow) (gin.H, error) {
-		if err := handler.deleteLogTarget(context, row); err != nil {
-			return nil, err
-		}
-		return gin.H{"id": row.ID}, nil
-	})
+	targetIDs, ok := ids(context)
+	if !ok {
+		return
+	}
+	job, err := handler.createLogBatchJob(context, LogBatchActionDelete, targetIDs, requestedUsername(context))
+	if err != nil {
+		response.Error(context, err)
+		return
+	}
+	response.Success(context, job)
 }
 
-func (handler *Handler) deleteLogTarget(context *gin.Context, row logTargetRow) error {
-	if row.ManagedEnabled {
-		return apperror.New(apperror.CodeInvalidArgument, "disable the monitor target before deleting it")
+func removeLogTargetRecord(ctx context.Context, q *generated.Queries, id int64) error {
+	if err := q.DetachInstallHistoryFromLogTarget(ctx, sql.NullInt64{Int64: id, Valid: true}); err != nil {
+		return err
 	}
-	pending, _, err := logTargetPending(context, handler.db, row.ID)
+	return deleteRowsAffected(q.DeleteLogCollectionTarget(ctx, id))
+}
+
+func (handler *Handler) RetireHostFilebeat(ctx context.Context, hostID int64) error {
+	ids, err := generated.New(handler.db).ListLogTargetIDsForHostRetirement(ctx, hostID)
 	if err != nil {
 		return err
 	}
-	if pending {
-		return apperror.New(apperror.CodeInvalidArgument, "wait for the uninstall task to finish before deleting")
-	}
-	queries := generated.New(handler.db)
-	if err = queries.DetachInstallHistoryFromLogTarget(context, sql.NullInt64{Int64: row.ID, Valid: true}); err != nil {
-		return err
-	}
-	if err = deleteRowsAffected(queries.DeleteLogCollectionTarget(context, row.ID)); err != nil {
-		return err
+	for _, id := range ids {
+		row, err := loadLogTarget(ctx, handler.db, id)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err = handler.uninstallAndRemoveLogTarget(ctx, row); err != nil {
+			return fmt.Errorf("Filebeat #%d：%w", id, err)
+		}
 	}
 	return nil
+}
+
+func (handler *Handler) uninstallAndRemoveLogTarget(ctx context.Context, row logTargetRow) error {
+	var dispatch logTargetInstallDispatch
+	pending, err := generated.New(handler.db).GetPendingFilebeatRemoval(ctx, sql.NullInt64{Int64: row.ID, Valid: true})
+	switch {
+	case err == nil:
+		if pending.JobStatus == "running" {
+			return fmt.Errorf("Filebeat 卸载作业 #%d 尚未结束，请稍后重试", pending.JobID)
+		}
+		dispatch = logTargetInstallDispatch{
+			row: row, jobID: pending.JobID, historyID: pending.ID, dispatchedAt: pending.CreateTime,
+			action: "uninstall", desiredStatus: "uninstalled", removeTarget: true,
+		}
+	case err == sql.ErrNoRows:
+		removed, err := handler.removeLogTargetWithoutUninstall(ctx, row.ID)
+		if removed || err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		dispatch, err = handler.prepareLogTargetInstallAction(ctx, row, true)
+		if err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	finalStatus, message := handler.runLogTargetInstall(ctx, dispatch)
+	if finalStatus != dispatch.desiredStatus || message != "" {
+		if message == "" {
+			message = "Filebeat 卸载失败"
+		}
+		return fmt.Errorf("%s", message)
+	}
+	return nil
+}
+
+func ensureLogTargetAutomationIdle(ctx context.Context, q *generated.Queries, id int64) error {
+	// Cancelling install history does not necessarily stop the underlying Ansible job.
+	active, err := q.HasActiveLogTargetAutomationJob(ctx, sql.NullInt64{Int64: id, Valid: true})
+	if err != nil {
+		return err
+	}
+	if active {
+		return apperror.New(apperror.CodeInvalidArgument, "上一次 Filebeat 自动化作业尚未结束，请等待结束后重试")
+	}
+	return nil
+}
+
+func (handler *Handler) removeLogTargetWithoutUninstall(ctx context.Context, id int64) (bool, error) {
+	var removed bool
+	err := database.InTransaction(ctx, handler.db, func(q *generated.Queries) error {
+		target, err := q.LockLogTargetForRemoval(ctx, id)
+		if err != nil {
+			return err
+		}
+		if target.InstallStatus == "pending" {
+			return apperror.New(apperror.CodeInvalidArgument, "已有安装/卸载任务在执行中，请等待任务结束")
+		}
+		history, err := q.GetLatestLogTargetInstallHistory(ctx, sql.NullInt64{Int64: id, Valid: true})
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if history.Status == "pending" {
+			return apperror.New(apperror.CodeInvalidArgument, "已有安装/卸载任务在执行中，请等待任务结束")
+		}
+		// A failed or cancelled installation may have left files behind.
+		neverDispatched := target.InstallStatus == "unknown" && !target.LastDispatchManual && history.ID == 0
+		if target.AgentInstalled || (target.InstallStatus != "uninstalled" && !neverDispatched) {
+			return nil
+		}
+		if !neverDispatched {
+			if err = ensureLogTargetAutomationIdle(ctx, q, id); err != nil {
+				return err
+			}
+		}
+		if err = removeLogTargetRecord(ctx, q, id); err != nil {
+			return err
+		}
+		removed = true
+		return nil
+	})
+	return removed && err == nil, err
 }
 
 func (handler *Handler) batchServiceControl(context *gin.Context, action string) {
@@ -830,9 +971,19 @@ func (handler *Handler) BatchCreateLogTargets(context *gin.Context) {
 		host, err := queries.GetHostTargetIdentity(context, hostID)
 		item, targetID := targetbatch.Create(hostID, host.InstanceName, host.Ip, host.IsDeletedInCloud, err, func() (int64, bool, error) {
 			now := time.Now().UTC()
-			return database.InsertIfAbsentResult(queries.CreateLogCollectionTargetIfAbsent(context, generated.CreateLogCollectionTargetIfAbsentParams{
-				CreateTime: now, UpdateTime: now, HostID: hostID,
-			}))
+			var id int64
+			var created bool
+			err := database.InTransaction(context, handler.db, func(q *generated.Queries) error {
+				if err := installhistory.RequireHostNotRetiring(context, q, hostID); err != nil {
+					return err
+				}
+				var err error
+				id, created, err = database.InsertIfAbsentResult(q.CreateLogCollectionTargetIfAbsent(context, generated.CreateLogCollectionTargetIfAbsentParams{
+					CreateTime: now, UpdateTime: now, HostID: hostID,
+				}))
+				return err
+			})
+			return id, created, err
 		})
 		if item.OK && input.InstallNow {
 			installIndexes = append(installIndexes, len(results))
@@ -855,7 +1006,7 @@ func (handler *Handler) BatchCreateLogTargets(context *gin.Context) {
 			extra["install_batch"] = batch
 		}
 		for i, index := range installIndexes {
-			targetbatch.Install(&results[index], installTargetIDs[i], jobID, err)
+			targetbatch.Install(&results[index], installTargetIDs[i], jobID, true, err)
 		}
 	}
 	targetbatch.Report(context, results, extra)

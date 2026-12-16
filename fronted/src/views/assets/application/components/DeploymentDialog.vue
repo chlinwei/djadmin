@@ -1,10 +1,10 @@
 <template>
   <a-modal
     :open="open"
-    :title="deploymentId ? `${readOnly ? '查看' : '编辑'}部署实例：${form.instance_name || '加载中'}` : '登记部署实例'"
+    :title="deploymentId || draftValue ? `${readOnly ? '查看' : '编辑'}部署实例：${form.instance_name || '加载中'}` : '登记部署实例'"
     :width="820"
     :confirm-loading="saving"
-    ok-text="保存"
+    :ok-text="deferSave ? '确定' : '保存'"
     cancel-text="取消"
     @ok="submit"
     @cancel="emit('update:open', false)"
@@ -26,6 +26,16 @@
               </a-col>
               <a-col :span="12"><a-form-item name="instance_name" label="实例名称" extra="同一主机的不同程序应登记为不同实例。"><a-input v-model:value="form.instance_name" placeholder="例如 tomcat-order-prod" /></a-form-item></a-col>
               <a-col :span="12"><a-form-item label="启用"><EnabledSwitch :read-only="readOnly" v-model:checked="form.enabled" /></a-form-item></a-col>
+              <a-col v-for="macro in instanceMacros" :key="macro.name" :span="12">
+                <a-form-item :label="macro.name" :extra="macro.description">
+                  <a-input
+                    :type="isSensitiveMacro(macro.name) ? 'password' : 'text'"
+                    :value="displayMacro(macro.name, instanceValues[macro.name], readOnly)"
+                    :placeholder="isSensitiveMacro(macro.name) ? '留空继承' : macro.inherited ? `继承：${macro.inherited}` : '填写此实例的值'"
+                    @update:value="setInstanceValue(macro.name, $event)"
+                  />
+                </a-form-item>
+              </a-col>
               <a-col :span="24"><a-form-item label="备注"><a-textarea v-model:value="form.remark" :rows="3" /></a-form-item></a-col>
         </a-row>
       </a-form>
@@ -35,7 +45,7 @@
 
 <script setup>
 import EnabledSwitch from '@/components/EnabledSwitch.vue'
-import { formFields } from './assetFormValues'
+import { displayMacro, formFields, isSensitiveMacro } from './assetFormValues'
 import { nextTick, reactive, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
@@ -49,10 +59,13 @@ import {
 
 const props = defineProps({
   readOnly: Boolean,
+  deferSave: Boolean,
+  draftValue: { type: Object, default: null },
   open: { type: Boolean, required: true },
   deploymentId: { type: Number, default: null },
   applicationServiceId: { type: Number, default: null },
   environmentId: { type: Number, default: undefined },
+  instanceMacros: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['update:open', 'saved'])
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
@@ -65,8 +78,7 @@ const serviceEnvironmentId = ref(null)
 // member_configs），实例侧改它会与"服务侧全量重建关联"的语义冲突（同一实例可能同时属于多个服务）。
 // 原先这里带了一个 application_service 字段，后端结构体并不接收 → 静默忽略，
 // 看起来"绑定成功"其实没有写库（2026-09-18 排查 yilake nginx 时发现）。
-// 从服务弹窗点「新增部署实例」创建的场景仍会绑定：保存后由服务侧 handleDeploymentSaved
-// 把新实例加入成员列表，再随服务一起保存。
+// 服务内只返回草稿，是否提交由外层服务表单决定。
 const createInitialForm = () => ({
   host: null,
   instance_name: '',
@@ -74,6 +86,7 @@ const createInitialForm = () => ({
   remark: '',
 })
 const form = reactive(createInitialForm())
+const instanceValues = ref({})
 // 实例更新接口整行保存；仅在编辑时保留不可见的运行字段，避免清空实例变量或把它们带入新增表单。
 let preservedRuntime = {}
 // 回填已有记录时会改写 host，需抑制主机联动，避免覆盖已保存的实例名。
@@ -88,8 +101,16 @@ const getHostInstanceName = (hostId) => hostOptions.value.find(
   (item) => String(item.value) === String(hostId),
 )?.instanceName || ''
 function resetForm() {
+  instanceValues.value = {}
   preservedRuntime = {}
   Object.assign(form, createInitialForm())
+}
+
+function setInstanceValue(name, input) {
+  if (props.readOnly) return
+  const value = input.trim()
+  if (value) instanceValues.value[name] = input
+  else delete instanceValues.value[name]
 }
 
 async function loadOptions(environment) {
@@ -108,9 +129,10 @@ async function initialize(isCurrent) {
   loading.value = true
   applyingRecord.value = true
   try {
-    const response = props.deploymentId ? await getApplicationDeployment(props.deploymentId) : null
+    const response = !props.draftValue && props.deploymentId ? await getApplicationDeployment(props.deploymentId) : null
     if (!isCurrent()) return
-    const data = response?.data?.data
+    const data = props.draftValue || response?.data?.data
+    instanceValues.value = { ...data?.runtime_variables }
     if (props.readOnly && data) {
       // 实例详情已有主机地址；查看不读取主机清单或携带运行变量进入表单。
       Object.assign(form, formFields(createInitialForm(), data))
@@ -168,9 +190,23 @@ async function submit() {
     return
   }
   const payload = { ...preservedRuntime, ...form }
+  if (props.instanceMacros.length) {
+    const variables = { ...preservedRuntime.runtime_variables }
+    for (const macro of props.instanceMacros) {
+      if (Object.hasOwn(instanceValues.value, macro.name)) variables[macro.name] = instanceValues.value[macro.name]
+      else delete variables[macro.name]
+    }
+    payload.runtime_variables = variables
+  }
   payload.id = props.deploymentId || undefined
 
   if (props.readOnly) return
+  if (props.deferSave) {
+    const host = hostOptions.value.find(({ value }) => value === payload.host)
+    emit('saved', { ...payload, host_name: host?.label })
+    emit('update:open', false)
+    return
+  }
   saving.value = true
   try {
     const response = await saveApplicationDeployment(payload)

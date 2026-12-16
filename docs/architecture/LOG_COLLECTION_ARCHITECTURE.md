@@ -1860,6 +1860,16 @@ agent 调用、超时 60s+120s），必然超时并留下部分下发的中间�
   `GET /monitor/log-targets/batch-jobs/active/?action=`（页面刷新后接着看进度；没有进行中的作业时 `data: null`，
   不用 404——那是每次进页面都会调的查询，404 会在前端弹无意义的错误提示）、
   `GET /monitor/log-targets/pending-summary/`（全量"待下发"计数：drift + never）。
+- **删除 Filebeat 纳管目标**：单台和批量都通过 `POST /monitor/log-targets/batch-delete/`（`{"ids":[...]}`），
+  同时要求删除与执行权限及上级查看权限。响应仅表示作业已入队；通用批量作业创建接口不接受 `delete`。
+  页面按逐台作业结果展示完成或失败，刷新后可用 `active/?action=delete` 继续查看。
+  执行时锁定目标检查安装状态：从未派发过安装/卸载或已确认卸载的目标可直接移除；
+  已安装或安装状态不明确的目标先运行软件包配置的 Filebeat 卸载 Playbook。
+  安装和卸载共用同一目标的任务占用条件，不覆盖正在执行的任务；取消安装记录后也须等待底层自动化作业结束。
+  只有确认卸载成功才在同一事务内
+  写入成功结果、解除安装历史的目标关联并删除纳管记录；主机离线、任务冲突、取消或卸载失败时
+  保留目标并报告原因。保留安装历史快照、主机记录及 Elasticsearch 中已采集的日志。
+  [主机退役](modules/ASSETS.md#主机退役与删除) 同样调用该卸载与清理逻辑，并在所有纳管组件清理成功后删除主机。
 - **队列与消费方**：消息投到 `rabbitmq.LogCollectRoute`（`autoadmin.logcollect.execute`），
   **由 api 角色消费**。原因：这些动作要通过 agent gRPC 会话在主机上执行，而 agent 会话是 api
   进程内的 `Gateway` 会话表，放到 worker 角色上 `IsOnline` 恒为 false、作业会全部失败。

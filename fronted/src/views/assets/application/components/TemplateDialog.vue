@@ -39,7 +39,7 @@
               <a-col :span="12"><a-form-item label="App Home"><a-input v-model:value="form.app_home" placeholder="例如 /home/${RUN_USER}/tomcat" /></a-form-item></a-col>
               <a-col :span="12"><a-form-item label="工作目录"><a-input v-model:value="form.work_directory" placeholder="例如 ${APP_HOME}/bin" /></a-form-item></a-col>
               <a-col :span="24">
-                <a-form-item label="宏" extra="模板提供默认值，逻辑服务可直接继承或覆盖">
+                <a-form-item label="宏" extra="模板提供默认值；勾选实例级后，可按部署实例覆盖">
                   <!-- row-key 不能用 name：用户正在编辑的宏 Key 一变，行 key 跟着变，
                        antd 会把整行当成新行卸载重建，正打字的 input 节点被卸载后触发原生事件时就会报错。
                        也不能用 (record, index) => index：antd 明确标记 rowKey 函数的 index 参数为 deprecated，
@@ -51,6 +51,7 @@
                         <a-input :value="displayMacro(record.name, record.value, readOnly)" placeholder="默认值，可为空" @update:value="value => { if (!readOnly) record.value = value }" />
                       </template>
                       <template v-else-if="column.key === 'description'"><a-input v-model:value="record.description" placeholder="说明" /></template>
+                      <template v-else-if="column.key === 'per_instance'"><a-checkbox v-model:checked="record.per_instance" :aria-label="`${record.name || '宏'}按实例配置`" /></template>
                       <template v-else-if="column.key === 'action'"><a-tooltip title="删除"><a-button class="delBtn" danger size="small" @click="macroDefinitions.splice(index, 1)"><FontAwesomeIcon :icon="['fas', 'trash-can']" /></a-button></a-tooltip></template>
                     </template>
                   </a-table>
@@ -310,6 +311,7 @@ let macroKeySeq = 0
 const macroColumns = computed(() => [
   { title: '宏 Key', key: 'name', width: 260 },
   { title: '值', key: 'value', width: 240 },
+  { title: '实例级', key: 'per_instance', width: 80 },
   { title: '说明', key: 'description' },
   ...(props.readOnly ? [] : [{ title: '操作', key: 'action', width: 70, fixed: 'right' }]),
 ])
@@ -378,6 +380,7 @@ async function loadTemplate(id) {
     macroDefinitions.value = (data.macro_definitions || []).map((item) => ({
       _uid: ++macroKeySeq,
       name: item.name || '', value: props.copyFromId && isSensitiveMacro(item.name) ? '' : item.value || item.default || '', description: item.description || '',
+      per_instance: item.per_instance === true,
     }))
     if (props.copyFromId) form.name = `${form.name || '部署模板'}-副本`
     if (!form.docker_config) form.docker_config = initial.docker_config
@@ -492,7 +495,7 @@ async function submitTemplate() {
   }
 }
 const addPort = () => form.ports.push({ name: '', protocol: 'tcp', port: '', bind_address: '0.0.0.0', required: true, external_access: false, check_enabled: true })
-const addMacro = () => macroDefinitions.value.push({ _uid: ++macroKeySeq, name: '', value: '', description: '' })
+const addMacro = () => macroDefinitions.value.push({ _uid: ++macroKeySeq, name: '', value: '', description: '', per_instance: false })
 const addPath = () => form.paths.push({ name: '', path_type: 'other', path: '', required: true, expected_owner: '', expected_group: '', expected_mode: '', check_enabled: true })
 const addConfigFile = () => form.config_files.push({ name: '', path: '', file_format: 'text', required: true })
 const addLog = () => form.logs.push({

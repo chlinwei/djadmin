@@ -28,6 +28,10 @@ func setTargetInstallStateFragment() string {
 }
 
 func expectCreatedMonitorTarget(mock sqlmock.Sqlmock, id int64) {
+	if id == 0 {
+		mock.ExpectExec("CreateMonitorTargetIfAbsent").WillReturnResult(sqlmock.NewResult(0, 0))
+		return
+	}
 	mock.ExpectExec("CreateMonitorTargetIfAbsent").WillReturnResult(sqlmock.NewResult(id, 1))
 }
 

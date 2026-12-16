@@ -11,6 +11,7 @@ import (
 	"autoadmin/internal/job"
 	"autoadmin/internal/messaging/rabbitmq"
 	generated "autoadmin/internal/platform/database/generated"
+	"autoadmin/internal/shared/installhistory"
 
 	"github.com/google/uuid"
 )
@@ -41,6 +42,7 @@ const (
 	LogBatchActionApplyMain = "apply_main"
 	// LogBatchActionInstall 安装/重新安装 Filebeat（离线 ansible playbook）。
 	LogBatchActionInstall = "install"
+	LogBatchActionDelete  = "delete"
 )
 
 // LogBatchKind 是队列消息的 kind。
@@ -110,6 +112,7 @@ type LogBatchRunner struct {
 	publisher        logBatchPublisher
 	options          LogBatchOptions
 	formatReconciler func(context.Context)
+	retireHost       func(context.Context, int64) error
 	// 同一个作业的分片串行执行。**必须有这把锁**：分片续跑是"处理完一个分片后自己再投一条
 	// 消息"，而 prefetch>1 时那条消息可能被另一个消费 goroutine 立刻取到——没有锁就会有两个
 	// 分片并发从 item 表里挑 pending 项，同一台被跑两遍。
@@ -129,6 +132,17 @@ func NewLogBatchRunner(handler *Handler, publisher logBatchPublisher, options Lo
 
 func (runner *LogBatchRunner) SetFormatReconciler(start func(context.Context)) {
 	runner.formatReconciler = start
+}
+
+func (runner *LogBatchRunner) SetHostRetirer(retire func(context.Context, int64) error) {
+	runner.retireHost = retire
+}
+
+func (runner *LogBatchRunner) ScheduleHostRetirement(ctx context.Context, jobID int64) error {
+	if runner.publisher == nil {
+		return fmt.Errorf("主机退役队列未配置")
+	}
+	return ScheduleLogBatch(ctx, runner.publisher, jobID)
 }
 
 // Consume 消费采集队列（阻塞到 ctx 结束）。由 api 角色启动时拉起。
@@ -260,7 +274,7 @@ func (runner *LogBatchRunner) concurrency(action string) int {
 	switch action {
 	case LogBatchActionApply, LogBatchActionApplyMain:
 		return runner.options.ApplyConcurrency
-	case LogBatchActionInstall:
+	case LogBatchActionInstall, LogBatchActionDelete:
 		return runner.options.InstallConcurrency
 	default:
 		return 1
@@ -314,10 +328,19 @@ func (runner *LogBatchRunner) runItem(ctx context.Context, queries *generated.Qu
 
 // execute 执行单台主机的动作。返回 nil 表示这一台成功。
 func (runner *LogBatchRunner) execute(ctx context.Context, action string, serviceID int64, item generated.ListPendingLogBatchJobItemsRow) error {
+	if action == installhistory.HostRetirementAction {
+		if runner.retireHost == nil {
+			return fmt.Errorf("主机退役执行器未配置")
+		}
+		return runner.retireHost(ctx, item.HostID)
+	}
 	// 每台重新读一次目标行：批量作业可能跑十几分钟，期间目标的状态（已装/禁用/主机名）会变，
 	// 用创建作业时的快照会让下发判据失真。这是 worker 侧的逐台查询，不影响请求路径。
 	row, err := loadLogTarget(ctx, runner.handler.db, item.TargetID)
 	if err == sql.ErrNoRows {
+		if action == LogBatchActionDelete {
+			return nil
+		}
 		return fmt.Errorf("日志采集目标已不存在")
 	}
 	if err != nil {
@@ -333,6 +356,8 @@ func (runner *LogBatchRunner) execute(ctx context.Context, action string, servic
 	case LogBatchActionApplyMain:
 		_, err = runner.handler.applyLogTargetMainConfig(ctx, row)
 		return err
+	case LogBatchActionDelete:
+		return runner.handler.uninstallAndRemoveLogTarget(ctx, row)
 	case LogBatchActionInstall:
 		dispatch, prepareErr := runner.handler.prepareLogTargetInstall(ctx, row)
 		if prepareErr != nil {
@@ -446,6 +471,18 @@ func (runner *LogBatchRunner) reap(ctx context.Context) {
 			continue
 		}
 		slog.Warn("requeued stale log batch job", "job_id", row.ID, "action", row.Action)
+	}
+	if runner.retireHost != nil {
+		pending, err := queries.ListStalePendingHostRetirements(ctx, staleBefore)
+		if err != nil {
+			slog.Error("list unpublished host retirements", "error", err)
+			return
+		}
+		for _, id := range pending {
+			if err := runner.ScheduleHostRetirement(ctx, id); err != nil {
+				slog.Error("reschedule unpublished host retirement", "job_id", id, "error", err)
+			}
+		}
 	}
 }
 

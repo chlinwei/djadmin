@@ -289,7 +289,7 @@ func summarizeFormatInstances(instances []LogFormatInstanceState) string {
 }
 
 func (s *Service) ListServiceLogFormats(ctx context.Context, serviceID int64) ([]ServiceTemplateLog, error) {
-	logs, err := s.repository.ListServiceTemplateLogs(ctx, serviceID)
+	logs, err := s.repository.listServiceTemplateLogs(ctx, serviceID, true)
 	if err != nil || len(logs) == 0 {
 		return logs, err
 	}

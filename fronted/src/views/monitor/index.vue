@@ -218,7 +218,7 @@
               <template v-else-if="column.key === 'action'">
                     <a-space :size="6">
                       <a-tooltip
-                        v-if="!exporterFilterType || !record.managed"
+                        v-if="!exporterFilterType || !record.managed || canInstallExporter(record, exporterFilterType)"
                         :title="exporterActionTooltip(record)"
                         placement="top"
                       >
@@ -232,7 +232,7 @@
                           &nbsp;安装 Exporter
                         </a-button>
                       </a-tooltip>
-                      <a-dropdown v-else trigger="click" :getPopupContainer="getPopupContainer">
+                      <a-dropdown v-if="exporterFilterType && record.managed" trigger="click" :getPopupContainer="getPopupContainer">
                         <a-button type="primary" ghost size="small" :title="`${exporterFilterType} 操作`">
                           Exporter&nbsp;<FontAwesomeIcon :icon="['fas', 'angle-down']" />
                         </a-button>
@@ -842,7 +842,7 @@
         <a-alert
           type="info"
           show-icon
-          message="仅向 Agent 在线且尚未纳管所选类型的主机下发安装"
+          message="仅向 Agent 在线且所选类型未启用纳管的主机下发安装；已有记录会保留"
         />
       </a-form>
     </a-modal>
@@ -1806,7 +1806,11 @@ async function copyPromConfig() {
 
 
 function canInstallExporter(record, type) {
-  return !!type && record.host_agent_online && !record.exporters.some((target) => target.exporter_type === type)
+  if (!type || !record.host_agent_online || !canCreateTarget.value) return false
+  const target = record.exporters.find((item) => item.exporter_type === type)
+  return target
+    ? checkPermission('monitor:update') && !target.managed_enabled && target.install_status !== 'pending'
+    : true
 }
 
 function exporterInstallOptions(rows) {
@@ -1817,7 +1821,7 @@ function exporterInstallOptions(rows) {
 function exporterInstallBlockReason(record) {
   if (!record.host_agent_online) return 'dj-agent 离线，操作不可用'
   if (!exporterOptionList.value.length) return '软件仓库没有启用的 Exporter'
-  if (!exporterInstallOptions([record]).length) return '已纳管当前可安装的 Exporter，无需重复安装'
+  if (!exporterInstallOptions([record]).length) return '没有符合条件或权限的 Exporter 可安装'
   return ''
 }
 
@@ -1880,6 +1884,9 @@ function exporterStatusInfo(item) {
     return { text: '状态待确认', color: 'default' }
   }
   const real = realServiceStatusInfo(item?.id)
+  if (real && !enabled && installStatus === 'success' && Number(cached.exitCode) === 4) {
+    return { text: '未安装', color: 'default' }
+  }
   if (real) return real
   if (installStatus === 'failed') {
     return { text: enabled ? '安装失败' : '卸载失败', color: 'error' }
@@ -1932,11 +1939,11 @@ async function submitExporterCreate() {
     }))
     exporterCreateModalVisible.value = false
     overviewSelectedHostIds.value = []
-    await Promise.all([loadOverviewHosts(), loadOverviewGroupTree()])
   } catch (error) {
     message.error(error?.response?.data?.msg || error?.message || '纳管失败')
   } finally {
     exporterCreateSubmitting.value = false
+    await Promise.all([loadOverviewHosts(), loadOverviewGroupTree()])
   }
 }
 

@@ -80,6 +80,40 @@ func addServiceTemplateLogRowWithRule(rows *sqlmock.Rows, stored sql.NullString,
 	)
 }
 
+func TestLogConfigPreviewResolvesInstancePaths(t *testing.T) {
+	database, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	const pattern = "/srv/redis${MAIN_PORT}/redis${MAIN_PORT}.log"
+	definitions := []byte(`[{"name":"MAIN_PORT","value":"","per_instance":true}]`)
+	mock.ExpectQuery("ListServiceTemplateLogs").WithArgs(int64(72)).
+		WillReturnRows(sqlmock.NewRows(serviceTemplateLogColumns()).AddRow(
+			24, "redis.log", pattern, []byte(`[]`), nil, "", "", false, "", "", 0, []byte(`{}`),
+			3, nil, nil, nil, nil, nil, nil, []byte(`[]`), nil, nil, nil, nil,
+			"redis", "project", "test", "system", []byte(`{}`), definitions, "/srv", "std", []byte(`[]`),
+		))
+	mock.ExpectQuery("ListServicePortMacroContexts").WithArgs(int64(72)).
+		WillReturnRows(sqlmock.NewRows([]string{"macro_definitions", "app_home", "deployment_id", "instance_name", "runtime_variables"}).
+			AddRow(definitions, "/srv", 1, "redis-7001", []byte(`{"MAIN_PORT":"7001"}`)).
+			AddRow(definitions, "/srv", 2, "redis-7002", []byte(`{"MAIN_PORT":"7002"}`)).
+			AddRow(definitions, "/srv", 3, "redis-missing", []byte(`{}`)))
+
+	items, err := NewRepository(database).listServiceTemplateLogs(context.Background(), 72, true)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%+v err=%v", items, err)
+	}
+	paths := items[0].InstancePaths
+	if len(paths) != 3 || paths[0].ResolvedPath != "/srv/redis7001/redis7001.log" || paths[1].ResolvedPath != "/srv/redis7002/redis7002.log" ||
+		paths[2].ResolvedPath != pattern || paths[2].ResolutionError == "" {
+		t.Fatalf("unexpected instance previews: %+v", paths)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListServiceTemplateLogsUsesRuleBehavior(t *testing.T) {
 	for _, testCase := range []struct {
 		name     string

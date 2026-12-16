@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"autoadmin/internal/agent/pb"
+	"autoadmin/internal/identity"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
@@ -64,7 +65,12 @@ func TestBatchCreateTargetKeepsCommittedIDOnOfflineGuard(t *testing.T) {
 	defer pool.Close()
 	mock.ExpectQuery("GetExporterPackageDefaultPort").WillReturnRows(sqlmock.NewRows([]string{"port"}).AddRow(9100))
 	mock.ExpectQuery("GetHostTargetIdentity").WillReturnRows(sqlmock.NewRows([]string{"name", "ip", "deleted"}).AddRow("node-8", "", false))
+	mock.ExpectBegin()
+	mock.ExpectQuery("LockHostForDeletion").WithArgs(8).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "instance_name", "ip"}).AddRow(8, "node-8", ""))
+	mock.ExpectQuery("GetLatestHostRetirement").WithArgs(8).WillReturnError(sql.ErrNoRows)
 	expectCreatedMonitorTarget(mock, 12)
+	mock.ExpectCommit()
 	mock.ExpectExec("SetTargetInstallState").WillReturnResult(sqlmock.NewResult(0, 1))
 	ctx, rec := monitorBatchRequest(`{"host_ids":[8],"exporter_type":"node_exporter","install_now":true}`)
 	(&Handler{db: pool}).BatchCreateTargets(ctx)
@@ -105,6 +111,54 @@ func monitorBatchRequest(jsonBody string) (*gin.Context, *httptest.ResponseRecor
 	ctx, _ := gin.CreateTestContext(rec)
 	ctx.Request = httptest.NewRequest("POST", "/", strings.NewReader(jsonBody))
 	return ctx, rec
+}
+
+func TestBatchCreateReusesDisabledTargetOnlyWithUpdatePermission(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		update bool
+		want   string
+	}{
+		{"with update", true, `"created":false,"install_accepted":false,"target_id":12`},
+		{"without update", false, "target already managed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pool, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			ctx, rec := monitorBatchRequest(`{"host_ids":[8],"exporter_type":"node_exporter","install_now":true}`)
+			claims := &identity.Claims{Username: "operator", Perms: []string{"monitor:view", "monitor:create", "monitor:execute"}}
+			mock.ExpectQuery("GetExporterPackageDefaultPort").WillReturnRows(sqlmock.NewRows([]string{"port"}).AddRow(9100))
+			mock.ExpectQuery("GetHostTargetIdentity").WithArgs(8).WillReturnRows(sqlmock.NewRows([]string{"name", "ip", "deleted"}).AddRow("host", "", false))
+			mock.ExpectBegin()
+			mock.ExpectQuery("LockHostForDeletion").WithArgs(8).
+				WillReturnRows(sqlmock.NewRows([]string{"id", "instance_name", "ip"}).AddRow(8, "host", ""))
+			mock.ExpectQuery("GetLatestHostRetirement").WithArgs(8).WillReturnError(sql.ErrNoRows)
+			expectCreatedMonitorTarget(mock, 0)
+			if tt.update {
+				claims.Perms = append(claims.Perms, "monitor:update")
+				mock.ExpectQuery("ListMonitorTargetsByHost").WillReturnRows(sqlmock.NewRows(strings.Fields(
+					"id exporter_type scrape_port managed_enabled install_status install_message last_scrape_status")).
+					AddRow(12, "node_exporter", 9100, false, "success", "", "unknown"))
+			}
+			mock.ExpectCommit()
+			if tt.update {
+				mock.ExpectQuery("GetTargetInstallContext").WithArgs(12).WillReturnRows(sqlmock.NewRows(strings.Fields(
+					"id host_id managed_enabled exporter_type instance_name ip os_id os_id_like os_version_id architecture")).
+					AddRow(12, 8, false, "node_exporter", "host", "", "", "", "", ""))
+			}
+			ctx.Set(identity.ClaimsContextKey, claims)
+			(&Handler{db: pool}).BatchCreateTargets(ctx)
+			if body := rec.Body.String(); !strings.Contains(body, tt.want) || (tt.update && !strings.Contains(body, "离线")) {
+				t.Fatal(body)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 func TestUpdateTargetMergesLockedState(t *testing.T) {
@@ -260,7 +314,7 @@ func TestBatchDeleteTargetsReportsPerItemResult(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT h.instance_name, h.ip`)).
 		WithArgs(int64(1)).
 		WillReturnRows(sqlmock.NewRows([]string{"instance_name", "ip"}).AddRow("host-a", "10.0.0.1"))
-	const guardedDelete = `DELETE FROM monitor_target WHERE id = .* AND managed_enabled = FALSE AND install_status <> 'pending'`
+	const guardedDelete = `DELETE FROM monitor_target WHERE monitor_target\.id = .* AND monitor_target\.managed_enabled = FALSE AND monitor_target\.install_status <> 'pending'`
 	mock.ExpectExec(guardedDelete).
 		WithArgs(int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))

@@ -30,7 +30,7 @@ func TestHostListHonorsLargePageSize(t *testing.T) {
 			false, nil, "", "[]", nil, "", "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	}
 	mock.ExpectQuery("ListHosts").
-		WithArgs(0, 0, 0, 0, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), "", "", 100, 0).
+		WithArgs(0, 0, false, 0, 0, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), "", "", 100, 0).
 		WillReturnRows(rows)
 
 	rec := httptest.NewRecorder()
@@ -67,7 +67,7 @@ func TestHostOrderingReachesSQLBeforePagination(t *testing.T) {
 			mock.ExpectQuery("SELECT COUNT").
 				WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(25))
 			mock.ExpectQuery(`(?s)ORDER BY.*CASE WHEN.*create_time.*ASC.*CASE WHEN.*create_time.*DESC.*h.id DESC LIMIT`).
-				WithArgs(int64(0), int64(0), int64(0), int64(0),
+				WithArgs(int64(0), int64(0), false, int64(0), int64(0),
 					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
 					ordering, ordering, int32(10), int32(10)).
 				WillReturnRows(sqlmock.NewRows([]string{"id"}))
@@ -83,5 +83,37 @@ func TestHostOrderingReachesSQLBeforePagination(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestHostListUngroupedFiltersBeforePagination(t *testing.T) {
+	database, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	mock.ExpectQuery(`SELECT COUNT\(\*\).*h.group_id IS NULL`).
+		WithArgs(0, 0, true, 9, 9, "%node%", "%node%", "%node%").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(25))
+	mock.ExpectQuery(`-- name: ListHosts.*h.group_id IS NULL.*LIMIT`).
+		WithArgs(0, 0, true, 9, 9, "%node%", "%node%", "%node%", "", "", 10, 20).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/assets/hosts/?group_id=ungrouped&environment=9&search=node&page=3&size=10", nil)
+	NewHandler(&Service{repository: NewRepository(database)}, nil, "").ListHosts(c)
+
+	var reply struct {
+		Code int
+		Data struct{ Count, PageNumber int }
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil || reply.Code != 200 ||
+		reply.Data.Count != 25 || reply.Data.PageNumber != 3 {
+		t.Fatalf("want count and third page for ungrouped hosts: %s", rec.Body.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }

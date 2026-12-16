@@ -669,12 +669,13 @@ async function applyBatchMainConfig() {
 // ---- 批量作业进度 ----
 // 作业在后台按有界并发推进（安装 20 / 下发 5 台并发，见 §9 第 9 条），这里只轮询作业详情：
 // 进度、成功/失败台数、失败主机与原因。关掉弹窗不停作业——作业是服务端的事实，与页面无关。
-const LOG_BATCH_LABELS = { apply_main: '下发主配置', install: '重新安装 Filebeat' }
+const LOG_BATCH_LABELS = { apply_main: '下发主配置', install: '重新安装 Filebeat', delete: '卸载并删除 Filebeat' }
 const LOG_BATCH_POLL_INTERVAL = 2000
 const batchJobVisible = ref(false)
 const batchJob = ref(null)
 const batchJobAction = ref('apply')
 let batchJobTimer = null
+let batchJobPollGeneration = 0
 
 const batchJobTitle = computed(() => `${LOG_BATCH_LABELS[batchJobAction.value] || '批量作业'}进度`)
 const batchJobFailedItems = computed(() =>
@@ -695,9 +696,11 @@ function openBatchJobProgress(jobId, action) {
 
 function startBatchJobPolling(jobId) {
   stopBatchJobPolling()
+  const generation = batchJobPollGeneration
   const poll = async () => {
     try {
       const job = parseApiData(await getLogBatchJob(jobId))
+      if (generation !== batchJobPollGeneration) return
       batchJob.value = job
       if (!job.is_running) {
         stopBatchJobPolling()
@@ -712,6 +715,7 @@ function startBatchJobPolling(jobId) {
         return
       }
     } catch (error) {
+      if (generation !== batchJobPollGeneration) return
       batchMainConfigIdsByJob.delete(jobId)
       stopBatchJobPolling()
       return
@@ -722,6 +726,7 @@ function startBatchJobPolling(jobId) {
 }
 
 function stopBatchJobPolling() {
+  batchJobPollGeneration += 1
   if (batchJobTimer) {
     clearTimeout(batchJobTimer)
     batchJobTimer = null
@@ -730,7 +735,7 @@ function stopBatchJobPolling() {
 
 // 刷新页面后接着看还在跑的作业：作业在服务端，页面只是它的视图。
 async function resumeActiveBatchJob() {
-  for (const action of ['apply_main', 'install']) {
+  for (const action of ['delete', 'apply_main', 'install']) {
     try {
       const job = parseApiData(await getActiveLogBatchJob(action))
       if (job?.id) {
@@ -992,15 +997,14 @@ function canCancelTarget(record) {
 
 // ---- 批量与单台动作 ----
 
-// 同步批量：单台只是一次 30 秒超时的 agent 调用，逐台串行的代价可接受。
+// 启停是同步的短操作，删除走批量作业。
 const BATCH_ACTIONS = {
   start: { label: '批量启动', request: batchStartLogCollectionTargets },
   stop: { label: '批量停止', request: batchStopLogCollectionTargets },
-  delete: { label: '批量删除', request: batchDeleteLogCollectionTargets },
 }
 
 async function handleBatch(action) {
-  if (!canExecute.value || (action === 'delete' && !canDelete.value)) return
+  if (!canExecute.value) return
   const config = BATCH_ACTIONS[action]
   const ids = [...selectedManagedIds.value]
   if (!config || !ids.length) return
@@ -1087,10 +1091,26 @@ function openBatchDeleteConfirm() {
   if (!selected.length) return
   openDeleteConfirm({
     title: '确认批量删除 Filebeat 目标',
-    summary: '已安装的主机会先下发卸载任务，卸载成功后自动删除纳管记录；卸载失败则保留记录和安装日志。',
+    summary: LOG_TARGET_DELETE_SUMMARY,
     items: selected.map((item) => `${item.host_name || item.host_ip || `Host-${item.host_id}`} - Filebeat`),
-    onConfirm: () => handleBatch('delete'),
+    onConfirm: async () => {
+      batchLoading.value = 'delete'
+      try {
+        await submitLogTargetDelete(selected.map((item) => item.filebeat.id))
+        table.clearSelection()
+      } finally {
+        batchLoading.value = ''
+      }
+    },
   })
+}
+
+const LOG_TARGET_DELETE_SUMMARY = '已安装或安装状态不明确的目标会先卸载 Filebeat，成功后才删除纳管记录。失败时保留目标，安装历史和已采集日志不会被删除。'
+
+async function submitLogTargetDelete(ids) {
+  const job = parseApiData(await batchDeleteLogCollectionTargets(ids))
+  message.success(`删除作业已入队，共 ${job.total_count} 台`)
+  openBatchJobProgress(job.id, 'delete')
 }
 
 function openDeleteConfirmFor(record) {
@@ -1098,22 +1118,14 @@ function openDeleteConfirmFor(record) {
   const hostLabel = record.host_name || record.host_ip || String(record.host || '-')
   openDeleteConfirm({
     title: '确认删除 Filebeat 目标',
-    summary: record.agent_installed
-      ? '会先下发卸载任务，卸载成功后自动删除纳管记录；卸载失败则保留记录和安装日志。'
-      : '目标删除后，如需继续采集日志必须重新创建并安装。',
+    summary: LOG_TARGET_DELETE_SUMMARY,
     items: [`${hostLabel} - Filebeat`],
     onConfirm: async () => {
       deleteLoading[record.id] = true
       try {
-        const data = parseApiData(await batchDeleteLogCollectionTargets([record.id]))
-        message.success(data?.pending_uninstall
-          ? '已下发卸载任务，卸载成功后自动删除'
-          : 'Filebeat 目标已删除')
-      } catch (error) {
-        message.error(error?.response?.data?.msg || error?.message || 'Filebeat 目标删除失败')
+        await submitLogTargetDelete([record.id])
       } finally {
         deleteLoading[record.id] = false
-        await table.load()
       }
     },
   })

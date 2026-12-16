@@ -24,7 +24,7 @@ func testWebSSHAudit(t *testing.T, mock sqlmock.Sqlmock, pool *sql.DB) *webSSHAu
 	t.Helper()
 	now := time.Now().UTC()
 	mock.ExpectExec("INSERT INTO assets_webssh_session_log").
-		WithArgs(int64(42), int64(7), "operator", "10.0.0.9", "test-agent", now, "root").
+		WithArgs(int64(42), int64(7), "operator", "10.0.0.9", "test-agent", now, "root", int64(42)).
 		WillReturnResult(sqlmock.NewResult(123, 1))
 	audit, err := newWebSSHAudit(context.Background(), db.New(pool), db.CreateWebSSHSessionParams{
 		HostID: 42, UserID: sql.NullInt32{Int32: 7, Valid: true}, Username: "operator",

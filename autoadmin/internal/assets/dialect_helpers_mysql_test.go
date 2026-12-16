@@ -58,6 +58,16 @@ func expectServiceIdentityCreate(mock sqlmock.Sqlmock, id int64) {
 		WillReturnResult(sqlmock.NewResult(id, 1))
 }
 
+func expectHostRetirementCreate(mock sqlmock.Sqlmock, id int64) {
+	mock.ExpectExec("CreateLogBatchJob :").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "retire_host", 1, 1, 17, "operator", nil).
+		WillReturnResult(sqlmock.NewResult(id, 1))
+}
+
+func expectServiceMemberDeploymentCreate(mock sqlmock.Sqlmock, id int64) {
+	mock.ExpectExec("INSERT INTO assets_application_deployment ").
+		WillReturnResult(sqlmock.NewResult(id, 1))
+}
+
 func expectDependencyInsert(mock sqlmock.Sqlmock, args []driver.Value, id int64, insertErr error) {
 	expected := mock.ExpectExec("INSERT INTO assets_service_dependency ").WithArgs(args...)
 	if insertErr != nil {

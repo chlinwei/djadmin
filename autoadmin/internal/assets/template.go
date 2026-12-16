@@ -679,8 +679,14 @@ func validateDeploymentTemplate(input DeploymentTemplateInput, creating bool) er
 			return ErrInvalid
 		}
 		seen[name] = true
-		for key := range definition {
-			if key != "name" && key != "value" && key != "description" {
+		for key, value := range definition {
+			switch key {
+			case "name", "value", "description":
+			case "per_instance":
+				if _, ok := value.(bool); !ok {
+					return apperror.New(apperror.CodeInvalidArgument, fmt.Sprintf("宏 %s 的实例级标记必须为布尔值", name))
+				}
+			default:
 				return ErrInvalid
 			}
 		}

@@ -503,6 +503,9 @@ type AssetsWebsshSessionLog struct {
 	RequestedUsername    string        `json:"requested_username"`
 	SwitchUserError      string        `json:"switch_user_error"`
 	SwitchUserStatus     string        `json:"switch_user_status"`
+	ProtectedHostID      sql.NullInt64 `json:"protected_host_id"`
+	HostNameSnapshot     string        `json:"host_name_snapshot"`
+	HostIpSnapshot       string        `json:"host_ip_snapshot"`
 }
 
 type AssetsWebsshTempCredential struct {

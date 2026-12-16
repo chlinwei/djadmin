@@ -367,7 +367,7 @@ export function batchStopLogCollectionTargets(ids) {
 }
 
 export function batchDeleteLogCollectionTargets(ids) {
-  return postTargetBatch('log-targets/batch-delete/', { ids })
+  return requestUtil.post(prefix + 'log-targets/batch-delete/', { ids })
 }
 
 export function batchCreateLogCollectionTargets(hostIds, installNow = false) {

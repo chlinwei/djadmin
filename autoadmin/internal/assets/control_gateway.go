@@ -99,14 +99,6 @@ func loadContainerControlTarget(ctx context.Context, queries *db.Queries, templa
 	return nil
 }
 
-func deploymentControlContext(ctx context.Context, queries *db.Queries, id int64) (db.ListDeploymentControlContextsRow, error) {
-	rows, err := deploymentControlContexts(ctx, queries, id)
-	if err != nil {
-		return db.ListDeploymentControlContextsRow{}, err
-	}
-	return rows[0], nil
-}
-
 func deploymentControlContexts(ctx context.Context, queries *db.Queries, id int64) ([]db.ListDeploymentControlContextsRow, error) {
 	if _, err := queries.LockApplicationDeployment(ctx, id); err != nil {
 		return nil, err

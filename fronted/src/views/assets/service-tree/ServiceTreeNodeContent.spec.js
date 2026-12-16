@@ -121,6 +121,61 @@ describe('ServiceTreeNodeContent', () => {
     } } })
   })
 
+  it.each([
+    ['查看', ['assets:applications:view'], true],
+    ['编辑', ['assets:applications:view', 'assets:applications:update'], false],
+  ])('点击部署模板以%s模式打开共享表单，保存后刷新节点', async (_label, permissions, readOnly) => {
+    store.state.perms = permissions
+    applicationApi.getApplicationService.mockResolvedValue({ data: { data: {
+      id: 21, name: '订单 API', deployment_template: 15, deployment_template_name: 'Order Template',
+    } } })
+    const wrapper = mount(ServiceTreeNodeContent, {
+      props: { scope: { nodeType: 'service', applicationServiceId: 21 } },
+      global: { plugins: [Antd], stubs: {
+        FontAwesomeIcon: true,
+        TemplateDialog: { name: 'TemplateDialog', props: ['open', 'templateId', 'readOnly'], template: '<div />' },
+      } },
+    })
+    try {
+      await flushPromises()
+      await wrapper.get('.deployment-template-link').trigger('click')
+      const dialog = wrapper.getComponent({ name: 'TemplateDialog' })
+      expect(dialog.props()).toMatchObject({ open: true, templateId: 15, readOnly })
+      const calls = applicationApi.getApplicationService.mock.calls.length
+      dialog.vm.$emit('saved')
+      await flushPromises()
+      expect(applicationApi.getApplicationService.mock.calls.length).toBeGreaterThan(calls)
+      await wrapper.setProps({ scope: { nodeType: 'service', applicationServiceId: 22 } })
+      expect(dialog.props('open')).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('没有查看权限或模板 ID 时不提供模板入口', async () => {
+    applicationApi.getApplicationService.mockResolvedValue({ data: { data: {
+      id: 21, deployment_template: 15, deployment_template_name: 'Order Template',
+    } } })
+    store.state.perms = ['assets:applications:update']
+    const wrapper = mount(ServiceTreeNodeContent, {
+      props: { scope: { nodeType: 'service', applicationServiceId: 21 } },
+      global: { plugins: [Antd], stubs: { FontAwesomeIcon: true } },
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.find('.deployment-template-link').exists()).toBe(false)
+      store.state.perms = ['assets:applications:view']
+      applicationApi.getApplicationService.mockResolvedValue({ data: { data: {
+        id: 21, deployment_template_name: 'Order Template',
+      } } })
+      await wrapper.vm.refresh()
+      await flushPromises()
+      expect(wrapper.find('.deployment-template-link').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('在日志路径旁直接显示宏缺值错误而不是伪造空目录路径', async () => {
     applicationApi.getApplicationServiceLogConfig.mockResolvedValue({ data: { data: {
       logs: [{ log_definition: 5, name: 'error_log', path_pattern: '${APP_HOME}/logs/error.log',
@@ -142,6 +197,34 @@ describe('ServiceTreeNodeContent', () => {
     }
   })
 
+  it('shows instance log paths instead of the service-level missing macro error', async () => {
+    applicationApi.getApplicationServiceLogConfig.mockResolvedValue({ data: { data: {
+      logs: [{
+        log_definition: 5, name: 'redis.log', path_pattern: '/srv/redis${MAIN_PORT}/redis${MAIN_PORT}.log',
+        resolution_error: '宏 MAIN_PORT 值为空',
+        instance_paths: [
+          { deployment: 1, instance_name: 'redis-7001', resolved_path: '/srv/redis7001/redis7001.log' },
+          { deployment: 2, instance_name: 'redis-7002', resolved_path: '/srv/redis7002/redis7002.log' },
+          { deployment: 3, instance_name: 'redis-missing', resolved_path: '/srv/redis${MAIN_PORT}/redis${MAIN_PORT}.log', resolution_error: '实例端口未填写' },
+        ],
+      }],
+    } } })
+    const wrapper = mount(ServiceTreeNodeContent, {
+      props: { scope: { nodeType: 'service', applicationServiceId: 21, nodeTitle: 'Redis' } },
+      global: { plugins: [Antd], stubs: { FontAwesomeIcon: true } },
+    })
+    try {
+      await flushPromises()
+      const log = wrapper.get('.service-log-item')
+      expect(log.text()).toContain('redis-7001：/srv/redis7001/redis7001.log')
+      expect(log.text()).toContain('redis-7002：/srv/redis7002/redis7002.log')
+      expect(log.get('.ant-tag-red').text()).toBe('实例端口未填写')
+      expect(log.text()).not.toContain('宏 MAIN_PORT 值为空')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('shows resolved service ports and per-instance overrides without hiding resolution errors', async () => {
     applicationApi.getApplicationService.mockResolvedValue({ data: { data: {
       id: 21, name: '订单 API', ports: [{
@@ -155,6 +238,37 @@ describe('ServiceTreeNodeContent', () => {
     const wrapper = mount(ServiceTreeNodeContent, {
       props: { scope: { nodeType: 'service', serviceId: 21, nodeId: 21, nodeTitle: '订单 API' } },
       global: { plugins: [Antd], stubs: { FontAwesomeIcon: true } },
+    })
+
+    it('shows instance-resolved ports without a misleading service-level error', async () => {
+      applicationApi.getApplicationService.mockResolvedValue({ data: { data: {
+        id: 21, name: 'Redis', ports: [
+          {
+            name: 'MAIN_PORT', protocol: 'tcp', port: '${MAIN_PORT}', resolved_port: '${MAIN_PORT}',
+            resolution_error: '宏 MAIN_PORT 值为空',
+            instance_ports: Array.from({ length: 6 }, (_, index) => ({
+              deployment: index + 1, instance_name: `redis-${7001 + index}`, resolved_port: String(7001 + index),
+            })),
+          },
+          { name: 'ADMIN', protocol: 'tcp', port: '${ADMIN}', resolution_error: '宏 ADMIN 未定义' },
+        ],
+      } } })
+      const wrapper = mount(ServiceTreeNodeContent, {
+        props: { scope: { nodeType: 'service', serviceId: 21, nodeId: 21, nodeTitle: 'Redis' } },
+        global: { plugins: [Antd], stubs: { FontAwesomeIcon: true } },
+      })
+      try {
+        await flushPromises()
+        const section = wrapper.get('.service-ports-section')
+        expect(section.text()).toContain('按实例解析')
+        expect(section.text()).not.toContain('宏 MAIN_PORT 值为空')
+        expect(section.text()).toContain('宏 ADMIN 未定义')
+        for (let port = 7001; port <= 7006; port++) {
+          expect(section.text()).toContain(`redis-${port}：${port}`)
+        }
+      } finally {
+        wrapper.unmount()
+      }
     })
     try {
       await flushPromises()

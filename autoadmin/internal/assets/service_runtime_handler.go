@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"autoadmin/internal/api/middleware"
 	"autoadmin/internal/api/response"
 	"autoadmin/internal/identity"
 	"autoadmin/internal/shared/alertscope"
@@ -399,6 +400,36 @@ func (handler *Handler) GetApplicationDeployment(context *gin.Context) {
 	}
 	respond(context, item, nil)
 }
+
+// AuthorizeServiceMemberWrites enforces the same action permissions as the standalone instance routes.
+func AuthorizeServiceMemberWrites(context *gin.Context) {
+	input, ok := bind[ApplicationServiceInput](context)
+	if !ok {
+		context.Abort()
+		return
+	}
+	if input.MemberConfigs == nil {
+		context.Next()
+		return
+	}
+	claims, _ := identity.ClaimsFromContext(context)
+	for _, member := range *input.MemberConfigs {
+		if member.Config == nil {
+			continue
+		}
+		permission := "assets:applications:update"
+		if member.Deployment == 0 {
+			permission = "assets:applications:create"
+		}
+		if !middleware.HasPermission(claims, permission) {
+			response.Error(context, apperror.ErrPermissionDenied)
+			context.Abort()
+			return
+		}
+	}
+	context.Next()
+}
+
 func (handler *Handler) CreateApplicationService(context *gin.Context) {
 	input, ok := bind[ApplicationServiceInput](context)
 	if !ok {

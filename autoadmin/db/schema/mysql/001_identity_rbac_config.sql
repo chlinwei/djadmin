@@ -245,9 +245,13 @@ CREATE TABLE `assets_webssh_session_log` (
   `requested_username` varchar(100) NOT NULL,
   `switch_user_error` longtext NOT NULL,
   `switch_user_status` varchar(16) NOT NULL,
+  `protected_host_id` bigint DEFAULT NULL,
+  `host_name_snapshot` varchar(255) NOT NULL DEFAULT '',
+  `host_ip_snapshot` varchar(64) NOT NULL DEFAULT '',
   PRIMARY KEY (`id`),
   KEY `assets_webssh_session_log_host_id_71c2140d_fk_assets_host_id` (`host_id`),
-  CONSTRAINT `assets_webssh_session_log_host_id_71c2140d_fk_assets_host_id` FOREIGN KEY (`host_id`) REFERENCES `assets_host` (`id`)
+  KEY `webssh_protected_host_idx` (`protected_host_id`),
+  CONSTRAINT `webssh_protected_host_fk` FOREIGN KEY (`protected_host_id`) REFERENCES `assets_host` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE `sys_user_group` (

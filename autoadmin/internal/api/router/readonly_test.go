@@ -128,6 +128,9 @@ func TestActionPermissionsReachHandlersWithoutAdmin(t *testing.T) {
 	}{
 		{http.MethodGet, "/assets/hosts/invalid/refresh-info/", []string{"assets:hosts:view"}},
 		{http.MethodGet, "/assets/hosts/refresh-info/", []string{"assets:hosts:view"}},
+		{http.MethodGet, "/assets/hosts/delete-references/", []string{"assets:hosts:delete"}},
+		{http.MethodGet, "/assets/hosts/retirements/", []string{"assets:hosts:delete"}},
+		{http.MethodPost, "/assets/hosts/batch-delete/", []string{"assets:hosts:delete"}},
 		{http.MethodGet, "/assets/application-services/invalid/refresh-runtime-status/", []string{"assets:applications:update"}},
 		{http.MethodGet, "/assets/application-deployments/refresh-runtime-status/", []string{"assets:applications:update"}},
 		{http.MethodGet, "/assets/application-deployments/runtime-status/", []string{"assets:applications:view"}},

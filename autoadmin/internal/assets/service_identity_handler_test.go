@@ -5,15 +5,112 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"autoadmin/internal/identity"
 	"autoadmin/internal/shared/apperror"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
 )
+
+func TestServiceMemberPermissionRequiresMatchingDeploymentAction(t *testing.T) {
+	const create = "assets:applications:create"
+	const update = "assets:applications:update"
+	const body = `{"member_configs":[{"deployment_config":{"host":6}},{"deployment":20,"deployment_config":{"host":8}}]}`
+	for _, test := range []struct {
+		name        string
+		permissions []string
+		allowed     bool
+	}{
+		{"view-only", []string{"assets:applications:view"}, false},
+		{"missing-create", []string{update}, false},
+		{"missing-update", []string{create}, false},
+		{"both", []string{create, update}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			engine := gin.New()
+			engine.PATCH("/", func(c *gin.Context) {
+				c.Set(identity.ClaimsContextKey, &identity.Claims{Username: "operator", Perms: test.permissions})
+			}, AuthorizeServiceMemberWrites, func(c *gin.Context) {
+				input, ok := bind[ApplicationServiceInput](c)
+				if !ok || input.MemberConfigs == nil || len(*input.MemberConfigs) != 2 {
+					t.Fatal("authorized handler could not bind cached payload")
+				}
+				c.Status(http.StatusNoContent)
+			})
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodPatch, "/", bytes.NewBufferString(body)))
+			if test.allowed {
+				if recorder.Code != http.StatusNoContent {
+					t.Fatalf("authorized request did not reach handler: %d %s", recorder.Code, recorder.Body.String())
+				}
+				return
+			}
+			var envelope struct{ Code int }
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil || envelope.Code != 403 {
+				t.Fatalf("expected permission denied, got %d %s", recorder.Code, recorder.Body.String())
+			}
+		})
+	}
+}
+
+func TestServiceMemberDeploymentWritesShareServiceTransaction(t *testing.T) {
+	linkError := errors.New("association failed")
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "commit", true: "rollback"}[fail], func(t *testing.T) {
+			pool, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			mock.ExpectBegin()
+			expectServiceSaveFence(mock, 18)
+			mock.ExpectExec("UPDATE assets_application_service").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery("SELECT id FROM assets_application_deployment").WithArgs(int64(20)).
+				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(20))
+			mock.ExpectExec("UPDATE assets_application_deployment SET update_time=.*,runtime_variables=.* WHERE id=").
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			expectServiceMemberDeploymentCreate(mock, 21)
+			mock.ExpectExec("DELETE FROM assets_application_service_deployment").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("INSERT INTO assets_application_service_deployment").
+				WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), true, int64(20), int64(18)).
+				WillReturnResult(sqlmock.NewResult(1, 1))
+			second := mock.ExpectExec("INSERT INTO assets_application_service_deployment").
+				WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), true, int64(21), int64(18))
+			if fail {
+				second.WillReturnError(linkError)
+				mock.ExpectRollback()
+			} else {
+				second.WillReturnResult(sqlmock.NewResult(2, 1))
+				mock.ExpectQuery("SELECT deployment_id FROM assets_application_service_deployment").WithArgs(int64(18)).
+					WillReturnRows(sqlmock.NewRows([]string{"deployment_id"}).AddRow(20).AddRow(21))
+				expectDeploymentControlRows(mock, 10)
+				mock.ExpectQuery("SELECT id FROM assets_application_deployment").WithArgs(int64(21)).
+					WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(21))
+				mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(21)).WillReturnRows(deploymentControlRows(10))
+				expectNoServiceAlertGroups(mock, 18)
+				mock.ExpectCommit()
+			}
+			id, err := NewRepository(pool).SaveApplicationService(context.Background(), 18, ApplicationServiceInput{
+				LogRetentionTier: new(int64(3)),
+				MemberConfigs: &[]ServiceMemberInput{
+					{Deployment: 20, Config: &ServiceMemberDeploymentConfig{Host: 9, InstanceName: "edited"}},
+					{Config: &ServiceMemberDeploymentConfig{Host: 8, InstanceName: "new"}},
+				},
+			}, nil)
+			if (fail && (id != 0 || !errors.Is(err, linkError))) || (!fail && (id != 18 || err != nil)) {
+				t.Fatalf("unexpected save result: %d %v", id, err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestSaveServiceReusesCompletedDeletionIdentity(t *testing.T) {
 	for _, editing := range []bool{false, true} {

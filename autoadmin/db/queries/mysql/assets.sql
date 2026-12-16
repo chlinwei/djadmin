@@ -147,6 +147,7 @@ DELETE FROM assets_hostgroup WHERE id = ?;
 -- name: CountHosts :one
 SELECT COUNT(*) FROM assets_host h
 WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
+  AND (sqlc.arg(ungrouped) = FALSE OR h.group_id IS NULL)
   AND (sqlc.arg(environment_id) = 0 OR h.environment_id = sqlc.arg(environment_id))
   AND (COALESCE(h.instance_name, '') LIKE sqlc.narg(pattern) OR COALESCE(h.ip, '') LIKE sqlc.narg(pattern) OR COALESCE(h.remark, '') LIKE sqlc.narg(pattern));
 
@@ -218,6 +219,7 @@ LEFT JOIN assets_business_environment e ON e.id = h.environment_id
 LEFT JOIN assets_hostsystem s ON s.host_id = h.id
 LEFT JOIN assets_hosthardware hw ON hw.host_id = h.id
 WHERE (sqlc.arg(group_id) = 0 OR h.group_id = sqlc.arg(group_id))
+  AND (sqlc.arg(ungrouped) = FALSE OR h.group_id IS NULL)
   AND (sqlc.arg(environment_id) = 0 OR h.environment_id = sqlc.arg(environment_id))
   AND (COALESCE(h.instance_name, '') LIKE sqlc.narg(pattern) OR COALESCE(h.ip, '') LIKE sqlc.narg(pattern) OR COALESCE(h.remark, '') LIKE sqlc.narg(pattern))
 ORDER BY
@@ -251,6 +253,91 @@ WHERE id = ?;
 
 -- name: DeleteHost :execrows
 DELETE FROM assets_host WHERE id = ?;
+
+-- name: LockHostForDeletion :one
+SELECT id, instance_name, ip FROM assets_host WHERE id = ? FOR UPDATE;
+
+-- name: DeleteHostCredentialBindings :exec
+DELETE FROM assets_hostcredential WHERE host_id = ?;
+
+-- name: DeleteHostSystemSnapshots :exec
+DELETE FROM assets_hostsystem WHERE host_id = ?;
+
+-- name: DeleteHostHardwareSnapshots :exec
+DELETE FROM assets_hosthardware WHERE host_id = ?;
+
+-- name: DeleteHostRuntimeSnapshots :exec
+DELETE FROM assets_hostruntime WHERE host_id = ?;
+
+-- name: DetachFinishedHostAgentJobs :exec
+UPDATE assets_agent_job SET host_id = NULL
+WHERE host_id = sqlc.arg(host_id) AND finished_at IS NOT NULL AND status NOT IN ('queued', 'running');
+
+-- name: DetachFinishedHostAutomationLogs :exec
+UPDATE automation_execution_host_log SET host_id = NULL
+WHERE host_id = sqlc.arg(host_id) AND job_id IN (
+  SELECT j.id FROM automation_execution_job j WHERE j.status IN ('success', 'failed', 'cancelled')
+);
+
+-- name: DetachFinishedHostInstallHistory :exec
+UPDATE monitor_target_install_history
+SET host_id_snapshot = COALESCE(host_id_snapshot, host_id),
+    host_name_snapshot = COALESCE(NULLIF(host_name_snapshot, ''), sqlc.arg(host_name_snapshot)),
+    host_ip_snapshot = COALESCE(NULLIF(host_ip_snapshot, ''), sqlc.arg(host_ip_snapshot)),
+    host_id = NULL
+WHERE monitor_target_install_history.host_id = sqlc.arg(host_id)
+  AND monitor_target_install_history.status IN ('success', 'failed', 'cancelled', 'uninstalled')
+  AND NOT EXISTS (
+    SELECT 1 FROM automation_execution_job j WHERE j.id = monitor_target_install_history.automation_job_id_snapshot
+      AND j.status IN ('pending', 'running')
+  );
+
+-- name: GetRemainingHostInstallHistoryID :one
+SELECT id FROM monitor_target_install_history WHERE host_id = sqlc.arg(host_id) ORDER BY id LIMIT 1;
+
+-- name: DetachFinishedHostWebSSHSessions :exec
+UPDATE assets_webssh_session_log
+SET protected_host_id = NULL, host_name_snapshot = ?, host_ip_snapshot = ?
+WHERE protected_host_id = ? AND end_time IS NOT NULL;
+
+-- name: ListHostDeleteReferences :many
+WITH targets AS (
+  SELECT source_host.id AS target_id FROM assets_host source_host WHERE source_host.id IN (sqlc.slice(host_ids))
+), refs AS (
+  SELECT h.target_id AS ref_host_id, 'deployment' AS kind, r.id AS record_id FROM assets_application_deployment r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'monitor', r.id FROM monitor_target r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'log_target', r.id FROM monitor_log_collection_target r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'shared_log', r.id FROM monitor_shared_log_source r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'linux_audit', r.rule_id FROM linux_audit_assignment r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'ssh_audit', r.host_id FROM ssh_login_settings r JOIN targets h ON h.target_id = r.protected_host_id
+  UNION ALL SELECT h.target_id, 'credential', r.id FROM assets_hostcredential r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'system_snapshot', r.id FROM assets_hostsystem r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'hardware_snapshot', r.id FROM assets_hosthardware r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'disk_snapshot', r.id FROM assets_hostdisk r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, 'runtime_snapshot', r.id FROM assets_hostruntime r JOIN targets h ON h.target_id = r.host_id
+  UNION ALL SELECT h.target_id, CASE WHEN r.end_time IS NULL THEN 'webssh_active' ELSE 'webssh_history' END, r.id
+    FROM assets_webssh_session_log r JOIN targets h ON h.target_id = r.protected_host_id
+  UNION ALL SELECT h.target_id, CASE WHEN j.status IN ('success', 'failed', 'cancelled') THEN 'automation_history' ELSE 'automation_active' END, r.id
+    FROM automation_execution_host_log r JOIN targets h ON h.target_id = r.host_id JOIN automation_execution_job j ON j.id = r.job_id
+  UNION ALL SELECT h.target_id,
+    CASE WHEN r.status IN ('success', 'failed', 'cancelled', 'uninstalled') AND COALESCE(j.status, '') NOT IN ('pending', 'running')
+         THEN 'install_history'
+         WHEN r.status = 'pending' AND r.action = 'uninstall' AND r.trigger_type = 'retirement'
+              AND j.id IS NOT NULL AND (r.target_id IS NOT NULL OR r.log_collection_target_id IS NOT NULL)
+         THEN 'install_removal_pending'
+         ELSE 'install_active' END, r.id
+    FROM monitor_target_install_history r JOIN targets h ON h.target_id = r.host_id
+    LEFT JOIN automation_execution_job j ON j.id = r.automation_job_id_snapshot
+  UNION ALL SELECT h.target_id, CASE WHEN r.finished_at IS NOT NULL AND r.status NOT IN ('queued', 'running') THEN 'agent_history' ELSE 'agent_active' END, r.id
+    FROM assets_agent_job r JOIN targets h ON h.target_id = r.host_id
+), ranked AS (
+  SELECT ref_host_id, kind, record_id,
+         CAST(COUNT(*) OVER (PARTITION BY ref_host_id, kind) AS SIGNED) AS reference_count,
+         ROW_NUMBER() OVER (PARTITION BY ref_host_id, kind ORDER BY record_id) AS sample_rank
+  FROM refs
+)
+SELECT ref_host_id AS host_id, kind, reference_count, record_id AS example_id
+FROM ranked WHERE sample_rank = 1 ORDER BY ref_host_id, kind;
 
 -- name: CountApplications :one
 SELECT COUNT(*) FROM assets_application
@@ -773,7 +860,8 @@ SELECT id,create_time,update_time,remark,name,protocol,bind_address,port,require
 FROM assets_application_port WHERE deployment_template_id=sqlc.arg(deployment_template_id) ORDER BY protocol,port;
 
 -- name: ListServicePortMacroContexts :many
-SELECT t.macro_definitions, t.app_home, d.id AS deployment_id, d.instance_name, d.runtime_variables
+SELECT t.macro_definitions, t.app_home, d.id AS deployment_id, d.instance_name,
+       COALESCE(d.runtime_variables, '{}') AS runtime_variables
 FROM assets_application_service s
 JOIN assets_application_deployment_template t ON t.id=s.deployment_template_id
 LEFT JOIN assets_application_service_deployment sd ON sd.service_id=s.id
@@ -1060,6 +1148,12 @@ WHERE id=sqlc.arg(id);
 
 -- name: DeleteApplicationDeployment :execrows
 DELETE FROM assets_application_deployment WHERE id=sqlc.arg(id);
+
+-- name: UpdateServiceMemberDeploymentConfig :exec
+UPDATE assets_application_deployment
+SET update_time=sqlc.arg(update_time),remark=sqlc.narg(remark),instance_name=sqlc.arg(instance_name),
+    enabled=sqlc.arg(enabled),host_id=sqlc.arg(host_id),runtime_variables=sqlc.arg(runtime_variables)
+WHERE id=sqlc.arg(id);
 
 -- ---- 逻辑服务的日志设置读取（编辑弹窗"模板日志"表格 = 模板日志定义 + 服务级覆盖）----
 

@@ -32,15 +32,15 @@ type ServiceTemplateLog struct {
 	ExcludeFilePatterns json.RawMessage `json:"exclude_file_patterns"`
 	// ResolvedPath 是**尽力解析后的路径**：模板 macro_definitions 的默认值 → 服务 macro_values，
 	// 外加模板 app_home 作为 APP_HOME 默认值（与下发渲染同一套合并顺序，见 shared/logmacro）。
-	// 仍是"服务这一层能解析的部分"——实例 runtime_variables 只有到主机上才知道，
-	// 所以剩下的宏由 PendingMacros 显式列出来，界面标成"实例上展开"，不猜值。
-	ResolvedPath           string   `json:"resolved_path"`
-	PendingMacros          []string `json:"pending_macros"`
-	ResolutionError        string   `json:"resolution_error,omitempty"`
-	DataStream             string   `json:"data_stream"`
-	RetentionTier          *int64   `json:"retention_tier"`
-	CollectionEnabled      *bool    `json:"collection_enabled"`
-	CollectionFilterRuleID *int64   `json:"collection_filter_rule_id"`
+	// InstancePaths 单独呈现实例覆盖产生的不同结果，服务级结果仍保留给其他调用方。
+	ResolvedPath           string                   `json:"resolved_path"`
+	PendingMacros          []string                 `json:"pending_macros"`
+	ResolutionError        string                   `json:"resolution_error,omitempty"`
+	InstancePaths          []ServiceInstanceLogPath `json:"instance_paths,omitempty"`
+	DataStream             string                   `json:"data_stream"`
+	RetentionTier          *int64                   `json:"retention_tier"`
+	CollectionEnabled      *bool                    `json:"collection_enabled"`
+	CollectionFilterRuleID *int64                   `json:"collection_filter_rule_id"`
 	// CollectionExcludeFilterRuleID 排除方向的覆盖（三态：NULL 继承模板 / 0 显式关闭 / >0 规则）。
 	CollectionExcludeFilterRuleID *int64 `json:"collection_exclude_filter_rule_id"`
 	// ExtraProcessors 服务级后处理器（2026-09-28，迁移 000050）：解析规则 pipeline 之后
@@ -138,11 +138,34 @@ func (r *Repository) loadSelectedLogNames(ctx context.Context, config *ServiceLo
 // （logs-<项目>-<业务系统>-<环境>-<服务>-<有效档位>，档位 = 覆盖档位 → 必填服务默认档位），
 // 与 Filebeat 下发的 Index 命名保持一致。
 func (r *Repository) ListServiceTemplateLogs(ctx context.Context, serviceID int64) ([]ServiceTemplateLog, error) {
+	return r.listServiceTemplateLogs(ctx, serviceID, false)
+}
+
+func (r *Repository) listServiceTemplateLogs(ctx context.Context, serviceID int64, includeInstancePaths bool) ([]ServiceTemplateLog, error) {
 	rows, err := r.queries.ListServiceTemplateLogs(ctx, serviceID)
 	if err != nil {
 		return nil, err
 	}
 	items := make([]ServiceTemplateLog, 0, len(rows))
+	var contexts []db.ListServicePortMacroContextsRow
+	if includeInstancePaths && len(rows) > 0 {
+		names, err := deploymentInstanceMacroNames(rows[0].MacroDefinitions)
+		if err != nil {
+			return nil, err
+		}
+		if len(names) > 0 {
+			for _, row := range rows {
+				if len(logmacro.Pending(row.PathPattern)) == 0 {
+					continue
+				}
+				contexts, err = r.queries.ListServicePortMacroContexts(ctx, serviceID)
+				if err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+	}
 	for _, row := range rows {
 		item := ServiceTemplateLog{
 			LogDefinition: row.ID, Name: row.Name, PathPattern: row.PathPattern,
@@ -160,19 +183,20 @@ func (r *Repository) ListServiceTemplateLogs(ctx context.Context, serviceID int6
 			TemplateProcessingRuleName:    row.ProcessingRuleName,
 			CollectionEnabled:             row.OverrideCollectionEnabled,
 		}
-		// 与渲染同序：模板默认值（含 app_home 作 APP_HOME）→ 服务覆盖。未展开的留给实例变量，
-		// 由 PendingMacros 如实报出来（界面标注），而不是显示一个猜出来的路径。
-		resolvedPath, resolutionError := logmacro.ResolveChecked(
-			item.PathPattern,
+		values := logmacro.Merge(
 			logmacro.TemplateDefaults(string(row.MacroDefinitions)),
 			logmacro.InstanceValues("", row.AppHome),
 			logmacro.ParseValues(string(row.MacroValues)),
 		)
+		resolvedPath, resolutionError := logmacro.ResolveChecked(item.PathPattern, values)
 		item.ResolvedPath = resolvedPath
 		if resolutionError != nil {
 			item.ResolutionError = resolutionError.Error()
 		}
 		item.PendingMacros = logmacro.Pending(item.ResolvedPath)
+		if len(logmacro.Pending(item.PathPattern)) > 0 {
+			item.InstancePaths = resolveServiceInstanceLogPaths(item, values, contexts)
+		}
 		// 读取必须保留待修正的日志行；缺档位时不伪造流名，严格校验留在下发入口。
 		if strings.TrimSpace(row.TierCode) != "" {
 			item.DataStream = logstream.Name("autoadmin", row.ProjectCode, row.EnvironmentCode.String, row.BusinessSystemCode, row.ServiceCode, row.TierCode)
@@ -190,6 +214,34 @@ func (r *Repository) ListServiceTemplateLogs(ctx context.Context, serviceID int6
 		items = append(items, item)
 	}
 	return items, nil
+}
+
+type ServiceInstanceLogPath struct {
+	Deployment      int64  `json:"deployment"`
+	InstanceName    string `json:"instance_name"`
+	ResolvedPath    string `json:"resolved_path"`
+	ResolutionError string `json:"resolution_error,omitempty"`
+}
+
+func resolveServiceInstanceLogPaths(log ServiceTemplateLog, values map[string]string, contexts []db.ListServicePortMacroContextsRow) []ServiceInstanceLogPath {
+	var paths []ServiceInstanceLogPath
+	different := false
+	for _, row := range contexts {
+		if !row.DeploymentID.Valid {
+			continue
+		}
+		path, err := logmacro.ResolveChecked(log.PathPattern, values, logmacro.ParseValues(string(row.RuntimeVariables)))
+		item := ServiceInstanceLogPath{Deployment: row.DeploymentID.Int64, InstanceName: row.InstanceName.String, ResolvedPath: path}
+		if err != nil {
+			item.ResolutionError = err.Error()
+		}
+		different = different || path != log.ResolvedPath || item.ResolutionError != log.ResolutionError
+		paths = append(paths, item)
+	}
+	if !different {
+		return nil
+	}
+	return paths
 }
 
 type ServiceTemplateLogStatus struct {

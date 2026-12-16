@@ -94,11 +94,14 @@ Django 侧已废弃（源码已移出版本库）；监控中心相关功能只�
 ### 入口
 
 - 单目标重试/重新下发：`POST /monitor/targets/:id/retry/`（`RetryTarget`），按 `managed_enabled` 决定 install / uninstall，不校验 `install_status`（覆盖失败重试与历史遗留）。
-- 批量纳管并安装：`POST /monitor/targets/`（`InstallNow=true`）按主机创建目标，仅对实际新建的目标调用 `dispatchExporterJob`。
+- 批量纳管并安装：`POST /monitor/targets/batch-create/`（`install_now=true`）按主机创建目标并派发安装。已有停用目标且无在途任务时，拥有 `monitor:update` 的调用方可用同一个入口重新安装；目标与历史保留，启用纳管和创建安装任务同一事务提交。已启用的目标不可重复安装。
 - 两者最终都走 `dispatchExporterJob` → `prepareExporterDispatch` 选包 → 写 `automation_execution_job` + `monitor_target_install_history` → 置 target `pending`。
 - 列表在安装或卸载 `pending` 时显示「安装中」或「卸载中」，不以任务期间的 systemctl 结果覆盖；清除旧运行态并忽略在途旧查询。任务结束后重新查询运行态，查询结果尚不可用时显示「状态待确认」或安装／卸载失败，避免误报不存在或虚报运行中。
+- 卸载成功、纳管已停用且 systemctl 确认服务不存在时，保留目标记录并显示「未安装」；启用的目标缺少服务时仍显示「服务不存在」，服务实际运行时显示真实运行态。
 
 ### 选包与平台匹配
+
+- `node_exporter` 安装和卸载不创建、修改或删除系统用户和组。配置了 systemd unit 时，安装先只读检查运行账号和组已存在；缺失就停止，不自动创建。unit 的 `User=` / `Group=` 只选择已有运行身份，不修改其登录 shell。
 
 - 平台键来自资产采集：`assets_hostsystem`（os_id/os_id_like/os_version_id）与 `assets_hosthardware.architecture`。
 - `normalizeExporterPlatform` 归一为 `family(rhel/ubuntu/debian)`、`major`、`arch(amd64/arm64)`；按 `family+major+arch+rpm/deb` 精确匹配，`tar.gz(any)` 作可移植兜底。

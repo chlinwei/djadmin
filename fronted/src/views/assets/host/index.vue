@@ -1,4 +1,6 @@
 <template>
+    <!-- KeepAlive 只搬移一个真实根节点，不逐个搬移表格和弹窗占位。 -->
+    <div class="host-page-root">
     <a-row :gutter="16" :wrap="false" class="host-page">
         <!-- 只隐藏而不卸载，保留分组搜索及选中状态。 -->
         <a-col :id="groupPanelId" v-show="!groupPanelCollapsed" :span="6" class="host-group-panel">
@@ -34,9 +36,8 @@
                             @click="onGroupSelect(group)"
                             @contextmenu="onGroupRightClick({ event: $event, node: group })"
                         >
-                            <a v-if="canViewGroup" href="#" @click.stop.prevent="openGroup(group)">{{ group.name }}</a>
-                            <template v-else>{{ group.name }}</template>
-                            ({{ group.host_count }})
+                            <span>{{ group.name }}</span>
+                            <template v-if="group.key !== ungroupedGroup.key">({{ group.host_count }})</template>
                         </a-menu-item>
                     </a-menu>
                     <a-empty v-if="!groupLoading && !filteredGroups.length" description="暂无分组" />
@@ -217,7 +218,9 @@
                     <a-tag v-if="scopeEnvironmentId" color="cyan">{{ hostEnvironmentLabel }}</a-tag>
                 </template>
 
+                <a-alert v-if="hostListError" type="error" show-icon message="主机列表加载失败" :description="hostListError" />
                 <a-table
+                    v-else
                     :scroll="{ x: 1800 }"
                     :row-selection="{ selectedRowKeys: state.selectedRowKeys, onChange: onSelectChange }"
                     rowKey="id"
@@ -234,6 +237,11 @@
                         <template v-if="column.key === 'instance_name'">
                             <a v-if="canViewHost" href="#" @click.prevent="onSaveOrCreate(record.id)">{{ record.instance_name }}</a>
                             <template v-else>{{ record.instance_name }}</template>
+                            <a-tooltip v-if="hostRetirements[record.id]" :title="hostRetirements[record.id].message || '等待卸载并清理纳管记录'">
+                                <a-tag :color="hostRetirements[record.id].status === 'failed' ? 'error' : 'processing'">
+                                    {{ hostRetirements[record.id].status === 'failed' ? '退役失败' : '退役中' }}
+                                </a-tag>
+                            </a-tooltip>
                         </template>
                             <template v-else-if="column.key === 'hostname'">
                                 <span class="hostname-value">{{ record.system?.hostname || '-' }}</span>
@@ -321,8 +329,9 @@
                                         </a-tooltip>
                                     </a-col>
                                     <a-col v-permission="'assets:hosts:delete'">
-                                        <a-tooltip title="删除">
+                                        <a-tooltip :title="hostRetirements[record.id]?.status === 'failed' ? '重试退役' : '删除'">
                                             <a-button class="delBtn" :loading="rowLoadingStates['delete_' + record.id]" danger type="primary"
+                                                :disabled="isHostRetiring(record.id)"
                                                 @click="openDeleteHostConfirm(record)">
                                                 <FontAwesomeIcon :icon="['fas', 'trash-can']" />
                                             </a-button>
@@ -588,6 +597,7 @@
         </a-form>
     </a-modal>
 
+    </div>
 </template>
 
 <script setup>
@@ -602,10 +612,10 @@ import { message } from 'ant-design-vue'
 import { createPagination, tableLocale } from '@/util/tableStyle'
 import { useRoute, useRouter } from 'vue-router'
 import {
-    batchDeleteHost,
     batchRefreshHostInfo,
     getHostById,
     getHostList,
+    getHostRetirements,
     getHostStatistics,
     getCredentialOptionList,
     installAgents,
@@ -622,6 +632,7 @@ import { getConfigByKey, CONFIG_KEYS } from '@/api/sys/sysconfig.js'
 import { checkPermission } from '@/directives/permission/permission'
 import { getBusinessEnvironmentList } from '@/api/assets/application'
 import { assertBatchDeleteSucceeded, openDeleteConfirm } from '@/util/deleteConfirm'
+import { confirmHostDeletion } from './hostDelete'
 import { useKeepAliveRefreshLifecycle } from '@/util/keepAliveRefresh'
 import { resolvePopupContainerByContext } from '@/util/popupContainer'
 import { agentClockLabel, isAgentClockAbnormal } from '@/util/agentClock'
@@ -651,12 +662,14 @@ const scopeEnvironmentId = ref(0)
 const hostEnvironmentOptions = ref([])
 const hostEnvironmentLoading = ref(false)
 const hostEnvironmentLoaded = ref(false)
+const ungroupedGroup = { key: 'ungrouped', name: '未分组' }
 const selectedGroupId = ref(0)
 const selectedGroupName = ref('全部分组')
 const groupDialogVisible = ref(false)
 const groupDialogTitle = ref('新增分组')
 const groupDialogId = ref(-1)
 const loading = ref(false)
+const hostListError = ref('')
 const groupLoading = ref(false)
 const dialogVisible = ref(false)
 const dialogTitle = ref('新增主机')
@@ -833,7 +846,7 @@ const hostOrdering = ref('')
 
 const filteredGroups = computed(() => {
     const search = groupSearchText.value.trim().toLowerCase()
-    return groups.value.filter((group) => group.name.toLowerCase().includes(search))
+    return [ungroupedGroup, ...groups.value].filter((group) => group.name.toLowerCase().includes(search))
 })
 
 const groupOptions = computed(() => groups.value.map((group) => ({ label: group.name, value: group.key })))
@@ -1132,11 +1145,19 @@ const submitAgentManage = async () => {
     }
 }
 
+const setHostListError = (detail) => {
+    hostListError.value = detail || '请刷新后重试'
+    datasources.value = []
+    pagination.total = 0
+    state.selectedRowKeys = []
+}
+
 const loadHostList = async ({ refreshRuntime = true } = {}) => {
     const queryToken = ++hostListQueryToken.value
     // 下钻只读取统计对应的集合，避免自动采集改变本次查看的结果。
     refreshRuntime = refreshRuntime && !['online', 'offline'].includes(route.query.agent_status)
     loading.value = true
+    hostListError.value = ''
     try {
         const params = {
             page: pagination.current,
@@ -1157,7 +1178,14 @@ const loadHostList = async ({ refreshRuntime = true } = {}) => {
             params.group_id = selectedGroupId.value
         }
 
-        const res = await getHostList(params)
+        let res
+        try {
+            res = await getHostList(params)
+        } catch (error) {
+            if (hostListQueryToken.value !== queryToken) return
+            setHostListError(error?.response?.data?.msg || error?.message)
+            return
+        }
         if (hostListQueryToken.value !== queryToken) {
             return
         }
@@ -1167,6 +1195,21 @@ const loadHostList = async ({ refreshRuntime = true } = {}) => {
             const filteredRows = filterHostsByAgentStatus(mergedRows)
             datasources.value = filteredRows
             pagination.total = res.data.data.count || 0
+            if (checkPermission('assets:hosts:delete') && filteredRows.length) {
+                const ids = filteredRows.map(({ id }) => id)
+                try {
+                    const retirements = []
+                    for (let offset = 0; offset < ids.length; offset += 100) {
+                        const result = await getHostRetirements(ids.slice(offset, offset + 100))
+                        retirements.push(...result.data.data.results)
+                    }
+                    if (hostListQueryToken.value !== queryToken) return
+                    hostRetirements.value = Object.fromEntries(retirements.filter(({ status }) => status !== 'success').map((item) => [item.host_id, item]))
+                } catch (error) {
+                    if (hostListQueryToken.value !== queryToken) return
+                    message.error('无法刷新主机退役状态')
+                }
+            }
 
             // 两阶段加载：先渲染已落库列表，再读取在线主机的当前事实。
             // 这是查看，不要求主机修改权限。
@@ -1192,9 +1235,7 @@ const loadHostList = async ({ refreshRuntime = true } = {}) => {
                 }
             }
         } else {
-            message.error(res.data.msg || '获取主机列表失败')
-            datasources.value = []
-            pagination.total = 0
+            setHostListError(res.data.msg)
         }
     } finally {
         if (hostListQueryToken.value === queryToken) loading.value = false
@@ -1272,6 +1313,10 @@ const groupContextMenu = reactive({
 })
 
 const onGroupRightClick = ({ event, node }) => {
+    if (node.key === ungroupedGroup.key) {
+        closeGroupContextMenu()
+        return
+    }
     event.preventDefault()
     groupContextMenu.node = node
     groupContextMenu.x = event.clientX
@@ -1288,34 +1333,38 @@ const toggleGroupPanel = () => {
     groupPanelCollapsed.value = !groupPanelCollapsed.value
 }
 
-const resolveSelectedHostDeleteItems = () => {
-    const selectedIds = Array.isArray(state.selectedRowKeys) ? state.selectedRowKeys : []
-    const rows = Array.isArray(datasources.value) ? datasources.value : []
-    const selectedRows = rows.filter((item) => selectedIds.includes(item.id))
-    if (selectedRows.length) {
-        return selectedRows.map((item) => `主机: ${getHostDisplayName(item)} (${item.ip || '-'})`)
+const hostDeletePending = ref(false)
+const hostRetirements = ref({})
+const isHostRetiring = (id) => ['pending', 'running'].includes(hostRetirements.value[id]?.status)
+const hostDeleteTarget = (id, host) => ({
+    id,
+    label: host ? `主机: ${getHostDisplayName(host)} (${host.ip || '-'}) #${id}` : `主机 #${id}`,
+})
+
+const requestHostDeletion = async (hosts, batch) => {
+    if (hostDeletePending.value || !hosts.length) return
+    hostDeletePending.value = true
+    const rowLoadingKey = `delete_${hosts[0].id}`
+    if (!batch) rowLoadingStates[rowLoadingKey] = true
+    try {
+        const accepted = new Set(await confirmHostDeletion(hosts))
+        if (accepted.size) {
+            state.selectedRowKeys = state.selectedRowKeys.filter((id) => !accepted.has(id))
+            message.success(`已提交 ${accepted.size} 台主机的退役作业`)
+            await loadHostList({ refreshRuntime: false })
+        }
+    } finally {
+        hostDeletePending.value = false
+        if (!batch) rowLoadingStates[rowLoadingKey] = false
     }
-    return selectedIds.map((id) => `主机ID: ${id}`)
 }
 
 const openBatchDeleteHostConfirm = () => {
-    const selectedIds = Array.isArray(state.selectedRowKeys) ? state.selectedRowKeys : []
-    openDeleteConfirm({
-        title: '确认批量删除主机',
-        summary: `即将删除 ${selectedIds.length} 台主机，请确认影响清单。`,
-        items: resolveSelectedHostDeleteItems(),
-        onConfirm: () => confirmBatchDelete(),
-    })
+    const rows = new Map(datasources.value.map((host) => [host.id, host]))
+    return requestHostDeletion(state.selectedRowKeys.map((id) => hostDeleteTarget(id, rows.get(id))), true)
 }
 
-const openDeleteHostConfirm = (record) => {
-    openDeleteConfirm({
-        title: '确认删除主机',
-        summary: '删除后不可恢复。',
-        items: [`主机: ${getHostDisplayName(record)} (${record?.ip || '-'})`],
-        onConfirm: () => delconfirm(record.id),
-    })
-}
+const openDeleteHostConfirm = (record) => requestHostDeletion([hostDeleteTarget(record.id, record)], false)
 
 const openGroupDeleteConfirm = async (groupNode) => {
     try {
@@ -1410,7 +1459,7 @@ const resetForm = () => {
     form.instance_name = ''
     form.ip = ''
     form.environment = null
-    form.group_id = selectedGroupId.value && selectedGroupId.value !== 0 ? selectedGroupId.value : undefined
+    form.group_id = selectedGroupId.value > 0 ? selectedGroupId.value : undefined
     form.remark = ''
     form.webssh_default_username = 'root'
     form.webssh_login_users = 'root'
@@ -1696,39 +1745,6 @@ function openBatchLoginAudit(disable) {
 
 const cancel = () => {}
 
-const delconfirm = (id) => {
-    rowLoadingStates['delete_' + id] = true
-    return batchDeleteHost([id])
-        .then((res) => {
-            if (res.data.code === 200) {
-                message.success('删除成功')
-                refreshGroups()
-            } else {
-                message.error(res.data.msg || '删除失败')
-            }
-        })
-        .finally(() => {
-            rowLoadingStates['delete_' + id] = false
-        })
-}
-
-const confirmBatchDelete = () => {
-    state.loading = true
-    return batchDeleteHost(state.selectedRowKeys)
-        .then((res) => {
-            if (res.data.code === 200) {
-                message.success('批量删除成功')
-                state.selectedRowKeys = []
-                refreshGroups()
-            } else {
-                message.error(res.data.msg || '批量删除失败')
-            }
-        })
-        .finally(() => {
-            state.loading = false
-        })
-}
-
 const openDetail = (id) => {
     router.push({ path: `/assets/hosts/detail/${id}` })
 }
@@ -1807,10 +1823,15 @@ const applyRouteFilters = async () => {
     const normalizedHostId = Number.isInteger(initialHostId) && initialHostId > 0 ? initialHostId : 0
 
     const initialGroupId = Number(route.query.group_id || 0)
-    selectedGroupId.value = Number.isInteger(initialGroupId) && initialGroupId > 0 ? initialGroupId : 0
-    selectedGroupName.value = selectedGroupId.value > 0
-        ? (groups.value.find((group) => group.key === selectedGroupId.value)?.name || '当前分组')
-        : '全部分组'
+    if (route.query.group_id === ungroupedGroup.key) {
+        selectedGroupId.value = ungroupedGroup.key
+        selectedGroupName.value = ungroupedGroup.name
+    } else {
+        selectedGroupId.value = Number.isInteger(initialGroupId) && initialGroupId > 0 ? initialGroupId : 0
+        selectedGroupName.value = selectedGroupId.value > 0
+            ? (groups.value.find((group) => group.key === selectedGroupId.value)?.name || '当前分组')
+            : '全部分组'
+    }
 
     const initialEnvironmentId = Number(route.query.environment || 0)
     scopeEnvironmentId.value = Number.isSafeInteger(initialEnvironmentId) && initialEnvironmentId > 0

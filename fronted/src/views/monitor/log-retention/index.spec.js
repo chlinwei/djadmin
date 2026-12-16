@@ -100,7 +100,7 @@ describe('日志保留档位：保留期的值 + 单位', () => {
     expect(wrapper.vm.estimatedTotal).toBe(2.5)
     const select = wrapper.findComponent({ name: 'ASelect' })
     const trigger = document.body.querySelector('.ant-modal-content .ant-select')
-    expect(select.props('getPopupContainer')(trigger)).toBe(trigger.closest('.ant-modal-wrap'))
+    expect(select.props('getPopupContainer')(trigger)).toBe(trigger.closest('.ant-modal-content'))
 
     await wrapper.vm.submit()
     await flushPromises()

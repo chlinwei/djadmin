@@ -56,7 +56,7 @@ describe('enabled status conventions across frontend views', () => {
   it.each([
     ['src/views/assets/projects/index.vue', 'assets/projects/', 'assets:applications:update'],
     ['src/views/assets/environments/index.vue', 'assets/business-environments/', 'assets:applications:update'],
-    ['src/views/assets/application/components/TemplateManagerDialog.vue', 'assets/application-deployment-templates/', 'assets:applications:update'],
+    ['src/views/assets/application/components/TemplateManager.vue', 'assets/application-deployment-templates/', 'assets:applications:update'],
     ['src/views/assets/application/components/VersionDialog.vue', 'assets/application-versions/', 'assets:applications:update'],
     ['src/views/assets/service-tree/ServiceDependencyTypes.vue', 'assets/service-dependency-types/', 'assets:applications:update'],
     ['src/views/monitor/index.vue', 'monitor/packages/', 'monitor:update'],

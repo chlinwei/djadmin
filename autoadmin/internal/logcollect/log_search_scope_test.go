@@ -24,9 +24,12 @@ func TestLogSearchTwelveHourScopedIndices(t *testing.T) {
 		shared               bool
 		tailReady            bool
 		tailMode             string
+		unicodeCode          bool
 	}{
 		{name: "single service logs"},
 		{name: "multiple service logs", multi: true},
+		{name: "single service logs with mixed-case Chinese code", unicodeCode: true},
+		{name: "multiple service stats with mixed-case Chinese code", field: "service", multi: true, unicodeCode: true},
 		{name: "full statistics", field: "service", multi: true},
 		{name: "explicit full statistics", field: "service", options: "false"},
 		{name: "level options", field: "log_level", options: "true"},
@@ -45,6 +48,10 @@ func TestLogSearchTwelveHourScopedIndices(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("LOG_LIVE_TAIL_MODE", tc.tailMode)
+			code, streamCode := "aos", "aos"
+			if tc.unicodeCode {
+				code, streamCode = "Nginx微服务", "nginx微服务"
+			}
 			type capturedRequest struct {
 				path, query string
 				body        map[string]any
@@ -82,13 +89,13 @@ func TestLogSearchTwelveHourScopedIndices(t *testing.T) {
 				mock.ExpectQuery(regexp.QuoteMeta("SELECT s.id, p.code AS project_code")).
 					WithArgs(int64(24), int64(25)).
 					WillReturnRows(sqlmock.NewRows([]string{"id", "project_code", "environment_code", "business_system_code", "service_code"}).
-						AddRow(int64(24), "yilake", "test", "gateway", "aos").
+						AddRow(int64(24), "yilake", "test", "gateway", code).
 						AddRow(int64(25), "other", "test", "gateway", "aos"))
 			} else {
 				mock.ExpectQuery(regexp.QuoteMeta(logRefreshDimsQuery)).
 					WithArgs(int64(24)).
 					WillReturnRows(sqlmock.NewRows([]string{"project_code", "environment_code", "business_system_code", "service_code"}).
-						AddRow("yilake", "test", "gateway", "aos"))
+						AddRow("yilake", "test", "gateway", code))
 			}
 			scopeRows := sqlmock.NewRows([]string{"id", "project_code", "business_system_code", "environment_code", "tier_code"})
 			if tc.shared {
@@ -158,9 +165,9 @@ func TestLogSearchTwelveHourScopedIndices(t *testing.T) {
 			default:
 				t.Fatal("no Elasticsearch request received")
 			}
-			wantPath := "/ops-yilake-gateway-test-aos-*/_search"
+			wantPath := "/ops-yilake-gateway-test-" + streamCode + "-*/_search"
 			if tc.multi {
-				wantPath = "/ops-yilake-gateway-test-aos-*,ops-other-gateway-test-aos-*/_search"
+				wantPath = strings.TrimSuffix(wantPath, "/_search") + ",ops-other-gateway-test-aos-*/_search"
 			}
 			if tc.shared {
 				wantPath = strings.TrimSuffix(wantPath, "/_search") + ",ops-yilake-gateway-test-shared-source-5-*/_search"
@@ -176,7 +183,7 @@ func TestLogSearchTwelveHourScopedIndices(t *testing.T) {
 			if tc.shared && strings.Count(string(query), `"shared_source_id":["5"]`) != 1 {
 				t.Fatalf("shared scope must occur once across selected services: %s", query)
 			}
-			for _, want := range []string{`"gte":"2026-10-11T12:00:00Z"`, `"lte":"2026-10-12T00:00:00Z"`, `"project":"yilake"`, `"service":"aos"`} {
+			for _, want := range []string{`"gte":"2026-10-11T12:00:00Z"`, `"lte":"2026-10-12T00:00:00Z"`, `"project":"yilake"`, `"service":"` + code + `"`} {
 				if !strings.Contains(string(query), want) {
 					t.Errorf("query lost %s: %s", want, query)
 				}

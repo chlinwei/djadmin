@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
 )
 
@@ -165,12 +166,12 @@ func TestFetchDataStreamEntriesIncludesBothTiers(t *testing.T) {
 		writer.Header().Set("Content-Type", "application/json")
 		if strings.Contains(request.URL.Path, "_cat/indices") {
 			// 收窄后的模式必须原样带在请求路径上（收窄发生在 ES 查询里，不是查完再过滤）。
-			if !strings.Contains(request.URL.Path, "autoadmin-yilake-tib-poc-nginx-*") {
+			if request.URL.Path != "/_cat/indices/autoadmin-yilake-tib-poc-nginx微服务-*" {
 				t.Errorf("索引查询路径没有收窄到本服务：%s", request.URL.Path)
 			}
 			_, _ = writer.Write([]byte(`[
-				{"index":".ds-autoadmin-yilake-tib-poc-nginx-hot-2026.09.19-000001","health":"green","status":"open","docs.count":"10","store.size":"55867","creation.date.string":"2026-09-19T02:00:00.000Z"},
-				{"index":".ds-autoadmin-yilake-tib-poc-nginx-wuhan-test-2026.09.18-000001","health":"green","status":"open","docs.count":"4758176","store.size":"1054670278","creation.date.string":"2026-09-18T02:00:00.000Z"}
+				{"index":".ds-autoadmin-yilake-tib-poc-nginx微服务-hot-2026.09.19-000001","health":"green","status":"open","docs.count":"10","store.size":"55867","creation.date.string":"2026-09-19T02:00:00.000Z"},
+				{"index":".ds-autoadmin-yilake-tib-poc-nginx微服务-wuhan-test-2026.09.18-000001","health":"green","status":"open","docs.count":"4758176","store.size":"1054670278","creation.date.string":"2026-09-18T02:00:00.000Z"}
 			]`))
 			return
 		}
@@ -179,31 +180,45 @@ func TestFetchDataStreamEntriesIncludesBothTiers(t *testing.T) {
 	defer elasticsearchServer.Close()
 
 	cluster := elasticsearchCluster{ID: 1, Hosts: elasticsearchServer.URL, IndexPrefix: "autoadmin", Timeout: 5}
-	handler := &Handler{}
-	matcher := streamNameMatcher{
-		prefix: "autoadmin",
-		services: []streamServiceKey{
-			{Match: "yilake-tib-poc-nginx-", Project: "yilake", Environment: "poc", BusinessSystem: "tib", Service: "nginx", ServiceID: 101, Enabled: true, CollectEnabled: true},
-		},
-		tiers: map[string]bool{"hot": true, "wuhan-test": true},
+	pool, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer pool.Close()
+	handler := &Handler{db: pool}
+	mock.ExpectQuery("-- name: ListServiceStreamDims :many").
+		WillReturnRows(sqlmock.NewRows([]string{"project_code", "environment_code", "business_system_code",
+			"service_id", "service_code", "tier_code", "service_enabled", "log_collection_enabled"}).
+			AddRow("yilake", "poc", "tib", 101, "Nginx微服务", "hot", true, true))
+	mock.ExpectQuery("-- name: ListRetentionTierCodes :many").
+		WillReturnRows(sqlmock.NewRows([]string{"code"}).AddRow("hot").AddRow("wuhan-test"))
+	mock.ExpectQuery("-- name: ListServiceActiveStreamTiers :many").
+		WillReturnRows(sqlmock.NewRows([]string{"service_id", "service_code", "tier_code"}).AddRow(101, "Nginx微服务", "hot"))
 
 	gin.SetMode(gin.TestMode)
 	context, _ := gin.CreateTestContext(httptest.NewRecorder())
 	context.Request = httptest.NewRequest(http.MethodGet, "/", nil)
-	entries, _, err := handler.fetchDataStreamEntries(context, cluster, matcher, "autoadmin-yilake-tib-poc-nginx-*")
+	matcher := handler.loadStreamDims(context, cluster.IndexPrefix)
+	pattern, found := scopeIndexPattern(cluster.IndexPrefix, 101, "", matcher)
+	if !found {
+		t.Fatal("服务 ID 应能定位水位查询范围")
+	}
+	entries, _, err := handler.fetchDataStreamEntries(context, cluster, matcher, pattern)
 	if err != nil {
 		t.Fatalf("fetch entries: %v", err)
 	}
 	tiers := map[string]float64{}
 	for _, entry := range entries {
-		if !entry.Recognized || entry.Service != "nginx" {
+		if !entry.Recognized || entry.Service != "Nginx微服务" || entry.Historical != (entry.Tier == "wuhan-test") {
 			t.Fatalf("两条流都应识别为本服务：%+v", entry)
 		}
 		tiers[entry.Tier] = entry.Docs
 	}
 	if tiers["hot"] != 10 || tiers["wuhan-test"] != 4758176 {
 		t.Fatalf("两档位的流都要在结果里且文档数正确，得到 %+v", tiers)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -100,7 +100,7 @@ func (m streamNameMatcher) isHistoricalStream(serviceID int64, tierCode string) 
 }
 
 type streamServiceKey struct {
-	Match                                         string // "<项目>-<业务系统>-<环境>-<逻辑服务>-"
+	Match                                         string // Filebeat 实际使用的小写 "<项目>-<业务系统>-<环境>-<逻辑服务>-"
 	Project, Environment, BusinessSystem, Service string
 	ServiceID                                     int64
 	// 服务级采集开关，随解析结果一路带到页面（见 dataStreamEntry 的说明）。
@@ -144,8 +144,9 @@ func (handler *Handler) loadStreamDims(context *gin.Context, prefix string) stre
 	queries := db.New(handler.db)
 	if rows, err := queries.ListServiceStreamDims(context); err == nil {
 		for _, row := range rows {
+			stream := logstream.Name(prefix, row.ProjectCode, row.EnvironmentCode, row.BusinessSystemCode, row.ServiceCode, "")
 			serviceKeys = append(serviceKeys, streamServiceKey{
-				Match:   strings.Join([]string{row.ProjectCode, row.BusinessSystemCode, row.EnvironmentCode, row.ServiceCode}, "-") + "-",
+				Match:   strings.ToLower(strings.TrimPrefix(stream, prefix+"-")),
 				Project: row.ProjectCode, Environment: row.EnvironmentCode,
 				BusinessSystem: row.BusinessSystemCode, Service: row.ServiceCode, ServiceID: row.ServiceID,
 				Enabled: row.ServiceEnabled, CollectEnabled: row.LogCollectionEnabled,
@@ -505,8 +506,8 @@ func (handler *Handler) GetLogStorageOverview(context *gin.Context) {
 				patterns = append(patterns, indexPattern)
 			}
 			for _, source := range sources {
-				patterns = append(patterns, LogDataStreamName(prefix, source.ProjectCode, source.EnvironmentCode,
-					source.BusinessSystemCode, sharedSourceCode(source.ID), "*"))
+				patterns = append(patterns, strings.ToLower(LogDataStreamName(prefix, source.ProjectCode, source.EnvironmentCode,
+					source.BusinessSystemCode, sharedSourceCode(source.ID), "*")))
 			}
 			indexPattern, scopeFound = strings.Join(patterns, ","), true
 		}

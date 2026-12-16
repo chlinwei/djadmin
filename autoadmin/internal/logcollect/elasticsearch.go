@@ -384,10 +384,13 @@ func (handler *Handler) buildLogQuery(context *gin.Context) (elasticsearchCluste
 	}
 	// 文档过滤保证范围正确，索引范围同时收窄才能避免让无关服务的全部分片参与查询。
 	// 档位用通配符，保留当前及历史档位的日志；没有匹配流时返回空结果，不扩大全量范围。
-	for _, pattern := range indexPatterns {
+	for i, pattern := range indexPatterns {
+		// Filebeat lowercases the target index, not the event's dimension fields.
+		pattern = strings.ToLower(pattern)
 		if isSecurityArchiveStream(prefix, pattern) {
 			return cluster, "", nil, fmt.Errorf("应用日志范围与 Linux 审计归档流命名冲突")
 		}
+		indexPatterns[i] = pattern
 	}
 	searchPath := "/" + url.PathEscape(strings.Join(indexPatterns, ",")) + "/_search?ignore_unavailable=true&allow_no_indices=true"
 	return cluster, searchPath, []any{filters, must}, nil

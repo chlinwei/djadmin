@@ -1,7 +1,7 @@
 <template>
   <div class="log-query-panel">
     <a-empty
-      v-if="!queryReady"
+      v-if="!hasServices"
       class="log-query-empty"
       :description="serviceHiddenByTreeSearch
         ? '所选服务不匹配左侧搜索，请调整搜索词或选择其他服务'
@@ -18,14 +18,14 @@
           <h2>{{ scope.nodeTitle }}<a-tag v-if="isMultiService" class="multi-service-tag" color="blue">跨服务查询</a-tag></h2>
         </div>
         <a-space>
-          <a-tooltip v-if="queryReady" title="强制刷新当前查询范围内各服务采集中的 data stream 索引后再查询。ES 的 refresh_interval 是 10s，刚写进来的日志默认要等一会才可搜，点这个立即可见。">
-            <a-button v-if="checkPermission('monitor:execute')" :loading="indexRefreshing" @click="refreshIndexAndReload">
+          <a-tooltip title="强制刷新当前查询范围内各服务采集中的 data stream 索引后再查询。ES 的 refresh_interval 是 10s，刚写进来的日志默认要等一会才可搜，点这个立即可见。">
+            <a-button v-if="checkPermission('monitor:execute')" :loading="indexRefreshing" @click="submitQuery(refreshIndexAndReload)">
               <FontAwesomeIcon :icon="['fas', 'database']" />
               <span>&nbsp;刷新索引并查询</span>
             </a-button>
           </a-tooltip>
           <a-tooltip title="刷新">
-            <a-button type="primary" ghost :loading="activeLoading" @click="reload">
+            <a-button type="primary" ghost :loading="activeLoading" @click="submitQuery(reload)">
               <FontAwesomeIcon :icon="['fas', 'arrows-rotate']" :spin="activeLoading" />
               <span>&nbsp;刷新</span>
             </a-button>
@@ -112,13 +112,13 @@
             v-model:value="filters.keyword"
             :placeholder="keywordPlaceholder"
             allow-clear
-            @search="runSearch"
+            @search="submitQuery(runSearch)"
           />
         </div>
         <div class="filter-field filter-submit">
           <span class="filter-label">&nbsp;</span>
           <div class="filter-submit-row">
-            <a-button type="primary" :loading="activeLoading" @click="runSearch">查询</a-button>
+            <a-button type="primary" :loading="activeLoading" @click="submitQuery(runSearch)">查询</a-button>
             <a-tag v-if="queryDirty" color="orange">条件已改</a-tag>
           </div>
         </div>
@@ -167,7 +167,7 @@
               :scroll="{ x: tableScrollX }"
               sticky
               size="small"
-              :locale="tableLocale"
+              :locale="resultTableLocale"
               @change="handleTableChange"
             >
               <template #bodyCell="{ column, record }">
@@ -226,6 +226,7 @@
                 class="stats-field-select"
                 :options="statsFieldOptions"
                 :getPopupContainer="getPopupContainer"
+                :disabled="!queryReady"
                 @change="onStatsFieldChange"
               />
               <span class="stats-toolbar-label">分桶粒度</span>
@@ -234,12 +235,13 @@
                 class="stats-interval-select"
                 :options="statsIntervalOptions"
                 :getPopupContainer="getPopupContainer"
+                :disabled="!queryReady"
                 @change="loadStats"
               />
-              <span class="stats-toolbar-hint">Top {{ statsBuckets.length }} · 按 {{ statsIntervalMinutes }} 分钟分桶</span>
+              <span v-if="queryReady" class="stats-toolbar-hint">Top {{ statsBuckets.length }} · 按 {{ statsIntervalMinutes }} 分钟分桶</span>
             </div>
 
-            <div ref="trendChartRef" class="stats-trend-chart"></div>
+            <div v-if="queryReady" ref="trendChartRef" class="stats-trend-chart"></div>
 
             <a-table
               row-key="value"
@@ -249,7 +251,7 @@
               :pagination="false"
               :scroll="{ x: 900 }"
               size="small"
-              :locale="tableLocale"
+              :locale="resultTableLocale"
             >
               <template #bodyCell="{ column, record }">
                 <template v-if="column.key === 'value'">{{ statsValueDisplay(record) }}</template>
@@ -555,10 +557,16 @@ const props = defineProps({
 
 const getPopupContainer = (triggerNode) => resolvePopupContainerByContext(triggerNode)
 
+// 与后端 logcollect.MaxLogSearchServices 保持一致；超限时不发起并行的查询和候选请求。
+const MAX_LOG_SEARCH_SERVICES = 50
 // 跨服务模式：非服务节点（业务系统/环境/项目/全部）。候选 = 范围内的全部逻辑服务。
 const isMultiService = computed(() => !props.scope.applicationServiceId && props.candidateServices.length > 0)
-// 是否具备查询条件：单服务（有 id）或多服务（范围内有服务）。
-const queryReady = computed(() => effectiveServiceIds().length > 0)
+const hasServices = computed(() => effectiveServiceIds().length > 0)
+const scopeTooLarge = computed(() => effectiveServiceIds().length > MAX_LOG_SEARCH_SERVICES)
+const queryReady = computed(() => hasServices.value && !scopeTooLarge.value)
+const resultTableLocale = computed(() => scopeTooLarge.value
+  ? { ...tableLocale, emptyText: '尚未查询' }
+  : tableLocale)
 
 // 树只决定范围，不改变查询入口，避免上层节点强迫用户先做聚合再找日志。
 const innerTabs = [{ key: 'logs', label: '日志' }, { key: 'stats', label: '统计' }]
@@ -568,7 +576,7 @@ const innerTabs = [{ key: 'logs', label: '日志' }, { key: 'stats', label: '统
 function effectiveServiceIds() {
   if (props.serviceHiddenByTreeSearch) return []
   if (props.scope.applicationServiceId) return [props.scope.applicationServiceId]
-  return props.candidateServices.map((service) => service.id)
+  return [...new Set(props.candidateServices.map((service) => service.id))]
 }
 
 // 文档上的 service 是**编码**：名称按 code 反查（同码服务在候选里取第一个命中，
@@ -783,6 +791,17 @@ const currentQuerySignature = computed(() => JSON.stringify(buildBaseParams()))
 const lastQuerySignature = ref('')
 const queryDirty = computed(() => queryReady.value && currentQuerySignature.value !== lastQuerySignature.value)
 
+function submitQuery(action) {
+  if (scopeTooLarge.value) {
+    message.warning({
+      key: 'log-query-scope-limit',
+      content: `一次最多查询 ${MAX_LOG_SEARCH_SERVICES} 个逻辑服务，请在左侧缩小服务范围后重试。`,
+    })
+    return
+  }
+  return action()
+}
+
 async function runSearch() {
   if (!queryReady.value) return
   pagination.current = 1
@@ -807,6 +826,11 @@ watch([() => JSON.stringify(props.scope), () => effectiveServiceIds().join(',')]
   logLevelOptions.value = []
   instanceOptions.value = []
   logPathOptions.value = []
+  if (!queryReady.value) {
+    liveTailEnabled.value = false
+    trendChart?.dispose()
+    trendChart = null
+  }
   if (scopeKey !== previous[0]) {
     filters.keyword = ''
     filters.logLevels = []
@@ -999,6 +1023,7 @@ function handleTabChange(key) {
 }
 
 function reload() {
+  if (!queryReady.value) return
   lastQuerySignature.value = currentQuerySignature.value
   loadLogLevelOptions()
   reloadActiveTab()
@@ -1009,6 +1034,7 @@ function reload() {
 async function refreshIndexAndReload() {
   if (!queryReady.value || !checkPermission('monitor:execute')) return
   if (indexRefreshing.value) return
+  const serviceIds = effectiveServiceIds()
   indexRefreshing.value = true
   try {
     const id = await ensureClusterId()
@@ -1016,10 +1042,10 @@ async function refreshIndexAndReload() {
       message.warning('尚未配置日志存储集群')
       return
     }
-    // 跨服务模式：把当前查询覆盖的每个服务的 data stream 都刷新一遍（逐个调，服务数有上限 50）。
+    // 等待集群查询时用户可能切换节点；只刷新点击时通过范围校验的服务。
     let total = 0
     let skippedMessage = ''
-    for (const serviceId of effectiveServiceIds()) {
+    for (const serviceId of serviceIds) {
       const response = await refreshElasticsearchLogIndex(id, { application_service_id: serviceId })
       const payload = response?.data?.data || {}
       if (payload.count > 0) {
@@ -1279,6 +1305,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  logsRequestId++
+  statsRequestId++
+  optionsRequestId++
   liveTailPageActive = false
   stopLiveTailStatusPolling()
   window.removeEventListener('focus', refreshVisibleLiveTailStatus)

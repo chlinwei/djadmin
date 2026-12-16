@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import Antd, { message, Table, Tooltip } from 'ant-design-vue'
+import Antd, { Input, message, Table, Tooltip } from 'ant-design-vue'
 import { defineComponent, h, KeepAlive, ref } from 'vue'
 import { routerKey } from 'vue-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -881,6 +881,64 @@ describe('LogQueryPanel（日志中心的日志查询面板）', () => {
     expect(wrapper.text()).toContain('当前范围内没有可查询的逻辑服务')
     expect(searchElasticsearchLogs).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('55 个服务保留面板，只在手动提交时提示，收窄到 50 个后自动查询', async () => {
+    const services = Array.from({ length: 55 }, (_, index) => ({ id: index + 1 }))
+    getElasticsearchClusterList.mockClear()
+    searchElasticsearchLogFacetStats.mockClear()
+    refreshElasticsearchLogIndex.mockClear()
+    const previousPerms = store.state.perms
+    store.state.perms = ['monitor:view', 'monitor:execute']
+    const warning = vi.spyOn(message, 'warning').mockImplementation(() => {})
+    const wrapper = mountPanel()
+    try {
+      await wrapper.setProps({ candidateServices: services })
+      await flushPromises()
+      expect(wrapper.find('.ant-alert').exists()).toBe(false)
+      expect(wrapper.find('.log-query-filters').isVisible()).toBe(true)
+      expect(wrapper.findComponent(Table).isVisible()).toBe(true)
+      expect(wrapper.findComponent(Table).text()).toContain('尚未查询')
+      await wrapper.vm.runSearch()
+      await wrapper.vm.reload()
+      wrapper.vm.handleTabChange('stats')
+      await flushPromises()
+      expect(wrapper.findAllComponents(Table)[1].text()).toContain('尚未查询')
+      wrapper.vm.handleTabChange('logs')
+      expect(warning).not.toHaveBeenCalled()
+
+      for (const label of ['查询', '刷新', '刷新索引并查询']) {
+        await wrapper.findAll('button').find((item) => item.text().replace(/\s/g, '') === label).trigger('click')
+      }
+      wrapper.findComponent(Input.Search).vm.$emit('search', 'timeout')
+      expect(warning).toHaveBeenCalledTimes(4)
+      expect(warning.mock.calls.every(([notice]) => (
+        notice.key === 'log-query-scope-limit' && notice.content.includes('一次最多查询 50 个逻辑服务')
+      ))).toBe(true)
+      expect(getElasticsearchClusterList).not.toHaveBeenCalled()
+      expect(searchElasticsearchLogs).not.toHaveBeenCalled()
+      expect(searchElasticsearchLogFacetStats).not.toHaveBeenCalled()
+      expect(refreshElasticsearchLogIndex).not.toHaveBeenCalled()
+
+      const allowedServices = services.slice(0, 50)
+      await wrapper.setProps({ candidateServices: allowedServices })
+      await flushPromises()
+      expect(wrapper.findComponent(Table).text()).not.toContain('尚未查询')
+      expect(warning).toHaveBeenCalledTimes(4)
+      const scopeParams = { application_service_ids: allowedServices.map(({ id }) => id).join(',') }
+      expect(searchElasticsearchLogs).toHaveBeenCalledTimes(1)
+      expect(searchElasticsearchLogs).toHaveBeenCalledWith(CLUSTER.id, expect.objectContaining(scopeParams))
+      expect(searchElasticsearchLogFacetStats).toHaveBeenCalledTimes(3)
+      for (const field of ['log_level', 'instance', 'log_path']) {
+        expect(searchElasticsearchLogFacetStats).toHaveBeenCalledWith(
+          CLUSTER.id, expect.objectContaining({ ...scopeParams, field, options_only: true }),
+        )
+      }
+    } finally {
+      wrapper.unmount()
+      warning.mockRestore()
+      store.state.perms = previousPerms
+    }
   })
 
   // 上层节点的任务形态（2026-09-28，方案 A）：默认「概览」——按逻辑服务聚合，

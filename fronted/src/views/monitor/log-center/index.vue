@@ -3,7 +3,7 @@
     <!-- 日志中心：把「日志查询」「日志存储水位」「逻辑服务的日志配置」三块合成一个入口——
          左侧是所有资产页共用的服务树（groupByProject 让它显示项目层级，这是组件里为该类页面预留的选项），
          右侧按 tab 分开展示。选中的节点决定右上的一切上下文，所以三块不再需要各自找服务。
-         tab 顺序按使用频率排：日志查询最常用，放第一个并作为默认 tab。 -->
+         根节点只展示日志配置和存储水位；下级节点默认打开日志查询。 -->
     <template #tree>
       <ServiceTree
         :selected-scope="scope"
@@ -24,8 +24,7 @@
       </header>
 
       <a-tabs v-model:active-key="activeTab" @change="syncLocation">
-        <!-- 日志查询最常用，放第一个 tab，也是默认打开的那个。 -->
-        <a-tab-pane key="query" tab="日志查询">
+        <a-tab-pane v-if="showQueryTab" key="query" tab="日志查询">
           <LogQueryPanel
             ref="queryPanelRef"
             :scope="scope"
@@ -1019,8 +1018,14 @@ const showResolvedPath = ref(true)
 const scope = ref({ nodeType: 'all', nodeTitle: '全部业务' })
 const serviceId = computed(() => scope.value?.applicationServiceId || null)
 
-const activeTab = ref('query')
-const { selectScope, syncLocation } = useServiceTreeLocation(scope, activeTab, {
+const showQueryTab = computed(() => scope.value.nodeType !== 'all')
+const requestedTab = ref('query')
+// 根节点只回退展示，不把默认查询改写成显式配置；下钻后仍可默认打开查询。
+const activeTab = computed({
+  get: () => !showQueryTab.value && requestedTab.value === 'query' ? 'config' : requestedTab.value,
+  set: (tab) => { requestedTab.value = tab },
+})
+const { selectScope, syncLocation } = useServiceTreeLocation(scope, requestedTab, {
   panels: ['query', 'config', 'storage'], label: '日志中心',
 })
 const configLoading = ref(false)
@@ -2312,10 +2317,7 @@ function openBatchVerify() {
 
 // ── 层级视图：非服务节点下的"下一层清单 + 指标条" ──────────────────────────────
 //
-// 为什么需要它：这两个 tab 原先只认"一个具体的逻辑服务"，选中项目/业务系统/环境时整块内容消失
-// （「日志配置」是 v-else，「日志查询」连组件都不挂载），只剩一句"请在左侧选择逻辑服务或部署实例"。
-// 而用户停在这一层时想问的是"这一片里哪些服务有问题"。现在这一层显示下一层的清单 + 指标条，
-// 点行下钻一级，到最底层（环境）的行就是服务、点进去就是服务级界面。
+// 日志配置在非服务节点显示下一层的清单和指标条，点行下钻一级，直到进入服务级界面。
 //
 // 折叠口径全部在 util/logLevelOverview（纯函数，可直测）：上层行的数字 = 它下面那些服务行之和，
 // 指标条 = 清单之和 —— 上下层数字必须同源，否则"指标条说 3、点进去是 4"就没人信了。
@@ -2339,14 +2341,14 @@ const serviceHiddenByTreeSearch = computed(() => Boolean(
   serviceId.value && treeSearchServiceIds.value && !treeSearchServiceIds.value.has(serviceId.value),
 ))
 const queryCandidateServices = computed(() => {
-  if (serviceId.value) return []
+  if (!showQueryTab.value || serviceId.value) return []
   const services = servicesUnderScope(scope.value, levelServices.value, levelBusinessSystems.value)
   const matchedIds = treeSearchServiceIds.value
   return matchedIds ? services.filter((service) => matchedIds.has(service.id)) : services
 })
 
 // 跨服务查询头部的层级路径（如 yilake / aos）：scope 里只带节点自己的名字，
-// 上级名由层级视图的名单反推。空数组 = 全部节点（不显示路径行，没有可说的上级）。
+// 上级名由层级视图的名单反推。
 const queryScopeTrail = computed(() => {
   if (serviceId.value) return []
   const current = scope.value

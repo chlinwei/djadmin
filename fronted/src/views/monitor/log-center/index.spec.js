@@ -2118,35 +2118,32 @@ describe('日志中心（服务树 + 三个 tab）', () => {
     wrapper.unmount()
   })
 
-  it('passes root project/environment filters to the query candidate list', async () => {
-    const { getBusinessSystemList, getApplicationServiceList } = await import('@/api/assets/application')
-    const originalSystems = getBusinessSystemList.getMockImplementation()
-    const originalServices = getApplicationServiceList.getMockImplementation()
-    getBusinessSystemList.mockResolvedValue({ data: { data: { results: [
-      { id: 7, project: 301 }, { id: 8, project: 302 },
-    ], totalPages: 1 } } })
-    getApplicationServiceList.mockResolvedValue({ data: { data: { results: [
-      { id: 15, business_system: 7, environment: 10 },
-      { id: 16, business_system: 7, environment: 11 },
-      { id: 17, business_system: 8, environment: 10 },
-    ], totalPages: 1 } } })
-    const wrapper = await mountPage()
+  it('omits root log queries even when filtered, and opens log queries after selecting a project', async () => {
+    const wrapper = await mountPage({ panel: 'query' })
+    const queryTab = '[role="tab"][id$="-tab-query"]'
     try {
       const tree = wrapper.findComponent({ name: 'ServiceTree' })
-      const panel = wrapper.findComponent({ name: 'LogQueryPanel' })
+      const queryPanel = () => wrapper.findComponent({ name: 'LogQueryPanel' })
+      expect(wrapper.find(queryTab).exists()).toBe(false)
+      expect(queryPanel().exists()).toBe(false)
+      expect(wrapper.get('[role="tab"][id$="-tab-config"]').attributes('aria-selected')).toBe('true')
+      expect(wrapper.find('[role="tab"][id$="-tab-storage"]').exists()).toBe(true)
+
       tree.vm.$emit('select', { nodeType: 'all', projectIds: [301], environmentIds: [10] })
       await flushPromises()
-      expect(panel.props('candidateServices').map((service) => service.id)).toEqual([15])
-      tree.vm.$emit('select', { nodeType: 'all', projectIds: [302], environmentIds: [11] })
+      expect(queryPanel().exists()).toBe(false)
+
+      tree.vm.$emit('select', { nodeType: 'project', projectId: 301, nodeTitle: '订单项目' })
       await flushPromises()
-      expect(panel.props('candidateServices')).toEqual([])
-      tree.vm.$emit('select', { nodeType: 'all', projectIds: [], environmentIds: [] })
+      expect(wrapper.get(queryTab).attributes('aria-selected')).toBe('true')
+      expect(queryPanel().props('candidateServices').map(({ id }) => id)).toEqual([15, 16])
+
+      tree.vm.$emit('select', { nodeType: 'all', nodeTitle: '全部业务' })
       await flushPromises()
-      expect(panel.props('candidateServices').map((service) => service.id)).toEqual([15, 16, 17])
+      expect(queryPanel().exists()).toBe(false)
+      expect(wrapper.get('[role="tab"][id$="-tab-config"]').attributes('aria-selected')).toBe('true')
     } finally {
       wrapper.unmount()
-      getBusinessSystemList.mockImplementation(originalSystems)
-      getApplicationServiceList.mockImplementation(originalServices)
     }
   })
 
